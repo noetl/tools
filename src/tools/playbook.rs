@@ -453,12 +453,19 @@ impl Tool for PlaybookTool {
             && ctx.execution_id > 0
             && ctx.command_id.is_some();
         if want_park {
+            // noetl/tools#122: `timeout` is a named `ToolConfig` field, so the
+            // worker's deserialize lifts the step timeout out of the flattened
+            // config and `PlaybookConfig.timeout` arrives as `None`. Honor that
+            // lifted step timeout, then one left inside the playbook config (a
+            // `task_sequence` sub-task is built by hand and keeps it there).
+            // 180 s stays the default when neither is set.
+            let park_timeout_secs = config.timeout.or(playbook_config.timeout).unwrap_or(180);
             body["await_park"] = serde_json::json!({
                 "parent_execution_id": ctx.execution_id,
                 "parent_step": ctx.step,
                 "parent_command_id": ctx.command_id,
                 "result_step": playbook_config.result_step,
-                "timeout_secs": playbook_config.timeout.unwrap_or(180),
+                "timeout_secs": park_timeout_secs,
             });
         }
 
@@ -781,6 +788,105 @@ mod tests {
         std::env::remove_var("NOETL_EXECUTION_WAIT");
         assert!(t.elapsed() >= std::time::Duration::from_secs(2), "fallback sleeps poll_interval as before");
         assert_eq!(out.child_execution_id.as_deref(), Some("99"));
+    }
+
+    /// noetl/tools#122 — a parked `kind: playbook` step must send the step's
+    /// own `timeout` as `await_park.timeout_secs`.
+    ///
+    /// The worker deserializes the dispatched command into `ToolConfig`.
+    /// `timeout` is a named field, so serde lifts it out of the flattened
+    /// `config` and `PlaybookConfig.timeout` arrives as `None`. The park
+    /// deadline then fell back to 180 s even when the step set `timeout: 60`.
+    /// A step that sets no timeout keeps 180 s. A timeout left inside the
+    /// playbook config (a `task_sequence` sub-task is built by hand) still
+    /// counts. One test, serially, because it toggles `NOETL_PLAYBOOK_AWAIT_PARK`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parked_playbook_honors_the_step_timeout() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn park_timeout(reqs: &[wiremock::Request]) -> u64 {
+            let body = reqs
+                .iter()
+                .find(|r| r.url.path() == "/api/execute")
+                .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap())
+                .expect("execute was called");
+            body["await_park"]["timeout_secs"]
+                .as_u64()
+                .expect("await_park.timeout_secs")
+        }
+
+        async fn run(config: ToolConfig) -> u64 {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/execute"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"execution_id": "99", "parked": true}),
+                ))
+                .mount(&server)
+                .await;
+            let mut ctx = ExecutionContext::new(1, "save_profile", server.uri());
+            ctx.command_id = Some("1:save_profile:2".into());
+            let out = PlaybookTool::new()
+                .execute(&config, &ctx)
+                .await
+                .expect("park returns");
+            assert_eq!(
+                out.data.as_ref().and_then(|d| d.get("status")),
+                Some(&serde_json::json!("parked"))
+            );
+            park_timeout(&server.received_requests().await.unwrap())
+        }
+
+        std::env::set_var("NOETL_PLAYBOOK_AWAIT_PARK", "true");
+
+        // The real command shape: `timeout` is lifted onto `ToolConfig` and
+        // is absent from the flattened config `PlaybookConfig` is parsed from.
+        let lifted: ToolConfig = serde_json::from_value(serde_json::json!({
+            "kind": "playbook",
+            "path": "muno/playbooks/profile",
+            "return_result": true,
+            "timeout": 60
+        }))
+        .unwrap();
+        assert_eq!(lifted.timeout, Some(60), "serde lifts timeout onto ToolConfig");
+        assert!(
+            lifted.config.get("timeout").is_none(),
+            "the flattened config must not still carry timeout: {:?}",
+            lifted.config
+        );
+        assert_eq!(
+            run(lifted).await,
+            60,
+            "the park deadline must be the step timeout, not the 180 s default"
+        );
+
+        // No timeout on the step and none inside the playbook config → 180.
+        let unset: ToolConfig = serde_json::from_value(serde_json::json!({
+            "kind": "playbook",
+            "path": "muno/playbooks/profile",
+            "return_result": true
+        }))
+        .unwrap();
+        assert_eq!(unset.timeout, None);
+        assert_eq!(run(unset).await, 180);
+
+        // Tool-list shape: the sequence builds `ToolConfig` by hand, so
+        // `timeout` stays inside `config` and `ToolConfig.timeout` is `None`.
+        let inline = ToolConfig {
+            kind: "playbook".into(),
+            config: serde_json::json!({
+                "path": "muno/playbooks/profile",
+                "return_result": true,
+                "timeout": 60
+            }),
+            timeout: None,
+            retry: None,
+            auth: None,
+        };
+        assert_eq!(run(inline).await, 60);
+
+        std::env::remove_var("NOETL_PLAYBOOK_AWAIT_PARK");
     }
 
     /// ⚠ The #328 regression, pinned at the shape that caused it.
