@@ -513,7 +513,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.status, ToolStatus::Timeout);
-        assert_eq!(result.error.as_deref(), Some("Execution timed out after 1 seconds"));
+        assert_eq!(
+            result.error.as_deref(),
+            Some("Execution timed out after 1 seconds")
+        );
     }
 
     #[tokio::test]
