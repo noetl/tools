@@ -32,52 +32,7 @@ pub struct ToolConfig {
     pub auth: Option<AuthConfig>,
 }
 
-/// Retry configuration for tool execution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RetryConfig {
-    /// Maximum number of retries.
-    #[serde(default = "default_max_retries")]
-    pub max_retries: u32,
-
-    /// Initial delay between retries in milliseconds.
-    #[serde(default = "default_initial_delay_ms")]
-    pub initial_delay_ms: u64,
-
-    /// Maximum delay between retries in milliseconds.
-    #[serde(default = "default_max_delay_ms")]
-    pub max_delay_ms: u64,
-
-    /// Exponential backoff multiplier.
-    #[serde(default = "default_backoff_multiplier")]
-    pub backoff_multiplier: f64,
-}
-
-fn default_max_retries() -> u32 {
-    3
-}
-
-fn default_initial_delay_ms() -> u64 {
-    500
-}
-
-fn default_max_delay_ms() -> u64 {
-    10000
-}
-
-fn default_backoff_multiplier() -> f64 {
-    2.0
-}
-
-impl Default for RetryConfig {
-    fn default() -> Self {
-        Self {
-            max_retries: default_max_retries(),
-            initial_delay_ms: default_initial_delay_ms(),
-            max_delay_ms: default_max_delay_ms(),
-            backoff_multiplier: default_backoff_multiplier(),
-        }
-    }
-}
+pub use crate::retry::{BackoffStrategy, RetryConfig};
 
 /// Authentication configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +194,11 @@ impl ToolRegistry {
     }
 
     /// Execute a tool by name.
+    ///
+    /// With no `config.retry` the tool runs exactly once. With a `retry:`
+    /// block, retryable failures (see [`ToolError::is_retryable`] and
+    /// [`RetryConfig::retryable_status`]) are re-run with backoff, bounded by
+    /// `max_retries` and the `NOETL_TOOL_RETRY_MAX_TOTAL_MS` wall-clock budget.
     pub async fn execute(
         &self,
         name: &str,
@@ -248,7 +208,19 @@ impl ToolRegistry {
         let tool = self
             .get(name)
             .ok_or_else(|| ToolError::NotFound(name.to_string()))?;
-        tool.execute(config, ctx).await
+        match &config.retry {
+            None => tool.execute(config, ctx).await,
+            Some(policy) => {
+                let tool = &tool;
+                crate::retry::execute_with_retry(
+                    name,
+                    policy,
+                    crate::retry::max_total_from_env(),
+                    move || tool.execute(config, ctx),
+                )
+                .await
+            }
+        }
     }
 
     /// Execute a tool from config (uses config.kind as tool name).
@@ -353,6 +325,235 @@ mod tests {
         assert_eq!(config.initial_delay_ms, 500);
         assert_eq!(config.max_delay_ms, 10000);
         assert_eq!(config.backoff_multiplier, 2.0);
+        assert_eq!(config.retry_on_status, vec![429, 502, 503, 504]);
+        assert_eq!(config.retry_on, None);
+    }
+
+    // ---- product-fix plan #8: the retry engine ----
+
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    /// What a [`FlakyTool`] does on a failing attempt.
+    #[derive(Clone, Copy)]
+    enum Failure {
+        /// `Err(ToolError::Http)` — retryable.
+        HttpErr,
+        /// `Err(ToolError::Configuration)` — not retryable.
+        ConfigErr,
+        /// `Ok` HTTP-style error result with this status code.
+        Status(u16),
+    }
+
+    /// Fails its first `fail_times` runs, then succeeds.
+    struct FlakyTool {
+        name: &'static str,
+        fail_times: u32,
+        failure: Failure,
+        calls: Arc<AtomicU32>,
+    }
+
+    impl FlakyTool {
+        fn new(name: &'static str, fail_times: u32, failure: Failure) -> (Self, Arc<AtomicU32>) {
+            let calls = Arc::new(AtomicU32::new(0));
+            (
+                Self {
+                    name,
+                    fail_times,
+                    failure,
+                    calls: calls.clone(),
+                },
+                calls,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Tool for FlakyTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        async fn execute(
+            &self,
+            _config: &ToolConfig,
+            _ctx: &ExecutionContext,
+        ) -> Result<ToolResult, ToolError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n > self.fail_times {
+                return Ok(ToolResult::success(serde_json::json!({"attempt": n})));
+            }
+            match self.failure {
+                Failure::HttpErr => Err(ToolError::Http(format!("connection reset ({n})"))),
+                Failure::ConfigErr => Err(ToolError::Configuration("bad config".into())),
+                Failure::Status(code) => Ok(ToolResult::error(format!("HTTP {code} response"))
+                    .with_data(serde_json::json!({"status_code": code, "data": null}))),
+            }
+        }
+    }
+
+    fn retry_config(kind: &str, retry: serde_json::Value) -> ToolConfig {
+        serde_json::from_value(serde_json::json!({"kind": kind, "retry": retry}))
+            .expect("valid tool config")
+    }
+
+    async fn run(tool: FlakyTool, config: &ToolConfig) -> Result<ToolResult, ToolError> {
+        let name = tool.name;
+        let mut registry = ToolRegistry::new();
+        registry.register(tool);
+        registry
+            .execute(name, config, &ExecutionContext::default())
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_succeeds_on_attempt_n_plus_one() {
+        let (tool, calls) = FlakyTool::new("flaky", 2, Failure::HttpErr);
+        let config = retry_config("flaky", serde_json::json!({"max_retries": 3}));
+        let result = run(tool, &config).await.unwrap();
+        assert!(result.is_success());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_stops_after_max_retries() {
+        let (tool, calls) = FlakyTool::new("flaky", 100, Failure::HttpErr);
+        let config = retry_config("flaky", serde_json::json!({"max_retries": 2}));
+        let err = run(tool, &config).await.unwrap_err();
+        assert!(matches!(err, ToolError::Http(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "1 run + 2 retries");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_max_attempts_counts_total_runs() {
+        let (tool, calls) = FlakyTool::new("flaky", 100, Failure::HttpErr);
+        let config = retry_config(
+            "flaky",
+            serde_json::json!({"max_attempts": 3, "backoff_seconds": 1}),
+        );
+        assert!(run(tool, &config).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn configuration_error_is_not_retried() {
+        let (tool, calls) = FlakyTool::new("flaky", 100, Failure::ConfigErr);
+        let config = retry_config("flaky", serde_json::json!({"max_retries": 5}));
+        let err = run(tool, &config).await.unwrap_err();
+        assert!(matches!(err, ToolError::Configuration(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_retry_block_runs_exactly_once() {
+        let (tool, calls) = FlakyTool::new("flaky", 100, Failure::HttpErr);
+        let config: ToolConfig =
+            serde_json::from_value(serde_json::json!({"kind": "flaky"})).unwrap();
+        assert!(run(tool, &config).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_503_is_retried_404_is_not() {
+        let (tool, calls) = FlakyTool::new("flaky", 2, Failure::Status(503));
+        let config = retry_config("flaky", serde_json::json!({"max_retries": 3}));
+        let result = run(tool, &config).await.unwrap();
+        assert!(result.is_success());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let (tool, calls) = FlakyTool::new("flaky", 2, Failure::Status(404));
+        let result = run(tool, &config).await.unwrap();
+        assert!(!result.is_success(), "404 result returned as-is");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_on_status_overrides_default_list() {
+        let (tool, calls) = FlakyTool::new("flaky", 1, Failure::Status(500));
+        let config = retry_config(
+            "flaky",
+            serde_json::json!({"max_attempts": 3, "retry_on_status": [500]}),
+        );
+        assert!(run(tool, &config).await.unwrap().is_success());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_on_filter_excludes_other_categories() {
+        let (tool, calls) = FlakyTool::new("flaky", 100, Failure::HttpErr);
+        let config = retry_config(
+            "flaky",
+            serde_json::json!({"max_retries": 3, "retry_on": ["timeout"]}),
+        );
+        assert!(run(tool, &config).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playbook_and_agent_kinds_are_never_retried() {
+        for kind in ["playbook", "agent"] {
+            let (tool, calls) = FlakyTool::new(kind, 100, Failure::HttpErr);
+            let config = retry_config(kind, serde_json::json!({"max_retries": 3}));
+            assert!(run(tool, &config).await.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{kind} must run once");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_is_exponential_and_capped() {
+        // 4 retries: 100, 200, then 400 and 800 both capped to 300 = 900ms of sleep.
+        let (tool, calls) = FlakyTool::new("flaky", 4, Failure::HttpErr);
+        let config = retry_config(
+            "flaky",
+            serde_json::json!({
+                "max_retries": 4,
+                "initial_delay_ms": 100,
+                "backoff_multiplier": 2.0,
+                "max_delay_ms": 300
+            }),
+        );
+        let start = tokio::time::Instant::now();
+        assert!(run(tool, &config).await.unwrap().is_success());
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(start.elapsed(), Duration::from_millis(900));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wall_clock_budget_stops_retrying() {
+        // Fixed 1s delay, budget 2.5s: runs at t=0, 1, 2; the next sleep would
+        // end at 3s > 2.5s, so it stops after 3 runs despite max_retries 10.
+        let (tool, calls) = FlakyTool::new("flaky", 100, Failure::HttpErr);
+        let config = retry_config(
+            "flaky",
+            serde_json::json!({"max_retries": 10, "backoff": "fixed", "initial_delay_ms": 1000}),
+        );
+        let ctx = ExecutionContext::default();
+        let policy = config.retry.clone().unwrap();
+        let err =
+            crate::retry::execute_with_retry("flaky", &policy, Duration::from_millis(2500), || {
+                tool.execute(&config, &ctx)
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Http(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn tool_config_with_unknown_retry_key_fails_to_parse() {
+        let err = serde_json::from_value::<ToolConfig>(serde_json::json!({
+            "kind": "http",
+            "retry": {"max_attempts": 3, "retry_on_stauts": [503]}
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("retry_on_stauts"), "{err}");
+    }
+
+    #[test]
+    fn tool_config_retry_is_not_leaked_into_flattened_config() {
+        let config = retry_config("http", serde_json::json!({"max_attempts": 2}));
+        assert!(config.config.get("retry").is_none());
+        assert_eq!(config.retry.unwrap().max_retries, 1);
     }
 
     // ---- noetl/ai-meta#104 Phase E: side_effecting classification ----
