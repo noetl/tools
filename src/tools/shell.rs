@@ -28,7 +28,7 @@ pub enum ShellCmds {
 /// Shell tool configuration.
 ///
 /// Exactly one of `command` (canonical) or `cmds` (deprecated CLI
-/// dialect, noetl/tools#11) must be set; see [`ShellConfig::commands`].
+/// dialect, product-fix plan #11) must be set; see [`ShellConfig::commands`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShellConfig {
     /// Command to execute.
@@ -105,7 +105,7 @@ impl ShellConfig {
             (None, Some(cmds)) => {
                 tracing::warn!(
                     "shell tool: `cmds` is deprecated (CLI dialect); use `command` instead \
-                     (noetl/tools#11)"
+                     (product-fix plan #11)"
                 );
                 match cmds {
                     ShellCmds::One(command) => Ok(vec![command.clone()]),
@@ -570,7 +570,7 @@ mod tests {
         }
     }
 
-    /// Legacy `cmds:` as a string behaves like `command:` (noetl/tools#11).
+    /// Legacy `cmds:` as a string behaves like `command:` (product-fix plan #11).
     #[tokio::test]
     async fn test_shell_legacy_cmds_string() {
         let tool = ShellTool::new();
