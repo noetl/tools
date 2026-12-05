@@ -54,6 +54,45 @@ pub enum ToolError {
     Script(String),
 }
 
+impl ToolError {
+    /// Whether a tool-level `retry:` block may re-run the tool after this
+    /// error (product-fix plan #8).
+    ///
+    /// Transient classes — transport, database, I/O, process spawn, a generic
+    /// execution failure and a timeout — are retryable. Errors that a second
+    /// run cannot fix (bad configuration, template, JSON, auth, an unknown
+    /// tool, a script error) are not: retrying them only multiplies the noise.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            ToolError::Http(_)
+                | ToolError::Database(_)
+                | ToolError::Io(_)
+                | ToolError::Process(_)
+                | ToolError::ExecutionFailed(_)
+                | ToolError::Timeout(_)
+        )
+    }
+
+    /// Short, stable category name, matched against a `retry_on:` filter.
+    pub fn category(&self) -> &'static str {
+        match self {
+            ToolError::NotFound(_) => "not_found",
+            ToolError::ExecutionFailed(_) => "execution",
+            ToolError::Timeout(_) => "timeout",
+            ToolError::Configuration(_) => "configuration",
+            ToolError::Template(_) => "template",
+            ToolError::Http(_) => "http",
+            ToolError::Database(_) => "database",
+            ToolError::Auth(_) => "auth",
+            ToolError::Process(_) => "process",
+            ToolError::Json(_) => "json",
+            ToolError::Io(_) => "io",
+            ToolError::Script(_) => "script",
+        }
+    }
+}
+
 impl From<std::io::Error> for ToolError {
     fn from(e: std::io::Error) -> Self {
         ToolError::Io(e.to_string())
@@ -100,6 +139,30 @@ mod tests {
 
         let err = ToolError::Timeout(30);
         assert_eq!(err.to_string(), "Execution timed out after 30 seconds");
+    }
+
+    #[test]
+    fn test_is_retryable_classification() {
+        for e in [
+            ToolError::Http("x".into()),
+            ToolError::Database("x".into()),
+            ToolError::Io("x".into()),
+            ToolError::Process("x".into()),
+            ToolError::ExecutionFailed("x".into()),
+            ToolError::Timeout(1),
+        ] {
+            assert!(e.is_retryable(), "{e:?} should be retryable");
+        }
+        for e in [
+            ToolError::Configuration("x".into()),
+            ToolError::Template("x".into()),
+            ToolError::Json("x".into()),
+            ToolError::Auth("x".into()),
+            ToolError::NotFound("x".into()),
+            ToolError::Script("x".into()),
+        ] {
+            assert!(!e.is_retryable(), "{e:?} must not be retryable");
+        }
     }
 
     #[test]

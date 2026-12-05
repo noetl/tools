@@ -169,6 +169,8 @@ impl TaskSequenceTool {
             kind,
             config: serde_json::Value::Object(inner),
             timeout: None,
+            // `retry:` stays in `config` here and is lifted into
+            // `ToolConfig::retry` by `take_retry` after rendering.
             retry: None,
             auth: None,
         })
@@ -184,9 +186,37 @@ impl TaskSequenceTool {
 /// in place for the tool to interpret, as before.
 fn take_auth(config: &mut serde_json::Value) -> Option<crate::registry::AuthConfig> {
     let obj = config.as_object_mut()?;
-    let auth = serde_json::from_value::<crate::registry::AuthConfig>(obj.get("auth")?.clone()).ok()?;
+    let auth =
+        serde_json::from_value::<crate::registry::AuthConfig>(obj.get("auth")?.clone()).ok()?;
     obj.remove("auth");
     Some(auth)
+}
+
+/// A task's `retry:` block, lifted out of its (rendered) config into
+/// `ToolConfig::retry`, which is where `ToolRegistry::execute` reads it
+/// (product-fix plan #8). A top-level step gets this from `ToolConfig`'s own
+/// deserialisation; a pipeline task is built by hand, so without this its
+/// `retry:` stayed inside `config` and was silently ignored. It is parsed with
+/// the same strict [`crate::retry::RetryConfig::from_value`], so an unknown key
+/// or a non-mapping value fails the pipeline with a `Configuration` error
+/// naming the task. Lifted after rendering, so templated values (for example
+/// `max_attempts: "{{ workload.attempts }}"`) work.
+fn take_retry(
+    label: &str,
+    config: &mut serde_json::Value,
+) -> Result<Option<crate::retry::RetryConfig>, ToolError> {
+    let Some(raw) = config.as_object_mut().and_then(|obj| obj.remove("retry")) else {
+        return Ok(None);
+    };
+    crate::retry::RetryConfig::from_value(&raw)
+        .map(Some)
+        .map_err(|e| {
+            let msg = match e {
+                ToolError::Configuration(m) => m,
+                other => other.to_string(),
+            };
+            ToolError::Configuration(format!("task_sequence: task '{label}': {msg}"))
+        })
 }
 
 impl Default for TaskSequenceTool {
@@ -380,11 +410,12 @@ impl Tool for TaskSequenceTool {
                 .template_engine
                 .render_value_with(&raw_task_config.config, &task_ctx_value)?;
             let auth = raw_task_config.auth.or_else(|| take_auth(&mut rendered));
+            let retry = take_retry(&label, &mut rendered)?;
             let task_config = ToolConfig {
                 kind: raw_task_config.kind,
                 config: rendered,
                 timeout: raw_task_config.timeout,
-                retry: raw_task_config.retry,
+                retry,
                 auth,
             };
 
@@ -2119,6 +2150,111 @@ mod tests {
             "error should name the missing jump target: {:?}",
             result.error
         );
+    }
+
+    // ---- product-fix plan #8: a pipeline task's own `retry:` ----
+
+    fn http_task_sequence(url: String, retry: serde_json::Value) -> ToolConfig {
+        ToolConfig {
+            kind: "task_sequence".to_string(),
+            config: serde_json::json!([
+                {"fetch": {"kind": "http", "method": "GET", "url": url, "retry": retry}},
+            ]),
+            timeout: None,
+            retry: None,
+            auth: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_task_retry_reruns_a_flaky_task() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // First two calls 503, then 200.
+        Mock::given(method("GET"))
+            .and(path("/flaky"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/flaky"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&server)
+            .await;
+
+        let config = http_task_sequence(
+            format!("{}/flaky", server.uri()),
+            serde_json::json!({"max_attempts": 3, "backoff": "fixed", "initial_delay_ms": 10}),
+        );
+        let result = TaskSequenceTool::new()
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .expect("execute ok");
+        assert!(
+            result.is_success(),
+            "retried to success: {:?}",
+            result.error
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn pipeline_task_without_retry_runs_once() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let config = ToolConfig {
+            kind: "task_sequence".to_string(),
+            config: serde_json::json!([
+                {"fetch": {"kind": "http", "method": "GET", "url": server.uri()}},
+            ]),
+            timeout: None,
+            retry: None,
+            auth: None,
+        };
+        let result = TaskSequenceTool::new()
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .expect("execute ok");
+        assert_eq!(result.status, ToolStatus::Error);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pipeline_task_retry_with_unknown_key_fails_loudly() {
+        let config = http_task_sequence(
+            "http://127.0.0.1:9/never".to_string(),
+            serde_json::json!({"max_attempts": 3, "retry_on_stauts": [503]}),
+        );
+        let err = TaskSequenceTool::new()
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Configuration(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("retry_on_stauts"), "{msg}");
+        assert!(msg.contains("'fetch'"), "{msg}");
+    }
+
+    #[test]
+    fn take_retry_lifts_the_block_out_of_the_payload() {
+        let mut cfg =
+            serde_json::json!({"url": "https://example.com", "retry": {"max_attempts": 2}});
+        let retry = take_retry("t", &mut cfg).unwrap().expect("retry lifted");
+        assert_eq!(retry.max_retries, 1);
+        assert!(cfg.get("retry").is_none());
+        let mut cfg = serde_json::json!({"url": "https://example.com"});
+        assert!(take_retry("t", &mut cfg).unwrap().is_none());
+        let mut cfg = serde_json::json!({"retry": true});
+        assert!(take_retry("t", &mut cfg).is_err());
     }
 }
 

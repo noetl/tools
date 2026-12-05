@@ -228,7 +228,8 @@ noetl-arrow-flight-client = "0.5"
 
 [dev-dependencies]
 tokio-test = "0.4"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# `test-util` for paused-clock retry/backoff tests (`#[tokio::test(start_paused = true)]`).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 # In-process mock HTTP server for the provider tool's apply-mode + LRO tests
 # (idempotent GET-first converge and bounded operation polling are exercised
 # against sequenced mock responses — no live cloud calls).
