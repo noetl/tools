@@ -39,6 +39,7 @@
 //! # Retry budget
 //!
 //! Each retry loop also has a **retry budget**, `NOETL_TOOL_RETRY_BUDGET_MS`
+//! (alias `NOETL_TOOL_RETRY_MAX_TOTAL_MS`, read when the primary is unset)
 //! (default 60 000), measured from the start of the first attempt. Before
 //! every retry the loop checks `elapsed + planned_sleep`; if that exceeds the
 //! budget, no further attempt is started and the last outcome is returned.
@@ -65,6 +66,10 @@ pub const DEFAULT_RETRY_ON_STATUS: [u16; 4] = [429, 502, 503, 504];
 /// (see the module docs: it gates backoff and further attempts, it does not
 /// cancel a running attempt).
 pub const RETRY_BUDGET_MS_ENV: &str = "NOETL_TOOL_RETRY_BUDGET_MS";
+/// Compatibility alias for [`RETRY_BUDGET_MS_ENV`] (the name used in the
+/// product-fix plan's retry contract). Read only when the primary name is
+/// unset.
+pub const RETRY_MAX_TOTAL_MS_ENV: &str = "NOETL_TOOL_RETRY_MAX_TOTAL_MS";
 /// Default retry budget for one retry loop.
 pub const DEFAULT_RETRY_BUDGET_MS: u64 = 60_000;
 
@@ -407,23 +412,34 @@ impl RetryConfig {
     }
 }
 
-/// The retry budget for one retry loop, from [`RETRY_BUDGET_MS_ENV`]
-/// (default [`DEFAULT_RETRY_BUDGET_MS`]). See the module docs for what it
-/// does and does not bound.
+/// The retry budget for one retry loop, from [`RETRY_BUDGET_MS_ENV`], or
+/// its compatibility alias [`RETRY_MAX_TOTAL_MS_ENV`] when the primary name is
+/// unset (default [`DEFAULT_RETRY_BUDGET_MS`]). See the module docs for what
+/// it does and does not bound.
 pub fn retry_budget_from_env() -> Duration {
-    let ms = match std::env::var(RETRY_BUDGET_MS_ENV) {
-        Ok(raw) => match raw.trim().parse::<u64>() {
+    retry_budget_from(|name| std::env::var(name).ok())
+}
+
+/// [`retry_budget_from_env`] with an injectable variable lookup, so the
+/// name/alias precedence can be tested without mutating the process
+/// environment (other tests run concurrently).
+fn retry_budget_from(lookup: impl Fn(&str) -> Option<String>) -> Duration {
+    let found = [RETRY_BUDGET_MS_ENV, RETRY_MAX_TOTAL_MS_ENV]
+        .into_iter()
+        .find_map(|name| lookup(name).map(|raw| (name, raw)));
+    let ms = match found {
+        Some((name, raw)) => match raw.trim().parse::<u64>() {
             Ok(ms) => ms,
             Err(_) => {
                 tracing::warn!(
                     value = %raw,
                     default = DEFAULT_RETRY_BUDGET_MS,
-                    "tool retry: invalid {RETRY_BUDGET_MS_ENV}, using default"
+                    "tool retry: invalid {name}, using default"
                 );
                 DEFAULT_RETRY_BUDGET_MS
             }
         },
-        Err(_) => DEFAULT_RETRY_BUDGET_MS,
+        None => DEFAULT_RETRY_BUDGET_MS,
     };
     Duration::from_millis(ms)
 }
@@ -787,5 +803,35 @@ mod tests {
             c.retryable_status(&ToolResult::success(json!({"status_code": 503}))),
             None
         );
+    }
+
+    #[test]
+    fn retry_budget_reads_primary_then_max_total_alias() {
+        use std::collections::HashMap;
+        let env = |pairs: &[(&str, &str)]| {
+            let m: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |name: &str| m.get(name).cloned()
+        };
+        let ms = |d: Duration| d.as_millis() as u64;
+        assert_eq!(ms(retry_budget_from(env(&[]))), DEFAULT_RETRY_BUDGET_MS);
+        assert_eq!(
+            ms(retry_budget_from(env(&[(RETRY_MAX_TOTAL_MS_ENV, "5000")]))),
+            5000
+        );
+        assert_eq!(
+            ms(retry_budget_from(env(&[
+                (RETRY_BUDGET_MS_ENV, "7000"),
+                (RETRY_MAX_TOTAL_MS_ENV, "5000"),
+            ]))),
+            7000
+        );
+        assert_eq!(
+            ms(retry_budget_from(env(&[(RETRY_MAX_TOTAL_MS_ENV, "soon")]))),
+            DEFAULT_RETRY_BUDGET_MS
+        );
+        assert_eq!(RETRY_MAX_TOTAL_MS_ENV, "NOETL_TOOL_RETRY_MAX_TOTAL_MS");
     }
 }

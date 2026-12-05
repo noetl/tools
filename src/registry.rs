@@ -198,8 +198,9 @@ impl ToolRegistry {
     /// With no `config.retry` the tool runs exactly once. With a `retry:`
     /// block, retryable failures (see [`ToolError::is_retryable`] and
     /// [`RetryConfig::retryable_status`]) are re-run with backoff, bounded by
-    /// `max_retries` and the `NOETL_TOOL_RETRY_BUDGET_MS` retry budget (which
-    /// gates backoff and further attempts; it does not cancel a running one).
+    /// `max_retries` and the `NOETL_TOOL_RETRY_BUDGET_MS` retry budget (alias
+    /// `NOETL_TOOL_RETRY_MAX_TOTAL_MS`; it
+    /// gates backoff and further attempts and does not cancel a running one).
     pub async fn execute(
         &self,
         name: &str,
