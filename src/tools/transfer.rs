@@ -203,18 +203,42 @@ impl tokio_postgres::types::ToSql for PgText {
 
 type PgParam = Box<dyn tokio_postgres::types::ToSql + Sync + Send>;
 
+/// An integral decimal string (`"42"`, `"-42"`, `"+42"`, `"42.0"`, `"42.000"`,
+/// `"42."`) as an `i64`, parsed exactly (never through `f64`, which would
+/// round values above 2^53).  A non-zero fraction, an exponent, or a value
+/// outside the `i64` range is `None`.
+fn parse_integral_decimal(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (int_part, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (s, ""),
+    };
+    if !frac.chars().all(|c| c == '0') {
+        return None;
+    }
+    let digits = int_part.strip_prefix(['+', '-']).unwrap_or(int_part);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // `i64::from_str` accepts a leading `+`/`-` and range-checks.
+    int_part.parse::<i64>().ok()
+}
+
 /// A JSON value as an integer: a JSON integer, a whole float, or a string
-/// holding one (Snowflake `NUMBER` cells are strings like `"42"` / `"42.00"`).
+/// holding an integral decimal (Snowflake `NUMBER` cells are strings like
+/// `"42"` / `"42.00"`), parsed exactly.  Fractions and out-of-range values
+/// are `None`.
 fn json_integer(value: &serde_json::Value) -> Option<i64> {
-    let whole = |f: f64| (f.fract() == 0.0 && f.abs() < 9.2e18).then_some(f as i64);
     match value {
-        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().and_then(whole)),
-        serde_json::Value::String(s) => {
-            let s = s.trim();
-            s.parse::<i64>()
-                .ok()
-                .or_else(|| s.parse::<f64>().ok().and_then(whole))
-        }
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| {
+            // A JSON float: it is already an f64, so only accept it when it
+            // is whole and inside the i64 range [-2^63, 2^63).
+            const TWO_POW_63: f64 = (1u64 << 63) as f64;
+            n.as_f64()
+                .filter(|f| f.fract() == 0.0 && *f >= -TWO_POW_63 && *f < TWO_POW_63)
+                .map(|f| f as i64)
+        }),
+        serde_json::Value::String(s) => parse_integral_decimal(s),
         serde_json::Value::Bool(b) => Some(*b as i64),
         _ => None,
     }
@@ -421,12 +445,44 @@ fn bare_ident(name: &str) -> &str {
         .unwrap_or(n)
 }
 
+/// The identifier `name` denotes on `dialect`, with the same rules as
+/// [`quote_ident`]: a well-formed quoted name is its exact inner text (`""`
+/// unescaped); a plain name is folded the way the backend folds an unquoted
+/// name; anything else is taken verbatim.  DuckDB resolves identifiers
+/// case-insensitively even when quoted, so its names are compared lowercased.
+fn ident_key(name: &str, dialect: Dialect) -> String {
+    let name = name.trim();
+    let ident = if name.len() >= 2
+        && name.starts_with('"')
+        && name.ends_with('"')
+        && !name[1..name.len() - 1].replace("\"\"", "").contains('"')
+    {
+        name[1..name.len() - 1].replace("\"\"", "\"")
+    } else {
+        let mut chars = name.chars();
+        let plain = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        match (plain, dialect) {
+            (true, Dialect::Postgres) => name.to_ascii_lowercase(),
+            (true, Dialect::Snowflake) => name.to_ascii_uppercase(),
+            _ => name.to_string(),
+        }
+    };
+    match dialect {
+        Dialect::DuckDb => ident.to_lowercase(),
+        _ => ident,
+    }
+}
+
 /// Resolve the key columns for a generated upsert (None for other modes):
-/// every key must match a transferred column (case-insensitively, ignoring
-/// quotes), and the transferred column's own spelling is returned.
+/// every key must name the same backend identifier as a transferred column
+/// (see [`ident_key`]: plain names fold like the backend folds them, quoted
+/// names compare exactly), and the transferred column's own spelling is
+/// returned.
 fn resolve_key_columns(
     config: &TransferConfig,
     columns: &[String],
+    dialect: Dialect,
 ) -> Result<Option<Vec<String>>, ToolError> {
     if !matches!(config.mode, TransferMode::Upsert) {
         return Ok(None);
@@ -439,9 +495,10 @@ fn resolve_key_columns(
     })?;
     keys.iter()
         .map(|k| {
+            let key = ident_key(k, dialect);
             columns
                 .iter()
-                .find(|c| bare_ident(c).eq_ignore_ascii_case(bare_ident(k)))
+                .find(|c| ident_key(c, dialect) == key)
                 .cloned()
                 .ok_or_else(|| {
                     ToolError::Configuration(format!(
@@ -458,10 +515,18 @@ fn resolve_key_columns(
 /// Check the write statement's shape against the transferred columns before
 /// any batching or writing, even when the source returned no rows: a custom
 /// `target.query` must have one `%s` per column; a generated upsert's keys
-/// must be transferred columns.  Skipped when the columns are unknown (an
-/// empty HTTP source without a `mapping`, or an empty Postgres source whose
-/// query could not be described), since there is nothing to check against.
-fn validate_columns(config: &TransferConfig, columns: &[String]) -> Result<(), ToolError> {
+/// must be transferred columns.
+///
+/// Deliberately skipped when the columns are unknown — an empty HTTP source
+/// without a `mapping`, or an empty Postgres source whose query could not be
+/// described.  Such a run writes no rows, so an unverifiable key or
+/// placeholder count cannot do harm, and failing would break valid empty
+/// runs; the check happens on the first run that does return rows.
+fn validate_columns(
+    config: &TransferConfig,
+    columns: &[String],
+    dialect: Dialect,
+) -> Result<(), ToolError> {
     if columns.is_empty() {
         return Ok(());
     }
@@ -470,7 +535,7 @@ fn validate_columns(config: &TransferConfig, columns: &[String]) -> Result<(), T
             let (_, percents, dollars) = rewrite_placeholders(q, |_| None);
             check_placeholder_counts(percents, dollars, columns)
         }
-        None => resolve_key_columns(config, columns).map(|_| ()),
+        None => resolve_key_columns(config, columns, dialect).map(|_| ()),
     }
 }
 
@@ -615,52 +680,129 @@ enum Placeholder {
     Dollar(usize),
 }
 
-/// Walk `query` and hand every placeholder outside single- / double-quoted
-/// text to `f`: `Some(s)` replaces it, `None` keeps it verbatim.  `%%` outside
-/// quotes is the escaped literal `%` (psycopg convention).  Returns the
-/// rewritten SQL plus the number of `%s` and `$n` placeholders seen.
+/// The opening tag of a Postgres dollar-quoted string at `chars[i]` (which is
+/// `$`): `$$` or `$tag$` (tag = letter/underscore, then letters, digits,
+/// underscores).  Returns the whole tag including both `$`.
+fn dollar_quote_tag(chars: &[char], i: usize) -> Option<String> {
+    let mut j = i + 1;
+    if chars.get(j).is_some_and(|c| c.is_alphabetic() || *c == '_') {
+        j += 1;
+        while chars.get(j).is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+            j += 1;
+        }
+    }
+    (chars.get(j) == Some(&'$')).then(|| chars[i..=j].iter().collect())
+}
+
+/// Walk `query` and hand every placeholder in plain SQL text to `f`:
+/// `Some(s)` replaces it, `None` keeps it verbatim.  Text inside single- /
+/// double-quoted strings, `--` line comments, `/* */` block comments and
+/// Postgres dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) is copied
+/// untouched and not counted.  `%%` in plain text is the escaped literal `%`
+/// (psycopg convention).  Returns the rewritten SQL plus the number of `%s`
+/// and `$n` placeholders seen.
 fn rewrite_placeholders(
     query: &str,
     mut f: impl FnMut(Placeholder) -> Option<String>,
 ) -> (String, usize, usize) {
+    enum State {
+        Plain,
+        Quoted(char),
+        LineComment,
+        BlockComment,
+        DollarQuoted(String),
+    }
+    let chars: Vec<char> = query.chars().collect();
     let mut out = String::with_capacity(query.len());
-    let mut chars = query.chars().peekable();
-    let mut quote: Option<char> = None;
+    let mut state = State::Plain;
     let (mut percents, mut dollars) = (0usize, 0usize);
-    while let Some(ch) = chars.next() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        match &state {
+            State::Quoted(q) => {
+                if ch == *q {
+                    state = State::Plain;
+                }
+                out.push(ch);
+                i += 1;
+                continue;
             }
-            out.push(ch);
-            continue;
+            State::LineComment => {
+                if ch == '\n' {
+                    state = State::Plain;
+                }
+                out.push(ch);
+                i += 1;
+                continue;
+            }
+            State::BlockComment => {
+                if ch == '*' && next == Some('/') {
+                    out.push_str("*/");
+                    state = State::Plain;
+                    i += 2;
+                } else {
+                    out.push(ch);
+                    i += 1;
+                }
+                continue;
+            }
+            State::DollarQuoted(tag) => {
+                let tag_chars: Vec<char> = tag.chars().collect();
+                if chars[i..].starts_with(&tag_chars) {
+                    out.push_str(tag);
+                    i += tag_chars.len();
+                    state = State::Plain;
+                } else {
+                    out.push(ch);
+                    i += 1;
+                }
+                continue;
+            }
+            State::Plain => {}
         }
+        // `$` right after an identifier character is part of the identifier
+        // (`c$1`), not a placeholder or a dollar-quote opener.
+        let after_ident = i > 0 && {
+            let p = chars[i - 1];
+            p.is_alphanumeric() || p == '_' || p == '$'
+        };
         match ch {
             '\'' | '"' => {
-                quote = Some(ch);
+                state = State::Quoted(ch);
                 out.push(ch);
+                i += 1;
             }
-            '%' if chars.peek() == Some(&'%') => {
-                chars.next();
+            '-' if next == Some('-') => {
+                state = State::LineComment;
+                out.push_str("--");
+                i += 2;
+            }
+            '/' if next == Some('*') => {
+                state = State::BlockComment;
+                out.push_str("/*");
+                i += 2;
+            }
+            '%' if next == Some('%') => {
                 out.push('%');
+                i += 2;
             }
-            '%' if chars.peek() == Some(&'s') => {
-                chars.next();
+            '%' if next == Some('s') => {
                 match f(Placeholder::Percent(percents)) {
                     Some(s) => out.push_str(&s),
                     None => out.push_str("%s"),
                 }
                 percents += 1;
+                i += 2;
             }
-            '$' if chars.peek().is_some_and(|c| c.is_ascii_digit()) => {
-                let mut digits = String::new();
-                while let Some(&d) = chars.peek() {
-                    if !d.is_ascii_digit() {
-                        break;
-                    }
-                    digits.push(d);
-                    chars.next();
+            '$' if !after_ident && next.is_some_and(|c| c.is_ascii_digit()) => {
+                let start = i + 1;
+                let mut end = start;
+                while chars.get(end).is_some_and(|c| c.is_ascii_digit()) {
+                    end += 1;
                 }
+                let digits: String = chars[start..end].iter().collect();
                 dollars += 1;
                 match digits.parse::<usize>().ok().and_then(|n| f(Placeholder::Dollar(n))) {
                     Some(s) => out.push_str(&s),
@@ -669,8 +811,23 @@ fn rewrite_placeholders(
                         out.push_str(&digits);
                     }
                 }
+                i = end;
             }
-            _ => out.push(ch),
+            '$' if !after_ident => match dollar_quote_tag(&chars, i) {
+                Some(tag) => {
+                    out.push_str(&tag);
+                    i += tag.chars().count();
+                    state = State::DollarQuoted(tag);
+                }
+                None => {
+                    out.push(ch);
+                    i += 1;
+                }
+            },
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
         }
     }
     (out, percents, dollars)
@@ -808,7 +965,7 @@ fn row_statement(
             "Transfer target requires target.table or a custom target.query".to_string(),
         )
     })?;
-    let keys = resolve_key_columns(config, columns)?;
+    let keys = resolve_key_columns(config, columns, dialect)?;
     Ok(build_insert_statement(table, columns, keys.as_deref(), dialect))
 }
 
@@ -822,7 +979,7 @@ fn write_statement<T>(
     rows: &[T],
     dialect: Dialect,
 ) -> Result<Option<String>, ToolError> {
-    validate_columns(config, columns)?;
+    validate_columns(config, columns, dialect)?;
     if rows.is_empty() {
         return Ok(None);
     }
@@ -923,7 +1080,7 @@ fn snowflake_write_batches(
 ) -> Result<Vec<Vec<String>>, ToolError> {
     // Validate against the columns first, so a bad key / placeholder count
     // fails even when the source is empty.
-    validate_columns(config, columns)?;
+    validate_columns(config, columns, Dialect::Snowflake)?;
     let mut batches = Vec::new();
     let table = target_table(&config.target);
     if matches!(config.mode, TransferMode::Replace) {
@@ -963,7 +1120,7 @@ fn snowflake_write_batches(
             "Transfer target requires target.table or a custom target.query".to_string(),
         )
     })?;
-    let keys = resolve_key_columns(config, columns)?;
+    let keys = resolve_key_columns(config, columns, Dialect::Snowflake)?;
     for chunk in rows.chunks(chunk_size) {
         batches.push(vec![match &keys {
             Some(k) => build_snowflake_merge(table, columns, chunk, k),
@@ -2255,12 +2412,13 @@ mod tests {
         let c = upsert_config(serde_json::json!({
             "type": "postgres", "table": "t", "key_columns": "ID"
         }));
-        // case-insensitive match; the transferred column's spelling is used
+        // A plain key folds like the backend folds it; the transferred
+        // column's spelling is used.
         assert_eq!(
-            resolve_key_columns(&c, &cols(&["id", "name"])).unwrap(),
+            resolve_key_columns(&c, &cols(&["id", "name"]), Dialect::Postgres).unwrap(),
             Some(cols(&["id"]))
         );
-        let err = resolve_key_columns(&c, &cols(&["name"])).unwrap_err();
+        let err = resolve_key_columns(&c, &cols(&["name"]), Dialect::Postgres).unwrap_err();
         assert!(err.to_string().contains("'ID'"), "{err}");
         // ...and that surfaces through the statement builders, i.e. before
         // any write.
@@ -2270,7 +2428,63 @@ mod tests {
         // Append mode ignores the key entirely.
         let mut c = c;
         c.mode = TransferMode::Append;
-        assert_eq!(resolve_key_columns(&c, &cols(&["name"])).unwrap(), None);
+        assert_eq!(
+            resolve_key_columns(&c, &cols(&["name"]), Dialect::Postgres).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn quoted_keys_match_case_exactly() {
+        use Dialect::*;
+        let key = |k: &str| {
+            upsert_config(serde_json::json!({
+                "type": "postgres", "table": "t", "key_columns": [k]
+            }))
+        };
+        // Both case-distinct quoted columns are transferred.
+        let columns = cols(&[r#""id""#, r#""ID""#, "name"]);
+        for dialect in [Postgres, Snowflake] {
+            assert_eq!(
+                resolve_key_columns(&key(r#""id""#), &columns, dialect).unwrap(),
+                Some(cols(&[r#""id""#])),
+                "{dialect:?}"
+            );
+            assert_eq!(
+                resolve_key_columns(&key(r#""ID""#), &columns, dialect).unwrap(),
+                Some(cols(&[r#""ID""#])),
+                "{dialect:?}"
+            );
+        }
+        // A plain key folds: lower on Postgres, upper on Snowflake.
+        assert_eq!(
+            resolve_key_columns(&key("Id"), &columns, Postgres).unwrap(),
+            Some(cols(&[r#""id""#]))
+        );
+        assert_eq!(
+            resolve_key_columns(&key("Id"), &columns, Snowflake).unwrap(),
+            Some(cols(&[r#""ID""#]))
+        );
+        // The generated ON CONFLICT names the right one.
+        assert!(row_statement(&key(r#""ID""#), &columns, Postgres)
+            .unwrap()
+            .contains(r#"ON CONFLICT ("ID") DO UPDATE SET "id" = EXCLUDED."id", "name" = EXCLUDED."name""#));
+        // A quoted key never matches a column of different case.
+        let only_upper = cols(&[r#""ID""#, "name"]);
+        assert!(resolve_key_columns(&key(r#""id""#), &only_upper, Postgres).is_err());
+        assert!(resolve_key_columns(&key(r#""id""#), &only_upper, Snowflake).is_err());
+        // ...nor a plain column that folds to another case.
+        assert!(resolve_key_columns(&key(r#""ID""#), &cols(&["id"]), Postgres).is_err());
+        assert!(resolve_key_columns(&key(r#""id""#), &cols(&["id"]), Snowflake).is_err());
+        assert_eq!(
+            resolve_key_columns(&key(r#""ID""#), &cols(&["id"]), Snowflake).unwrap(),
+            Some(cols(&["id"]))
+        );
+        // DuckDB resolves identifiers case-insensitively, quoted or not.
+        assert_eq!(
+            resolve_key_columns(&key(r#""ID""#), &cols(&["id"]), DuckDb).unwrap(),
+            Some(cols(&["id"]))
+        );
     }
 
     #[test]
@@ -2449,11 +2663,23 @@ mod tests {
         );
         assert!(write_statement(&c, &cols(&["id", "name"]), &empty, Dialect::Postgres).is_err());
         assert!(snowflake_write_batches(&c, &cols(&["id", "name"]), &[]).is_err());
-        // Unknown columns (empty HTTP source, no mapping): nothing to check.
+    }
+
+    #[test]
+    fn unknown_columns_on_an_empty_source_skip_key_validation_and_write_nothing() {
+        // Deliberate: an empty HTTP source without a mapping has no known
+        // columns, so the key can't be verified -- but such a run writes no
+        // rows, so a wrong key can't do harm, and failing would break valid
+        // empty runs.  The key is checked on the first run that has rows.
+        let empty: Vec<Vec<serde_json::Value>> = Vec::new();
         let c = upsert_config(serde_json::json!({
             "type": "postgres", "table": "t", "key_columns": "nope"
         }));
         assert_eq!(write_statement(&c, &[], &empty, Dialect::Postgres).unwrap(), None);
+        assert!(snowflake_write_batches(&c, &[], &[]).unwrap().is_empty());
+        // With rows, the columns are known and the bad key is rejected.
+        let rows = vec![vec![serde_json::json!(1)]];
+        assert!(write_statement(&c, &cols(&["id"]), &rows, Dialect::Postgres).is_err());
     }
 
     #[test]
@@ -2485,15 +2711,16 @@ mod tests {
              WHEN MATCHED THEN UPDATE SET name = source.name \
              WHEN NOT MATCHED THEN INSERT (id, name) VALUES (source.id, source.name)"
         );
-        // Quoted %s and %% (literal percent) are not placeholders.
+        // Quoted %s and %% (literal percent) are not placeholders; comment
+        // text is left untouched.
         assert_eq!(
             bind_custom_query(
-                "INSERT INTO t (id, name) VALUES (%s, %s || '%s' || '100%%') -- 5 %% off",
+                "INSERT INTO t (id, name) VALUES (%s, %s || '%s' || '100%%' || 5 %% 2) -- 5 %% off",
                 BindStyle::Dollar,
                 &columns
             )
             .unwrap(),
-            "INSERT INTO t (id, name) VALUES ($1, $2 || '%s' || '100%%') -- 5 % off"
+            "INSERT INTO t (id, name) VALUES ($1, $2 || '%s' || '100%%' || 5 % 2) -- 5 %% off"
         );
         // $n still works and passes through untouched on Postgres / DuckDB.
         assert_eq!(
@@ -2508,6 +2735,85 @@ mod tests {
             bind_custom_query("INSERT INTO t VALUES (%s, $2)", BindStyle::Dollar, &columns)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn placeholders_in_comments_and_dollar_quotes_are_ignored() {
+        let columns = cols(&["id", "name"]);
+        // `%s` in a line comment is neither counted nor replaced.
+        let q = "INSERT INTO t (id, name) -- binds %s, %s, %s\nVALUES (%s, %s)";
+        assert_eq!(
+            bind_custom_query(q, BindStyle::Dollar, &columns).unwrap(),
+            "INSERT INTO t (id, name) -- binds %s, %s, %s\nVALUES ($1, $2)"
+        );
+        // ...nor in a block comment (which may span lines).
+        let q = "/* upsert: %s\n %s %s */ INSERT INTO t VALUES (%s, /* %s */ %s)";
+        assert_eq!(
+            bind_custom_query(q, BindStyle::Question, &columns).unwrap(),
+            "/* upsert: %s\n %s %s */ INSERT INTO t VALUES (?, /* %s */ ?)"
+        );
+        // A line comment ends at the newline; code after it is scanned.
+        let (_, percents, _) = rewrite_placeholders("-- %s\n%s -- %s", |_| None);
+        assert_eq!(percents, 1);
+        // `$$...$$` and `$tag$...$tag$` text: `$n` and `%s` inside are text.
+        let q = "INSERT INTO t VALUES (%s, %s || $$ costs $1 or %s $$ || $fn$ $2 'x %s $fn$)";
+        assert_eq!(
+            bind_custom_query(q, BindStyle::Dollar, &columns).unwrap(),
+            "INSERT INTO t VALUES ($1, $2 || $$ costs $1 or %s $$ || $fn$ $2 'x %s $fn$)"
+        );
+        let (_, percents, dollars) =
+            rewrite_placeholders("SELECT $$ $1 $$, $a$ $$ %s $a$, $3", |_| None);
+        assert_eq!((percents, dollars), (0, 1));
+        // So a dollar-quoted `$1` no longer counts as mixing forms.
+        assert!(bind_custom_query("SELECT %s, %s, $$ $1 $$", BindStyle::Dollar, &columns).is_ok());
+        // Snowflake literal substitution skips them too.
+        assert_eq!(
+            substitute_literals(
+                "INSERT INTO t VALUES (%s, %s) -- %s\n/* $1 */",
+                &columns,
+                &cols(&["1", "'a'"])
+            )
+            .unwrap(),
+            "INSERT INTO t VALUES (1, 'a') -- %s\n/* $1 */"
+        );
+        // `$` inside an identifier is neither a placeholder nor a quote.
+        let (sql, _, dollars) = rewrite_placeholders("SELECT c$1, x$y$ FROM t WHERE a = $1", |ph| {
+            matches!(ph, Placeholder::Dollar(1)).then(|| "?".to_string())
+        });
+        assert_eq!(sql, "SELECT c$1, x$y$ FROM t WHERE a = ?");
+        assert_eq!(dollars, 1);
+    }
+
+    #[test]
+    fn integral_strings_parse_exactly() {
+        use serde_json::json;
+        use tokio_postgres::types::Type;
+        let sf = CellKind::SnowflakeText;
+        // 2^53 + 1: an f64 round-trip would give 9007199254740992.
+        for s in ["9007199254740993", "9007199254740993.0", "9007199254740993.000", "+9007199254740993."] {
+            assert_eq!(json_integer(&json!(s)), Some(9_007_199_254_740_993), "{s}");
+            assert_eq!(
+                encode(json!(s), Type::INT8, sf),
+                Ok((false, Some(9_007_199_254_740_993i64.to_be_bytes().to_vec()))),
+                "{s}"
+            );
+        }
+        assert_eq!(json_integer(&json!("-42.00")), Some(-42));
+        assert_eq!(json_integer(&json!(" 7 ")), Some(7));
+        assert_eq!(json_integer(&json!("9223372036854775807.0")), Some(i64::MAX));
+        assert_eq!(json_integer(&json!("-9223372036854775808")), Some(i64::MIN));
+        // Fractions, exponents, out-of-range and junk are conversion errors.
+        for s in ["1.5", "9007199254740993.01", "9223372036854775808", "1e3", ".0", "-", "1.2.0", "0x10", ""] {
+            assert_eq!(json_integer(&json!(s)), None, "{s}");
+            assert!(encode(json!(s), Type::INT8, sf).is_err(), "{s}");
+        }
+        assert!(encode(json!("70000.0"), Type::INT2, sf).is_err());
+        // JSON numbers: integers exact; whole floats in range only.
+        assert_eq!(json_integer(&json!(9_007_199_254_740_993_i64)), Some(9_007_199_254_740_993));
+        assert_eq!(json_integer(&json!(42.0)), Some(42));
+        assert_eq!(json_integer(&json!(42.5)), None);
+        assert_eq!(json_integer(&json!(u64::MAX)), None);
+        assert_eq!(json_integer(&json!(1e19)), None);
     }
 
     #[test]
