@@ -49,7 +49,15 @@ pub struct ShellConfig {
     pub cwd: Option<String>,
 
     /// Environment variables.
-    #[serde(default)]
+    ///
+    /// Values are coerced to strings. A template renders with the value's
+    /// own type, so `{{ workload.replicas }}` arrives as a number and an
+    /// explicit null arrives as null; an env var is a string at the
+    /// process boundary either way (noetl/tools#130). Null becomes `""`
+    /// so a playbook guard that checks the variable can still run.
+    /// Objects and arrays are rejected: an env var has no container-shaped
+    /// value, and stringifying one would hide the mistake.
+    #[serde(default, deserialize_with = "deserialize_env")]
     pub env: HashMap<String, String>,
 
     /// Timeout in seconds.
@@ -82,6 +90,31 @@ fn default_shell() -> String {
 
 fn default_capture() -> bool {
     true
+}
+
+/// Coerce env values to strings. See [`ShellConfig::env`].
+fn deserialize_env<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let raw = HashMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    let mut env = HashMap::with_capacity(raw.len());
+    for (key, value) in raw {
+        let text = match value {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::String(s) => s,
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            other => {
+                return Err(D::Error::custom(format!(
+                    "env.{key} must be a string, number, bool, or null; got {other}"
+                )));
+            }
+        };
+        env.insert(key, text);
+    }
+    Ok(env)
 }
 
 impl ShellConfig {
@@ -698,5 +731,154 @@ mod tests {
         let value = serde_json::to_value(&legacy).unwrap();
         assert_eq!(value["cmds"], serde_json::json!(["a", "b"]));
         assert!(value.get("command").is_none());
+    }
+
+    /// noetl/tools#130. A missing env template used to render as JSON
+    /// null, and `HashMap<String, String>` rejected the step before the
+    /// command ran. The guard itself must run and exit 2.
+    #[tokio::test]
+    async fn test_shell_env_missing_template_runs_guard() {
+        let tool = ShellTool::new();
+        let config = shell_tool_config(serde_json::json!({
+            "command": "[ -n \"$NAME\" ] || { echo \"refusing: no resource\" >&2; exit 2; }",
+            "env": {"NAME": "{{ workload.mcp_resource.metadata.name }}"}
+        }));
+        let mut ctx = ExecutionContext::default();
+        ctx.set_variable(
+            "workload",
+            serde_json::json!({"empty": "", "obj": {"a": 1}}),
+        );
+        let result = tool.execute(&config, &ctx).await.unwrap();
+        assert_eq!(result.exit_code, Some(2), "guard must run, got {result:?}");
+        assert!(
+            result
+                .stderr
+                .as_deref()
+                .unwrap_or("")
+                .contains("refusing: no resource"),
+            "got {result:?}"
+        );
+    }
+
+    /// A present name is passed through, and an empty string already in
+    /// the context stays empty (the guard still fires).
+    #[tokio::test]
+    async fn test_shell_env_present_and_empty_string() {
+        let tool = ShellTool::new();
+        let config = shell_tool_config(serde_json::json!({
+            "command": "printf '%s' \"[$NAME]\"",
+            "env": {"NAME": "{{ workload.mcp_resource.metadata.name }}"}
+        }));
+        let mut ctx = ExecutionContext::default();
+        ctx.set_variable(
+            "workload",
+            serde_json::json!({"mcp_resource": {"metadata": {"name": "ehgraph-demo"}}}),
+        );
+        let result = tool.execute(&config, &ctx).await.unwrap();
+        assert_eq!(result.stdout.as_deref(), Some("[ehgraph-demo]\n"));
+
+        let config = shell_tool_config(serde_json::json!({
+            "command": "printf '%s' \"[$NAME]\"",
+            "env": {"NAME": "{{ workload.empty }}"}
+        }));
+        let mut ctx = ExecutionContext::default();
+        ctx.set_variable("workload", serde_json::json!({"empty": ""}));
+        let result = tool.execute(&config, &ctx).await.unwrap();
+        assert_eq!(result.stdout.as_deref(), Some("[]\n"));
+    }
+
+    /// noetl/tools#130. `{{ workload.replicas }}` is a number. Env values
+    /// are strings, so the number is stringified instead of failing
+    /// config parsing. Bools and an explicit null do the same; null
+    /// becomes `""`.
+    #[tokio::test]
+    async fn test_shell_env_scalar_templates_are_strings() {
+        let tool = ShellTool::new();
+        let config = shell_tool_config(serde_json::json!({
+            "command": "printf '%s' \"$REPLICAS|$DEBUG|[$NAME]\"",
+            "env": {
+                "REPLICAS": "{{ workload.replicas }}",
+                "DEBUG": "{{ workload.debug }}",
+                "NAME": "{{ workload.name }}"
+            }
+        }));
+        let mut ctx = ExecutionContext::default();
+        ctx.set_variable(
+            "workload",
+            serde_json::json!({"replicas": 1, "debug": true, "name": null}),
+        );
+        let result = tool.execute(&config, &ctx).await.unwrap();
+        assert!(result.is_success(), "got {result:?}");
+        assert_eq!(result.stdout.as_deref(), Some("1|true|[]\n"));
+    }
+
+    /// A digits-only string stays a string all the way to the process.
+    /// Stringifying a JSON number would look the same for this value,
+    /// so the type is asserted on the template engine; this checks the
+    /// shell path does not truncate or decorate it.
+    #[tokio::test]
+    async fn test_shell_env_digit_string_is_unchanged() {
+        let tool = ShellTool::new();
+        let mut ctx = ExecutionContext::default();
+        ctx.set_variable(
+            "workload",
+            serde_json::json!({"execution_id": "387521147429720064"}),
+        );
+        let config = shell_tool_config(serde_json::json!({
+            "command": "printf '%s' \"$EXECUTION_ID\"",
+            "env": {"EXECUTION_ID": "{{ workload.execution_id }}"}
+        }));
+        let result = tool.execute(&config, &ctx).await.unwrap();
+        assert_eq!(result.stdout.as_deref(), Some("387521147429720064\n"));
+    }
+
+    /// Literal scalars in the config (no template) take the same path.
+    #[test]
+    fn test_shell_env_literal_scalars_coerce() {
+        let cfg: ShellConfig = serde_json::from_value(serde_json::json!({
+            "command": "printf '%s' \"$PORT\"",
+            "env": {"PORT": 5432, "RATIO": 1.5, "DEBUG": false, "NAME": null, "HOST": "db"}
+        }))
+        .unwrap();
+        assert_eq!(cfg.env.get("PORT").map(String::as_str), Some("5432"));
+        assert_eq!(cfg.env.get("RATIO").map(String::as_str), Some("1.5"));
+        assert_eq!(cfg.env.get("DEBUG").map(String::as_str), Some("false"));
+        assert_eq!(cfg.env.get("NAME").map(String::as_str), Some(""));
+        assert_eq!(cfg.env.get("HOST").map(String::as_str), Some("db"));
+    }
+
+    /// An object or array is an authoring mistake, not a scalar to stringify.
+    #[test]
+    fn test_shell_env_container_value_is_rejected() {
+        let err = serde_json::from_value::<ShellConfig>(serde_json::json!({
+            "command": "echo hi",
+            "env": {"NAME": {"a": 1}}
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("env.NAME"), "{err}");
+
+        let err = serde_json::from_value::<ShellConfig>(serde_json::json!({
+            "command": "echo hi",
+            "env": {"NAME": ["x"]}
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("env.NAME"), "{err}");
+    }
+
+    /// Through the tool, a rendered object still fails the step.
+    #[tokio::test]
+    async fn test_shell_env_rendered_object_is_rejected() {
+        let tool = ShellTool::new();
+        let config = shell_tool_config(serde_json::json!({
+            "command": "echo hi",
+            "env": {"NAME": "{{ workload.obj }}"}
+        }));
+        let mut ctx = ExecutionContext::default();
+        ctx.set_variable("workload", serde_json::json!({"obj": {"a": 1}}));
+        let err = tool.execute(&config, &ctx).await.unwrap_err();
+        match err {
+            ToolError::Configuration(msg) => assert!(msg.contains("env.NAME"), "{msg}"),
+            other => panic!("expected configuration error, got {other:?}"),
+        }
     }
 }
