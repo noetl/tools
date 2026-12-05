@@ -2,18 +2,36 @@
 //!
 //! # Write semantics
 //!
-//! * **Column order.**  Values bind positionally in *transfer column order*:
-//!   the source `SELECT` column order for Postgres / DuckDB / Snowflake
-//!   sources, and the target column names sorted alphabetically for HTTP
-//!   sources (the `mapping` keys, or the first JSON row's keys).  `mapping` is
-//!   a map with no order of its own, so the sort is what keeps the order (and
-//!   therefore a custom `target.query`'s placeholders) deterministic.
+//! * **`mapping`** is `target column -> source column` for every source.  With
+//!   a mapping only the mapped target columns are written; a SQL source must
+//!   return every mapped source column.
+//! * **Column order.**  Values bind positionally in *transfer column order*.
+//!   For Postgres / DuckDB / Snowflake sources that is the source `SELECT`
+//!   column order (with a mapping: the order of the mapped source columns,
+//!   ties broken by target name).  For HTTP sources it is the target column
+//!   names sorted alphabetically (the `mapping` keys, or the first JSON row's
+//!   keys).  `mapping` is a map with no order of its own, so this rule is what
+//!   keeps the order (and a custom `target.query`'s placeholders) deterministic.
 //! * **`target.query`** replaces the generated statement (and may replace
 //!   `target.table`).  Placeholders use the documented `%s` form, bound in
 //!   transfer column order: Postgres gets `$1..$n` binds, DuckDB `?` binds, and
 //!   Snowflake (no bind params over the SQL API) SQL-escaped literals.  `%%`
 //!   is a literal `%`.  Explicit `$n` placeholders are also accepted (not
-//!   mixed with `%s`).
+//!   mixed with `%s`).  The query text is used as written (no quoting).
+//! * **Postgres binding.**  Every Postgres write statement (generated or
+//!   custom) is prepared once and each value is converted to the type the
+//!   server reports for its parameter (int2/int4/int8, float4/float8, bool,
+//!   json/jsonb natively; numeric, timestamps, dates and every other type
+//!   in text format, parsed by Postgres).  No casts are needed in a custom
+//!   query.  Snowflake cells (always strings) get the same treatment, with
+//!   Snowflake's epoch timestamp / date shapes reformatted first.
+//! * **Identifiers.**  Generated SQL quotes table (each `schema.table` part),
+//!   column and key names.  A plain name (`[A-Za-z_][A-Za-z0-9_$]*`) is first
+//!   case-folded the way the backend folds unquoted names (lower on Postgres,
+//!   upper on Snowflake, unchanged on DuckDB, which matches case-insensitively),
+//!   so it resolves exactly as the unquoted name did; reserved words now work.
+//!   Any other name is quoted verbatim, embedded `"` doubled.  A name written
+//!   already quoted (`"MixedCase"`) is kept as written.
 //! * **`mode: upsert`** needs `target.key_columns` (alias `target.key`) or a
 //!   custom `target.query`.  Postgres / DuckDB generate
 //!   `INSERT ... ON CONFLICT (keys) DO UPDATE SET c = EXCLUDED.c`; Snowflake
@@ -139,40 +157,140 @@ fn sql_literal(value: &serde_json::Value) -> String {
     }
 }
 
-/// Coerce a Snowflake SQL-API cell (always a JSON string, or null) into the
-/// text param the typed `$n::text::<udt>` cast expects.  Snowflake timestamps
-/// arrive in an internal `<epoch_seconds>.<nanos> <tz_offset_minutes>` shape
-/// that Postgres can't parse, so for timestamp columns we reformat to RFC3339
-/// first.  Non-string values (from non-Snowflake callers) are stringified.
-fn coerce_snowflake_value(udt: Option<&String>, value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Null => serde_json::Value::Null,
-        serde_json::Value::String(s) => {
-            if udt.map(|u| u.starts_with("timestamp")).unwrap_or(false) {
-                if let Some(iso) = snowflake_timestamp_to_rfc3339(&s) {
-                    return serde_json::Value::String(iso);
-                }
-            }
-            serde_json::Value::String(s)
-        }
-        other => serde_json::Value::String(other.to_string()),
+/// How a source delivers its cell values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CellKind {
+    /// Natively typed JSON (Postgres / DuckDB / HTTP sources).
+    Native,
+    /// Snowflake SQL-API cells: every value is a string (or null).
+    SnowflakeText,
+}
+
+/// A Postgres bind param sent in *text* format, so the server parses it with
+/// the parameter type's own input function.  It therefore binds to any type
+/// (numeric, timestamptz, date, uuid, int4, ...), which the binary encodings
+/// of Rust types can't do (`String` only binds to text types, `i64` only to
+/// int8).
+#[derive(Debug)]
+struct PgText(String);
+
+impl tokio_postgres::types::ToSql for PgText {
+    fn to_sql(
+        &self,
+        _ty: &tokio_postgres::types::Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+
+    fn accepts(_ty: &tokio_postgres::types::Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _ty: &tokio_postgres::types::Type) -> tokio_postgres::types::Format {
+        tokio_postgres::types::Format::Text
+    }
+
+    fn to_sql_checked(
+        &self,
+        ty: &tokio_postgres::types::Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        self.to_sql(ty, out)
     }
 }
 
-/// Coerce a native JSON value from an HTTP source into the text param a typed
-/// `$n::text::<udt>` cast expects.  HTTP JSON integers deserialize to Rust
-/// `i64` (int8); tokio-postgres refuses to implicitly narrow `i64` -> `int4`,
-/// so a source integer can't bind to an `INTEGER` target column.  Binding the
-/// value as text and letting Postgres cast it (`'42'::text::int4`) sidesteps
-/// the mismatch and generalises to numeric / bool / jsonb / timestamptz target
-/// columns.  Strings pass through unchanged; objects / arrays stringify to JSON
-/// text (which `::jsonb` parses); null stays null.
-fn coerce_http_value(value: serde_json::Value) -> serde_json::Value {
+type PgParam = Box<dyn tokio_postgres::types::ToSql + Sync + Send>;
+
+/// A JSON value as an integer: a JSON integer, a whole float, or a string
+/// holding one (Snowflake `NUMBER` cells are strings like `"42"` / `"42.00"`).
+fn json_integer(value: &serde_json::Value) -> Option<i64> {
+    let whole = |f: f64| (f.fract() == 0.0 && f.abs() < 9.2e18).then_some(f as i64);
     match value {
-        serde_json::Value::Null => serde_json::Value::Null,
-        serde_json::Value::String(s) => serde_json::Value::String(s),
-        other => serde_json::Value::String(other.to_string()),
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().and_then(whole)),
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            s.parse::<i64>()
+                .ok()
+                .or_else(|| s.parse::<f64>().ok().and_then(whole))
+        }
+        serde_json::Value::Bool(b) => Some(*b as i64),
+        _ => None,
     }
+}
+
+fn json_float(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Convert a source value to a bind param of the Postgres parameter type `ty`
+/// (as reported by the prepared statement).  int2/int4/int8, float4/float8,
+/// bool and json/jsonb bind natively; numeric, timestamps, dates and every
+/// other type bind in text format and Postgres parses them.  Snowflake cells
+/// are strings: their epoch timestamp (`"<secs>.<nanos> <tzmin>"`) and date
+/// (days since epoch) shapes are reformatted, and a jsonb cell's text is
+/// parsed as JSON.
+fn json_to_pg_param(
+    value: &serde_json::Value,
+    ty: &tokio_postgres::types::Type,
+    cells: CellKind,
+) -> Result<PgParam, String> {
+    use serde_json::Value as V;
+    use tokio_postgres::types::Type;
+
+    if value.is_null() {
+        return Ok(Box::new(Option::<PgText>::None));
+    }
+    let text = || match value {
+        V::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let bad = || format!("cannot convert {value} to Postgres type {ty}");
+    let int = || json_integer(value).ok_or_else(bad);
+    Ok(match *ty {
+        Type::BOOL => match value {
+            V::Bool(b) => Box::new(*b),
+            V::Number(_) => Box::new(json_integer(value).ok_or_else(bad)? != 0),
+            // Postgres parses true/false/t/f/yes/no/on/off/1/0.
+            _ => Box::new(PgText(text())),
+        },
+        Type::INT2 => Box::new(i16::try_from(int()?).map_err(|_| bad())?),
+        Type::INT4 => Box::new(i32::try_from(int()?).map_err(|_| bad())?),
+        Type::INT8 => Box::new(int()?),
+        Type::FLOAT4 => Box::new(json_float(value).ok_or_else(bad)? as f32),
+        Type::FLOAT8 => Box::new(json_float(value).ok_or_else(bad)?),
+        Type::JSON | Type::JSONB => Box::new(match (cells, value) {
+            (CellKind::SnowflakeText, V::String(s)) => {
+                serde_json::from_str(s).unwrap_or_else(|_| value.clone())
+            }
+            _ => value.clone(),
+        }),
+        Type::TIMESTAMP | Type::TIMESTAMPTZ => Box::new(PgText(match (cells, value) {
+            (CellKind::SnowflakeText, V::String(s)) => {
+                snowflake_timestamp_to_rfc3339(s).unwrap_or_else(|| s.clone())
+            }
+            _ => text(),
+        })),
+        Type::DATE => Box::new(PgText(match (cells, value) {
+            (CellKind::SnowflakeText, V::String(s)) => s
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .and_then(|days| {
+                    chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?
+                        .checked_add_signed(chrono::Duration::days(days))
+                })
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| s.clone()),
+            _ => text(),
+        })),
+        _ => Box::new(PgText(text())),
+    })
 }
 
 /// Convert Snowflake's internal timestamp string (`"<epoch_seconds>.<nanos>
@@ -295,12 +413,21 @@ fn validate_write_config(config: &TransferConfig) -> Result<(), ToolError> {
     }
 }
 
-/// Resolve the key columns for a generated upsert (None for other modes),
-/// checking every key column is among the transferred columns.
-fn resolve_key_columns<'a>(
-    config: &'a TransferConfig,
+/// An identifier with any surrounding double quotes removed, for matching.
+fn bare_ident(name: &str) -> &str {
+    let n = name.trim();
+    n.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(n)
+}
+
+/// Resolve the key columns for a generated upsert (None for other modes):
+/// every key must match a transferred column (case-insensitively, ignoring
+/// quotes), and the transferred column's own spelling is returned.
+fn resolve_key_columns(
+    config: &TransferConfig,
     columns: &[String],
-) -> Result<Option<&'a [String]>, ToolError> {
+) -> Result<Option<Vec<String>>, ToolError> {
     if !matches!(config.mode, TransferMode::Upsert) {
         return Ok(None);
     }
@@ -310,16 +437,173 @@ fn resolve_key_columns<'a>(
                 .to_string(),
         )
     })?;
-    for k in keys {
-        if !columns.iter().any(|c| c.eq_ignore_ascii_case(k)) {
-            return Err(ToolError::Configuration(format!(
-                "Upsert key column '{}' is not among the transferred columns ({})",
-                k,
-                columns.join(", ")
-            )));
+    keys.iter()
+        .map(|k| {
+            columns
+                .iter()
+                .find(|c| bare_ident(c).eq_ignore_ascii_case(bare_ident(k)))
+                .cloned()
+                .ok_or_else(|| {
+                    ToolError::Configuration(format!(
+                        "Upsert key column '{}' is not among the transferred columns ({})",
+                        k,
+                        columns.join(", ")
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// Check the write statement's shape against the transferred columns before
+/// any batching or writing, even when the source returned no rows: a custom
+/// `target.query` must have one `%s` per column; a generated upsert's keys
+/// must be transferred columns.  Skipped when the columns are unknown (an
+/// empty HTTP source without a `mapping`, or an empty Postgres source whose
+/// query could not be described), since there is nothing to check against.
+fn validate_columns(config: &TransferConfig, columns: &[String]) -> Result<(), ToolError> {
+    if columns.is_empty() {
+        return Ok(());
+    }
+    match custom_write_query(&config.target) {
+        Some(q) => {
+            let (_, percents, dollars) = rewrite_placeholders(q, |_| None);
+            check_placeholder_counts(percents, dollars, columns)
+        }
+        None => resolve_key_columns(config, columns).map(|_| ()),
+    }
+}
+
+/// SQL dialect for generated identifiers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Dialect {
+    Postgres,
+    DuckDb,
+    Snowflake,
+}
+
+/// Quote one identifier for `dialect`.  A plain name is case-folded the way
+/// the backend folds an unquoted name (so `MyCol` still means `mycol` on
+/// Postgres and `MYCOL` on Snowflake) and then quoted, which keeps the old
+/// unquoted meaning while making reserved words safe.  Any other name
+/// (spaces, punctuation, HTTP field names) is quoted verbatim with embedded
+/// `"` doubled.  An already well-formed quoted name is kept as written.
+fn quote_ident(name: &str, dialect: Dialect) -> String {
+    if name.len() >= 2 && name.starts_with('"') && name.ends_with('"') {
+        let inner = &name[1..name.len() - 1];
+        if !inner.replace("\"\"", "").contains('"') {
+            return name.to_string();
         }
     }
-    Ok(Some(keys))
+    let mut chars = name.chars();
+    let plain = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    let folded = match (plain, dialect) {
+        (true, Dialect::Postgres) => name.to_ascii_lowercase(),
+        (true, Dialect::Snowflake) => name.to_ascii_uppercase(),
+        _ => name.to_string(),
+    };
+    format!("\"{}\"", folded.replace('"', "\"\""))
+}
+
+/// Quote a possibly qualified table name (`db.schema.table`), each part on
+/// its own; dots inside a quoted part don't split it.
+fn quote_table(name: &str, dialect: Dialect) -> String {
+    let mut parts = vec![String::new()];
+    let mut in_quotes = false;
+    for ch in name.trim().chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                parts.last_mut().unwrap().push(ch);
+            }
+            '.' if !in_quotes => parts.push(String::new()),
+            _ => parts.last_mut().unwrap().push(ch),
+        }
+    }
+    parts
+        .iter()
+        .map(|p| quote_ident(p.trim(), dialect))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn quote_all(names: &[String], dialect: Dialect) -> Vec<String> {
+    names.iter().map(|n| quote_ident(n, dialect)).collect()
+}
+
+/// Transfer columns for a SQL source: `(target columns, source columns)`,
+/// index-aligned.  Without a mapping both are the source columns in SELECT
+/// order.  With a mapping (`target -> source`) the pairs are ordered by the
+/// source column's SELECT position, then target name; every mapped source
+/// column must be returned by the source (matched case-insensitively, the
+/// source's own spelling is used to read the row).  When the source schema is
+/// unknown (`source_columns` empty) the pairs are sorted by target name.
+fn sql_transfer_columns(
+    source_columns: &[String],
+    mapping: Option<&HashMap<String, String>>,
+) -> Result<(Vec<String>, Vec<String>), ToolError> {
+    let Some(mapping) = mapping else {
+        return Ok((source_columns.to_vec(), source_columns.to_vec()));
+    };
+    let mut pairs: Vec<(usize, String, String)> = Vec::with_capacity(mapping.len());
+    for (target, source) in mapping {
+        if source_columns.is_empty() {
+            pairs.push((0, target.clone(), source.clone()));
+            continue;
+        }
+        let pos = source_columns
+            .iter()
+            .position(|c| c == source)
+            .or_else(|| {
+                source_columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(bare_ident(source)))
+            })
+            .ok_or_else(|| {
+                ToolError::Configuration(format!(
+                    "target.mapping maps '{}' to source column '{}', which the source query does not return ({})",
+                    target,
+                    source,
+                    source_columns.join(", ")
+                ))
+            })?;
+        pairs.push((pos, target.clone(), source_columns[pos].clone()));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(pairs.into_iter().map(|(_, t, s)| (t, s)).unzip())
+}
+
+/// Transfer columns for an HTTP source: `(target columns, source fields)`,
+/// sorted by target name (the `mapping` keys, or the first row's keys).
+fn http_transfer_columns(
+    rows: &[serde_json::Value],
+    mapping: Option<&HashMap<String, String>>,
+) -> Result<(Vec<String>, Vec<String>), ToolError> {
+    let mut pairs: Vec<(String, String)> = match mapping {
+        Some(m) => m.iter().map(|(t, s)| (t.clone(), s.clone())).collect(),
+        None => match rows.first() {
+            Some(serde_json::Value::Object(obj)) => {
+                obj.keys().map(|k| (k.clone(), k.clone())).collect()
+            }
+            Some(_) => {
+                return Err(ToolError::Configuration(
+                    "Cannot determine columns from HTTP data".to_string(),
+                ))
+            }
+            None => Vec::new(),
+        },
+    };
+    pairs.sort();
+    Ok(pairs.into_iter().unzip())
+}
+
+/// Read `sources` (field names) out of a source row, null for missing fields.
+fn row_values(row: &serde_json::Value, sources: &[String]) -> Vec<serde_json::Value> {
+    sources
+        .iter()
+        .map(|s| row.get(s).cloned().unwrap_or(serde_json::Value::Null))
+        .collect()
 }
 
 /// A positional placeholder in a custom `target.query`.
@@ -460,27 +744,40 @@ fn substitute_literals(
 }
 
 /// Build the per-row write statement for a Postgres or DuckDB target (both
-/// accept `ON CONFLICT ... DO UPDATE SET col = EXCLUDED.col`).  `placeholders`
-/// are the already-rendered bind expressions, one per column.
+/// accept `ON CONFLICT ... DO UPDATE SET col = EXCLUDED.col`) with quoted
+/// identifiers and `$n` (Postgres) or `?` (DuckDB) binds.  `key_columns` are
+/// transferred column names (see [`resolve_key_columns`]).
 fn build_insert_statement(
     target_table: &str,
     columns: &[String],
-    placeholders: &[String],
     key_columns: Option<&[String]>,
+    dialect: Dialect,
 ) -> String {
+    let placeholders: Vec<String> = (1..=columns.len())
+        .map(|i| match dialect {
+            Dialect::DuckDb => "?".to_string(),
+            _ => format!("${i}"),
+        })
+        .collect();
     let mut stmt = format!(
         "INSERT INTO {} ({}) VALUES ({})",
-        target_table,
-        columns.join(", "),
+        quote_table(target_table, dialect),
+        quote_all(columns, dialect).join(", "),
         placeholders.join(", ")
     );
     if let Some(keys) = key_columns {
         let updates: Vec<String> = columns
             .iter()
-            .filter(|c| !keys.iter().any(|k| k.eq_ignore_ascii_case(c)))
-            .map(|c| format!("{c} = EXCLUDED.{c}"))
+            .filter(|c| !keys.contains(c))
+            .map(|c| {
+                let q = quote_ident(c, dialect);
+                format!("{q} = EXCLUDED.{q}")
+            })
             .collect();
-        stmt.push_str(&format!(" ON CONFLICT ({})", keys.join(", ")));
+        stmt.push_str(&format!(
+            " ON CONFLICT ({})",
+            quote_all(keys, dialect).join(", ")
+        ));
         if updates.is_empty() {
             stmt.push_str(" DO NOTHING");
         } else {
@@ -491,16 +788,19 @@ fn build_insert_statement(
 }
 
 /// The per-row statement a Postgres / DuckDB writer prepares: the custom
-/// `target.query` (with `%s` converted to `style`), or a generated `INSERT` /
-/// `INSERT ... ON CONFLICT` on `target.table`.  Fails (before any write) on a
-/// bad key column or a placeholder-count mismatch.
+/// `target.query` (with `%s` converted to the dialect's binds), or a
+/// generated `INSERT` / `INSERT ... ON CONFLICT` on `target.table`.  Fails
+/// (before any write) on a bad key column or a placeholder-count mismatch.
 fn row_statement(
     config: &TransferConfig,
     columns: &[String],
-    placeholders: &[String],
-    style: BindStyle,
+    dialect: Dialect,
 ) -> Result<String, ToolError> {
     if let Some(q) = custom_write_query(&config.target) {
+        let style = match dialect {
+            Dialect::DuckDb => BindStyle::Question,
+            _ => BindStyle::Dollar,
+        };
         return bind_custom_query(q, style, columns);
     }
     let table = target_table(&config.target).ok_or_else(|| {
@@ -509,35 +809,44 @@ fn row_statement(
         )
     })?;
     let keys = resolve_key_columns(config, columns)?;
-    Ok(build_insert_statement(table, columns, placeholders, keys))
+    Ok(build_insert_statement(table, columns, keys.as_deref(), dialect))
 }
 
-/// `$1..$n` placeholders for a Postgres target.  A column with a known target
-/// type gets `$n::text::<udt>` (its value is bound as text); others bind
-/// natively as `$n`.
-fn pg_placeholders(columns: &[String], col_types: &HashMap<String, String>) -> Vec<String> {
-    columns
-        .iter()
-        .enumerate()
-        .map(|(i, col)| match col_types.get(&col.to_lowercase()) {
-            Some(udt) => format!("${}::text::{}", i + 1, udt),
-            None => format!("${}", i + 1),
-        })
-        .collect()
+/// Validate and build the Postgres / DuckDB write statement for a transfer.
+/// Validation runs even when `rows` is empty (see [`validate_columns`]).
+/// Returns `None` when there is nothing to write; errors when there are rows
+/// but no columns to write them to.
+fn write_statement<T>(
+    config: &TransferConfig,
+    columns: &[String],
+    rows: &[T],
+    dialect: Dialect,
+) -> Result<Option<String>, ToolError> {
+    validate_columns(config, columns)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if columns.is_empty() {
+        return Err(ToolError::Configuration(
+            "Transfer source rows have no columns to write".to_string(),
+        ));
+    }
+    row_statement(config, columns, dialect).map(Some)
 }
 
 /// Build one Snowflake `MERGE` upserting a chunk of rows (SQL literals) on
-/// `keys`.  Rows repeating a key within the chunk keep only the last one, so
-/// the MERGE never matches one target row twice.
+/// `keys` (transferred column names).  Rows repeating a key within the chunk
+/// keep only the last one, so the MERGE never matches one target row twice.
 fn build_snowflake_merge(
     target_table: &str,
     columns: &[String],
     rows: &[Vec<String>],
     keys: &[String],
 ) -> String {
+    let q = |c: &String| quote_ident(c, Dialect::Snowflake);
     let key_idx: Vec<usize> = keys
         .iter()
-        .filter_map(|k| columns.iter().position(|c| c.eq_ignore_ascii_case(k)))
+        .filter_map(|k| columns.iter().position(|c| c == k))
         .collect();
     let mut seen = std::collections::HashSet::new();
     let mut deduped: Vec<&Vec<String>> = rows
@@ -553,21 +862,24 @@ fn build_snowflake_merge(
             let cols: Vec<String> = columns
                 .iter()
                 .zip(row.iter())
-                .map(|(c, v)| format!("{v} AS {c}"))
+                .map(|(c, v)| format!("{v} AS {}", q(c)))
                 .collect();
             format!("SELECT {}", cols.join(", "))
         })
         .collect();
-    let on: Vec<String> = keys.iter().map(|k| format!("tgt.{k} = src.{k}")).collect();
+    let on: Vec<String> = keys
+        .iter()
+        .map(|k| format!("tgt.{0} = src.{0}", q(k)))
+        .collect();
     let updates: Vec<String> = columns
         .iter()
-        .filter(|c| !keys.iter().any(|k| k.eq_ignore_ascii_case(c)))
-        .map(|c| format!("{c} = src.{c}"))
+        .filter(|c| !keys.contains(c))
+        .map(|c| format!("{0} = src.{0}", q(c)))
         .collect();
-    let src_cols: Vec<String> = columns.iter().map(|c| format!("src.{c}")).collect();
+    let src_cols: Vec<String> = columns.iter().map(|c| format!("src.{}", q(c))).collect();
     let mut stmt = format!(
         "MERGE INTO {} AS tgt USING ({}) AS src ON {}",
-        target_table,
+        quote_table(target_table, Dialect::Snowflake),
         selects.join(" UNION ALL "),
         on.join(" AND ")
     );
@@ -579,7 +891,7 @@ fn build_snowflake_merge(
     }
     stmt.push_str(&format!(
         " WHEN NOT MATCHED THEN INSERT ({}) VALUES ({})",
-        columns.join(", "),
+        quote_all(columns, Dialect::Snowflake).join(", "),
         src_cols.join(", ")
     ));
     stmt
@@ -593,8 +905,8 @@ fn build_snowflake_insert(target_table: &str, columns: &[String], rows: &[Vec<St
         .collect();
     format!(
         "INSERT INTO {} ({}) VALUES {}",
-        target_table,
-        columns.join(", "),
+        quote_table(target_table, Dialect::Snowflake),
+        quote_all(columns, Dialect::Snowflake).join(", "),
         values.join(", ")
     )
 }
@@ -609,6 +921,9 @@ fn snowflake_write_batches(
     columns: &[String],
     rows: &[Vec<String>],
 ) -> Result<Vec<Vec<String>>, ToolError> {
+    // Validate against the columns first, so a bad key / placeholder count
+    // fails even when the source is empty.
+    validate_columns(config, columns)?;
     let mut batches = Vec::new();
     let table = target_table(&config.target);
     if matches!(config.mode, TransferMode::Replace) {
@@ -618,10 +933,18 @@ fn snowflake_write_batches(
                     .to_string(),
             )
         })?;
-        batches.push(vec![format!("TRUNCATE TABLE {table}")]);
+        batches.push(vec![format!(
+            "TRUNCATE TABLE {}",
+            quote_table(table, Dialect::Snowflake)
+        )]);
     }
     if rows.is_empty() {
         return Ok(batches);
+    }
+    if columns.is_empty() {
+        return Err(ToolError::Configuration(
+            "Transfer source rows have no columns to write".to_string(),
+        ));
     }
     let chunk_size = config.chunk_size.max(1);
     if let Some(q) = custom_write_query(&config.target) {
@@ -642,31 +965,12 @@ fn snowflake_write_batches(
     })?;
     let keys = resolve_key_columns(config, columns)?;
     for chunk in rows.chunks(chunk_size) {
-        batches.push(vec![match keys {
+        batches.push(vec![match &keys {
             Some(k) => build_snowflake_merge(table, columns, chunk, k),
             None => build_snowflake_insert(table, columns, chunk),
         }]);
     }
     Ok(batches)
-}
-
-/// Pull `columns` out of a source row (via `mapping` target->source field
-/// names when given), null for missing fields.
-fn row_values(
-    row: &serde_json::Value,
-    columns: &[String],
-    mapping: Option<&HashMap<String, String>>,
-) -> Vec<serde_json::Value> {
-    columns
-        .iter()
-        .map(|col| {
-            let field = mapping
-                .and_then(|m| m.get(col))
-                .map(|s| s.as_str())
-                .unwrap_or(col);
-            row.get(field).cloned().unwrap_or(serde_json::Value::Null)
-        })
-        .collect()
 }
 
 /// Column names from a `PostgresTool` / `DuckdbTool` result.
@@ -681,25 +985,24 @@ fn result_columns(data: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// JSON value -> Postgres bind param (same mapping `PostgresTool` uses).
-fn json_to_pg_param(
-    value: &serde_json::Value,
-) -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
-    match value {
-        serde_json::Value::Null => Box::new(Option::<String>::None),
-        serde_json::Value::Bool(b) => Box::new(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Box::new(i)
-            } else if let Some(f) = n.as_f64() {
-                Box::new(f)
-            } else {
-                Box::new(n.to_string())
-            }
+/// Column names of a Postgres query, from preparing (not running) it.  Empty
+/// when the query can't be described (connection error, multi-statement).
+async fn describe_pg_query(conn_str: &str, query: &str) -> Vec<String> {
+    let Ok((client, connection)) = tokio_postgres::connect(conn_str, tokio_postgres::NoTls).await
+    else {
+        return Vec::new();
+    };
+    let conn_task = tokio::spawn(connection);
+    let columns = match client.prepare(query).await {
+        Ok(stmt) => stmt.columns().iter().map(|c| c.name().to_string()).collect(),
+        Err(e) => {
+            tracing::debug!(error = %e, "transfer: could not describe the empty Postgres source");
+            Vec::new()
         }
-        serde_json::Value::String(s) => Box::new(s.clone()),
-        _ => Box::new(value.to_string()),
-    }
+    };
+    drop(client);
+    let _ = conn_task.await;
+    columns
 }
 
 /// Describe a tokio-postgres error (server message + SQLSTATE, or the source
@@ -730,12 +1033,14 @@ fn pg_error(context: &str, e: &tokio_postgres::Error) -> ToolError {
 /// truncates and inserts inside a single transaction (so an empty source still
 /// clears the table, and a failed load leaves the old rows in place); append /
 /// upsert commit one transaction per chunk.  `statement` is `None` only when
-/// there are no rows.
+/// there are no rows.  Values are converted to the prepared statement's
+/// parameter types ([`json_to_pg_param`]).
 async fn write_postgres(
     conn_str: &str,
     config: &TransferConfig,
     statement: Option<&str>,
     rows: &[Vec<serde_json::Value>],
+    cells: CellKind,
 ) -> Result<(usize, usize), ToolError> {
     let (mut client, connection) = tokio_postgres::connect(conn_str, tokio_postgres::NoTls)
         .await
@@ -745,7 +1050,7 @@ async fn write_postgres(
             tracing::warn!(error = %e, "transfer: Postgres target connection error");
         }
     });
-    let result = write_postgres_on(&mut client, config, statement, rows).await;
+    let result = write_postgres_on(&mut client, config, statement, rows, cells).await;
     drop(client);
     let _ = conn_task.await;
     result
@@ -756,13 +1061,32 @@ async fn write_postgres_on(
     config: &TransferConfig,
     statement: Option<&str>,
     rows: &[Vec<serde_json::Value>],
+    cells: CellKind,
 ) -> Result<(usize, usize), ToolError> {
     async fn exec_row(
         tx: &tokio_postgres::Transaction<'_>,
         stmt: &tokio_postgres::Statement,
         row: &[serde_json::Value],
+        cells: CellKind,
     ) -> Result<(), ToolError> {
-        let params: Vec<_> = row.iter().map(json_to_pg_param).collect();
+        let types = stmt.params();
+        if types.len() != row.len() {
+            return Err(ToolError::Configuration(format!(
+                "Transfer write statement takes {} parameter(s) but {} column(s) are transferred",
+                types.len(),
+                row.len()
+            )));
+        }
+        let params: Vec<PgParam> = row
+            .iter()
+            .zip(types)
+            .enumerate()
+            .map(|(i, (v, ty))| {
+                json_to_pg_param(v, ty, cells).map_err(|e| {
+                    ToolError::Database(format!("Transfer write failed: parameter ${}: {e}", i + 1))
+                })
+            })
+            .collect::<Result<_, _>>()?;
         let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
             .iter()
             .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
@@ -783,7 +1107,10 @@ async fn write_postgres_on(
             .transaction()
             .await
             .map_err(|e| pg_error("Failed to begin transaction", &e))?;
-        tx.batch_execute(&format!("TRUNCATE TABLE {table}"))
+        tx.batch_execute(&format!(
+            "TRUNCATE TABLE {}",
+            quote_table(table, Dialect::Postgres)
+        ))
             .await
             .map_err(|e| pg_error("Failed to truncate the target table", &e))?;
         if let Some(sql) = statement {
@@ -793,7 +1120,7 @@ async fn write_postgres_on(
                 .map_err(|e| pg_error("Failed to prepare the write statement", &e))?;
             for chunk in rows.chunks(chunk_size) {
                 for row in chunk {
-                    exec_row(&tx, &stmt, row).await?;
+                    exec_row(&tx, &stmt, row, cells).await?;
                 }
                 rows_written += chunk.len();
                 chunks += 1;
@@ -813,7 +1140,7 @@ async fn write_postgres_on(
                 .await
                 .map_err(|e| pg_error("Failed to begin transaction", &e))?;
             for row in chunk {
-                exec_row(&tx, &stmt, row).await?;
+                exec_row(&tx, &stmt, row, cells).await?;
             }
             tx.commit()
                 .await
@@ -885,7 +1212,10 @@ fn write_duckdb(
         let tx = conn
             .transaction()
             .map_err(db_err("Failed to begin transaction"))?;
-        tx.execute_batch(&format!("DELETE FROM {table}"))
+        tx.execute_batch(&format!(
+            "DELETE FROM {}",
+            quote_table(table, Dialect::DuckDb)
+        ))
             .map_err(db_err("Failed to clear the target table"))?;
         if let Some(sql) = statement {
             for chunk in rows.chunks(chunk_size) {
@@ -927,11 +1257,10 @@ pub struct TargetConfig {
     /// set it replaces the generated statement for every `mode`, and may
     /// replace `table`.  Use the documented `%s` placeholders (`%%` for a
     /// literal `%`), one per transferred column, bound in transfer column
-    /// order (the source SELECT order; sorted column names for HTTP sources):
-    /// `$1..$n` binds on Postgres, `?` binds on DuckDB, and SQL-escaped
-    /// literals on Snowflake.  Explicit `$n` placeholders also work.  On the
-    /// HTTP/Snowflake -> Postgres paths typed columns bind as text, so give
-    /// those placeholders an explicit cast (`%s::int4`).
+    /// order (see the module docs): `$1..$n` binds on Postgres, `?` binds on
+    /// DuckDB, and SQL-escaped literals on Snowflake.  Explicit `$n`
+    /// placeholders also work.  On Postgres each value is converted to the
+    /// type the server infers for its placeholder, so no casts are needed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
 
@@ -948,8 +1277,10 @@ pub struct TargetConfig {
     )]
     pub key_columns: Option<Vec<String>>,
 
-    /// Column mapping from target column to source field.  A map, so it has
-    /// no order: HTTP-sourced columns are sorted by name.
+    /// Column mapping from target column to source column / field, for every
+    /// source type; only the mapped columns are written.  A map, so it has no
+    /// order: SQL sources order the pairs by source SELECT position, HTTP
+    /// sources by target name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mapping: Option<HashMap<String, String>>,
 
@@ -1127,7 +1458,10 @@ impl TransferTool {
         Ok(())
     }
 
-    /// Read a Postgres source query: (rows, columns in SELECT order).
+    /// Read a Postgres source query: (rows, columns in SELECT order).  An
+    /// empty result carries no column names, so the query is then described
+    /// (prepared, not run) to recover them for validation; if that fails
+    /// (e.g. a multi-statement source) the columns stay unknown.
     async fn read_postgres_source(
         pg_tool: &crate::tools::postgres::PostgresTool,
         query: &str,
@@ -1141,7 +1475,11 @@ impl TransferTool {
             .as_array()
             .cloned()
             .ok_or_else(|| ToolError::Database("Invalid source data format".to_string()))?;
-        Ok((rows, result_columns(&data)))
+        let mut columns = result_columns(&data);
+        if rows.is_empty() && columns.is_empty() {
+            columns = describe_pg_query(conn, query).await;
+        }
+        Ok((rows, columns))
     }
 
     /// Transfer data from PostgreSQL to PostgreSQL.
@@ -1160,19 +1498,23 @@ impl TransferTool {
         })?;
 
         let pg_tool = PostgresTool::new();
-        let (rows, columns) =
+        let (rows, source_columns) =
             Self::read_postgres_source(&pg_tool, &config.source.query, source_conn).await?;
+        let (columns, sources) =
+            sql_transfer_columns(&source_columns, config.target.mapping.as_ref())?;
         let params: Vec<Vec<serde_json::Value>> =
-            rows.iter().map(|r| row_values(r, &columns, None)).collect();
+            rows.iter().map(|r| row_values(r, &sources)).collect();
 
         // Build (and validate) the write statement before touching the target.
-        let statement = if params.is_empty() {
-            None
-        } else {
-            let ph = pg_placeholders(&columns, &HashMap::new());
-            Some(row_statement(config, &columns, &ph, BindStyle::Dollar)?)
-        };
-        let counts = write_postgres(target_conn, config, statement.as_deref(), &params).await?;
+        let statement = write_statement(config, &columns, &params, Dialect::Postgres)?;
+        let counts = write_postgres(
+            target_conn,
+            config,
+            statement.as_deref(),
+            &params,
+            CellKind::Native,
+        )
+        .await?;
         Ok(TransferResultData::new(
             config,
             "postgres",
@@ -1188,10 +1530,6 @@ impl TransferTool {
         config: &TransferConfig,
         _ctx: &ExecutionContext,
     ) -> Result<TransferResultData, ToolError> {
-        use crate::tools::postgres::PostgresTool;
-
-        let pg_tool = PostgresTool::new();
-
         // Get HTTP URL
         let url = config.source.url.as_ref().ok_or_else(|| {
             ToolError::Configuration("Source URL required for HTTP transfer".to_string())
@@ -1248,64 +1586,24 @@ impl TransferTool {
             }
         };
 
-        // Columns from mapping or first row, sorted so the column (and
-        // positional bind) order is deterministic: `mapping` is a HashMap,
-        // and a custom `target.query` binds its placeholders in this order.
-        let mut columns: Vec<String> = if let Some(ref mapping) = config.target.mapping {
-            mapping.keys().cloned().collect()
-        } else {
-            match rows.first() {
-                Some(serde_json::Value::Object(obj)) => obj.keys().cloned().collect(),
-                Some(_) => {
-                    return Err(ToolError::Configuration(
-                        "Cannot determine columns from HTTP data".to_string(),
-                    ))
-                }
-                None => Vec::new(),
-            }
-        };
-        columns.sort();
+        // Columns from mapping or first row, sorted by target name so the
+        // column (and positional bind) order is deterministic: `mapping` is a
+        // HashMap, and a custom `target.query` binds its placeholders in this
+        // order.  Values are typed per target parameter by the writer.
+        let (columns, sources) =
+            http_transfer_columns(&rows, config.target.mapping.as_ref())?;
+        let params: Vec<Vec<serde_json::Value>> =
+            rows.iter().map(|row| row_values(row, &sources)).collect();
 
-        // HTTP JSON values are natively typed (numbers -> i64, etc.).  Look up
-        // the target column types so each placeholder can carry an explicit
-        // `$n::text::<udt>` cast (text -> int4 / numeric / bool / jsonb /
-        // timestamptz), mirroring the Snowflake->Postgres writer.  Without this
-        // a JSON integer binds as `i64` and tokio-postgres rejects an `int4`
-        // target column ("cannot convert between the Rust type `i64` and the
-        // Postgres type `int4`").  Columns absent from the lookup fall back to a
-        // plain `$n` native bind, preserving prior behaviour.
-        let col_types = match target_table(&config.target) {
-            Some(table) if !rows.is_empty() => {
-                self.fetch_pg_column_types(&pg_tool, &target_conn, table)
-                    .await?
-            }
-            _ => HashMap::new(),
-        };
-
-        let mapping = config.target.mapping.as_ref();
-        let params: Vec<Vec<serde_json::Value>> = rows
-            .iter()
-            .map(|row| {
-                columns
-                    .iter()
-                    .zip(row_values(row, &columns, mapping))
-                    // Coerce to a text param only for columns we cast; leave
-                    // untyped columns as a native bind.
-                    .map(|(col, raw)| match col_types.get(&col.to_lowercase()) {
-                        Some(_) => coerce_http_value(raw),
-                        None => raw,
-                    })
-                    .collect()
-            })
-            .collect();
-
-        let statement = if params.is_empty() {
-            None
-        } else {
-            let ph = pg_placeholders(&columns, &col_types);
-            Some(row_statement(config, &columns, &ph, BindStyle::Dollar)?)
-        };
-        let counts = write_postgres(&target_conn, config, statement.as_deref(), &params).await?;
+        let statement = write_statement(config, &columns, &params, Dialect::Postgres)?;
+        let counts = write_postgres(
+            &target_conn,
+            config,
+            statement.as_deref(),
+            &params,
+            CellKind::Native,
+        )
+        .await?;
         Ok(TransferResultData::new(
             config,
             "http",
@@ -1326,7 +1624,6 @@ impl TransferTool {
         config: &TransferConfig,
         _ctx: &ExecutionContext,
     ) -> Result<TransferResultData, ToolError> {
-        use crate::tools::postgres::PostgresTool;
         use crate::tools::snowflake::{SnowflakeConfig, SnowflakeTool};
 
         // Build a SnowflakeConfig from the resolver-injected source fields +
@@ -1341,43 +1638,27 @@ impl TransferTool {
                 ToolError::Configuration(format!("invalid Snowflake source config: {e}"))
             })?;
 
-        let (rows, columns) = SnowflakeTool::new().query_rows(&sf_config).await?;
+        let (rows, source_columns) = SnowflakeTool::new().query_rows(&sf_config).await?;
+        let (columns, sources) =
+            sql_transfer_columns(&source_columns, config.target.mapping.as_ref())?;
 
         let conn = pg_connection_string(config.target.connection.as_ref(), &config.target.extra)?;
-        let pg_tool = PostgresTool::new();
 
-        // Snowflake's SQL API returns every cell as a STRING.  Look up the
-        // target column types so the INSERT can coerce each value with an
-        // explicit `$n::text::<udt>` cast (text -> int4 / numeric / jsonb /
-        // timestamptz, etc.); Snowflake timestamps need a Rust-side reformat
-        // first (their internal `<epoch>.<nanos> <tzmin>` shape doesn't parse
-        // as a Postgres timestamptz literal).
-        let col_types = match target_table(&config.target) {
-            Some(table) if !rows.is_empty() => {
-                self.fetch_pg_column_types(&pg_tool, &conn, table).await?
-            }
-            _ => HashMap::new(),
-        };
+        // Snowflake's SQL API returns every cell as a STRING; the writer
+        // converts each to its target parameter's type (reformatting
+        // Snowflake's epoch timestamp / date shapes), so no casts are needed.
+        let params: Vec<Vec<serde_json::Value>> =
+            rows.iter().map(|row| row_values(row, &sources)).collect();
 
-        let mapping = config.target.mapping.as_ref();
-        let params: Vec<Vec<serde_json::Value>> = rows
-            .iter()
-            .map(|row| {
-                columns
-                    .iter()
-                    .zip(row_values(row, &columns, mapping))
-                    .map(|(col, raw)| coerce_snowflake_value(col_types.get(&col.to_lowercase()), raw))
-                    .collect()
-            })
-            .collect();
-
-        let statement = if params.is_empty() {
-            None
-        } else {
-            let ph = pg_placeholders(&columns, &col_types);
-            Some(row_statement(config, &columns, &ph, BindStyle::Dollar)?)
-        };
-        let counts = write_postgres(&conn, config, statement.as_deref(), &params).await?;
+        let statement = write_statement(config, &columns, &params, Dialect::Postgres)?;
+        let counts = write_postgres(
+            &conn,
+            config,
+            statement.as_deref(),
+            &params,
+            CellKind::SnowflakeText,
+        )
+        .await?;
         Ok(TransferResultData::new(
             config,
             "snowflake",
@@ -1385,50 +1666,6 @@ impl TransferTool {
             Some(columns),
             counts,
         ))
-    }
-
-    /// Look up `column_name -> udt_name` (the Postgres internal type name, e.g.
-    /// `int4` / `numeric` / `timestamptz` / `jsonb`) for a target table, so the
-    /// Snowflake->Postgres writer can build typed casts.  Returns an empty map
-    /// if the lookup yields nothing (the writer then falls back to plain `$n`).
-    async fn fetch_pg_column_types(
-        &self,
-        pg_tool: &crate::tools::postgres::PostgresTool,
-        conn: &str,
-        target_table: &str,
-    ) -> Result<HashMap<String, String>, ToolError> {
-        let (schema, table) = match target_table.split_once('.') {
-            Some((s, t)) => (
-                Some(s.trim().trim_matches('"').to_string()),
-                t.trim().trim_matches('"').to_string(),
-            ),
-            None => (None, target_table.trim().trim_matches('"').to_string()),
-        };
-        // Table/schema names are config values inlined the same way the INSERT
-        // inlines `target_table`; single-quote-escape for safety.
-        let esc = |s: &str| s.replace('\'', "''");
-        let query = format!(
-            "SELECT column_name, udt_name FROM information_schema.columns WHERE table_name = '{}'{}",
-            esc(&table),
-            schema
-                .as_ref()
-                .map(|s| format!(" AND table_schema = '{}'", esc(s)))
-                .unwrap_or_default(),
-        );
-        let res = pg_tool.execute_query(&query, &[], conn, None, true).await?;
-        let mut map = HashMap::new();
-        if let Some(data) = res.data {
-            if let Some(rows) = data["rows"].as_array() {
-                for r in rows {
-                    if let (Some(c), Some(u)) =
-                        (r["column_name"].as_str(), r["udt_name"].as_str())
-                    {
-                        map.insert(c.to_lowercase(), u.to_string());
-                    }
-                }
-            }
-        }
-        Ok(map)
     }
 
     /// Transfer data from PostgreSQL to Snowflake.
@@ -1451,13 +1688,14 @@ impl TransferTool {
         let conn =
             pg_connection_string(config.source.connection.as_ref(), &config.source.extra)?;
         let pg_tool = PostgresTool::new();
-        let (rows, columns) =
+        let (rows, source_columns) =
             Self::read_postgres_source(&pg_tool, &config.source.query, &conn).await?;
+        let (columns, sources) =
+            sql_transfer_columns(&source_columns, config.target.mapping.as_ref())?;
 
-        let mapping = config.target.mapping.as_ref();
         let literal_rows: Vec<Vec<String>> = rows
             .iter()
-            .map(|row| row_values(row, &columns, mapping).iter().map(sql_literal).collect())
+            .map(|row| row_values(row, &sources).iter().map(sql_literal).collect())
             .collect();
 
         // Build (and validate) every statement before running any of them.
@@ -1521,17 +1759,20 @@ impl TransferTool {
         let rows = source_data["rows"]
             .as_array()
             .ok_or_else(|| ToolError::Database("Invalid source data format".to_string()))?;
-        let columns = result_columns(&source_data);
+        let (columns, sources) =
+            sql_transfer_columns(&result_columns(&source_data), config.target.mapping.as_ref())?;
         let params: Vec<Vec<serde_json::Value>> =
-            rows.iter().map(|r| row_values(r, &columns, None)).collect();
+            rows.iter().map(|r| row_values(r, &sources)).collect();
 
-        let statement = if params.is_empty() {
-            None
-        } else {
-            let ph = pg_placeholders(&columns, &HashMap::new());
-            Some(row_statement(config, &columns, &ph, BindStyle::Dollar)?)
-        };
-        let counts = write_postgres(target_conn, config, statement.as_deref(), &params).await?;
+        let statement = write_statement(config, &columns, &params, Dialect::Postgres)?;
+        let counts = write_postgres(
+            target_conn,
+            config,
+            statement.as_deref(),
+            &params,
+            CellKind::Native,
+        )
+        .await?;
         Ok(TransferResultData::new(
             config,
             "duckdb",
@@ -1554,17 +1795,14 @@ impl TransferTool {
         })?;
 
         let pg_tool = PostgresTool::new();
-        let (rows, columns) =
+        let (rows, source_columns) =
             Self::read_postgres_source(&pg_tool, &config.source.query, source_conn).await?;
+        let (columns, sources) =
+            sql_transfer_columns(&source_columns, config.target.mapping.as_ref())?;
         let params: Vec<Vec<serde_json::Value>> =
-            rows.iter().map(|r| row_values(r, &columns, None)).collect();
+            rows.iter().map(|r| row_values(r, &sources)).collect();
 
-        let statement = if params.is_empty() {
-            None
-        } else {
-            let ph = vec!["?".to_string(); columns.len()];
-            Some(row_statement(config, &columns, &ph, BindStyle::Question)?)
-        };
+        let statement = write_statement(config, &columns, &params, Dialect::DuckDb)?;
 
         #[cfg(feature = "duckdb-integration")]
         {
@@ -1671,50 +1909,89 @@ mod tests {
         assert!(snowflake_timestamp_to_rfc3339("2026-06-15T00:00:00Z").is_none());
     }
 
-    #[test]
-    fn coerce_snowflake_value_casts_by_type() {
-        let ts = "timestamptz".to_string();
-        // timestamp string is reformatted
-        let v = coerce_snowflake_value(Some(&ts), serde_json::json!("1781494755.203000000 1020"));
-        assert!(v.as_str().unwrap().starts_with("2026-"));
-        // numeric/text strings pass through unchanged
-        let num = "numeric".to_string();
-        assert_eq!(
-            coerce_snowflake_value(Some(&num), serde_json::json!("100.50")),
-            serde_json::json!("100.50")
-        );
-        // null stays null
-        assert!(coerce_snowflake_value(Some(&num), serde_json::Value::Null).is_null());
+    /// Encode `value` for parameter type `ty` exactly as tokio-postgres would
+    /// (type check included): Ok((sent as text?, bytes)) or the error text.
+    fn encode(
+        value: serde_json::Value,
+        ty: tokio_postgres::types::Type,
+        cells: CellKind,
+    ) -> Result<(bool, Option<Vec<u8>>), String> {
+        use tokio_postgres::types::IsNull;
+        let p = json_to_pg_param(&value, &ty, cells)?;
+        let mut buf = bytes::BytesMut::new();
+        let is_null = p.to_sql_checked(&ty, &mut buf).map_err(|e| e.to_string())?;
+        Ok((
+            matches!(p.encode_format(&ty), tokio_postgres::types::Format::Text),
+            match is_null {
+                IsNull::Yes => None,
+                IsNull::No => Some(buf.to_vec()),
+            },
+        ))
     }
 
     #[test]
-    fn coerce_http_value_binds_integers_as_text() {
-        // JSON integer (the i64->int4 case from #183) -> text "42" so the
-        // `$n::text::int4` cast narrows it Postgres-side.
+    fn pg_params_follow_the_parameter_type() {
+        use serde_json::json;
+        use tokio_postgres::types::Type;
+        const TEXT: bool = true;
+        const BINARY: bool = false;
+        let n = CellKind::Native;
+        let sf = CellKind::SnowflakeText;
+        let text = |s: &str| Ok((TEXT, Some(s.as_bytes().to_vec())));
+
+        // The old binding sent a JSON integer as i64, which int4 refuses.
+        let old: Box<dyn tokio_postgres::types::ToSql + Sync + Send> = Box::new(42i64);
+        assert!(old
+            .to_sql_checked(&Type::INT4, &mut bytes::BytesMut::new())
+            .is_err());
+
+        // Integers narrow natively; Snowflake strings ("42", "42.00") too.
         assert_eq!(
-            coerce_http_value(serde_json::json!(42)),
-            serde_json::json!("42")
-        );
-        // floats, bools -> their text form
-        assert_eq!(
-            coerce_http_value(serde_json::json!(100.5)),
-            serde_json::json!("100.5")
+            encode(json!(42), Type::INT4, n),
+            Ok((BINARY, Some(42i32.to_be_bytes().to_vec())))
         );
         assert_eq!(
-            coerce_http_value(serde_json::json!(true)),
-            serde_json::json!("true")
+            encode(json!("42.00"), Type::INT2, sf),
+            Ok((BINARY, Some(42i16.to_be_bytes().to_vec())))
         );
-        // objects / arrays stringify to JSON text for `::jsonb` targets
         assert_eq!(
-            coerce_http_value(serde_json::json!({"k": 1})),
-            serde_json::json!("{\"k\":1}")
+            encode(json!("7"), Type::INT8, sf),
+            Ok((BINARY, Some(7i64.to_be_bytes().to_vec())))
         );
-        // strings pass through unchanged; null stays null
+        assert!(encode(json!(1_i64 << 40), Type::INT4, n).is_err());
+        assert!(encode(json!("abc"), Type::INT4, sf).is_err());
         assert_eq!(
-            coerce_http_value(serde_json::json!("hello")),
-            serde_json::json!("hello")
+            encode(json!("1.5"), Type::FLOAT8, sf),
+            Ok((BINARY, Some(1.5f64.to_be_bytes().to_vec())))
         );
-        assert!(coerce_http_value(serde_json::Value::Null).is_null());
+        assert_eq!(
+            encode(json!(true), Type::BOOL, n),
+            Ok((BINARY, Some(vec![1])))
+        );
+        assert_eq!(encode(json!("TRUE"), Type::BOOL, sf), text("TRUE"));
+
+        // numeric / timestamptz / date / uuid / text: text format.
+        assert_eq!(encode(json!(10.5), Type::NUMERIC, n), text("10.5"));
+        assert_eq!(encode(json!("12.50"), Type::NUMERIC, sf), text("12.50"));
+        assert_eq!(encode(json!(5), Type::TEXT, n), text("5"));
+        assert_eq!(
+            encode(json!("2026-01-02T03:04:05Z"), Type::TIMESTAMPTZ, n),
+            text("2026-01-02T03:04:05Z")
+        );
+        // Snowflake epoch timestamp / date shapes are reformatted.
+        let (fmt, bytes) = encode(json!("1781494755.203000000 1020"), Type::TIMESTAMPTZ, sf).unwrap();
+        assert_eq!(fmt, TEXT);
+        assert!(String::from_utf8(bytes.unwrap()).unwrap().starts_with("2026-"));
+        assert_eq!(encode(json!("19000"), Type::DATE, sf), text("2022-01-08"));
+
+        // jsonb: native JSON; a Snowflake VARIANT cell's text is parsed.
+        let (fmt, bytes) = encode(json!("{\"k\":1}"), Type::JSONB, sf).unwrap();
+        assert_eq!(fmt, BINARY);
+        assert_eq!(bytes.unwrap()[1..], *b"{\"k\":1}");
+
+        // null binds to any type.
+        assert_eq!(encode(json!(null), Type::INT4, n).unwrap().1, None);
+        assert_eq!(encode(json!(null), Type::NUMERIC, sf).unwrap().1, None);
     }
 
     #[test]
@@ -1978,16 +2255,16 @@ mod tests {
         let c = upsert_config(serde_json::json!({
             "type": "postgres", "table": "t", "key_columns": "ID"
         }));
-        // case-insensitive match
+        // case-insensitive match; the transferred column's spelling is used
         assert_eq!(
             resolve_key_columns(&c, &cols(&["id", "name"])).unwrap(),
-            Some(&cols(&["ID"])[..])
+            Some(cols(&["id"]))
         );
         let err = resolve_key_columns(&c, &cols(&["name"])).unwrap_err();
         assert!(err.to_string().contains("'ID'"), "{err}");
         // ...and that surfaces through the statement builders, i.e. before
         // any write.
-        assert!(row_statement(&c, &cols(&["name"]), &cols(&["$1"]), BindStyle::Dollar).is_err());
+        assert!(row_statement(&c, &cols(&["name"]), Dialect::Postgres).is_err());
         assert!(snowflake_write_batches(&c, &cols(&["name"]), &[cols(&["'x'"])]).is_err());
 
         // Append mode ignores the key entirely.
@@ -1999,53 +2276,184 @@ mod tests {
     #[test]
     fn postgres_statements() {
         let columns = cols(&["id", "name", "amount"]);
-        let ph = cols(&["$1", "$2::text::numeric", "$3"]);
+        let pg = Dialect::Postgres;
         assert_eq!(
-            build_insert_statement("public.t", &columns, &ph, None),
-            "INSERT INTO public.t (id, name, amount) VALUES ($1, $2::text::numeric, $3)"
+            build_insert_statement("public.t", &columns, None, pg),
+            r#"INSERT INTO "public"."t" ("id", "name", "amount") VALUES ($1, $2, $3)"#
         );
         let key = cols(&["id"]);
         assert_eq!(
-            build_insert_statement("public.t", &columns, &ph, Some(&key)),
-            "INSERT INTO public.t (id, name, amount) VALUES ($1, $2::text::numeric, $3) \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, amount = EXCLUDED.amount"
+            build_insert_statement("public.t", &columns, Some(&key), pg),
+            r#"INSERT INTO "public"."t" ("id", "name", "amount") VALUES ($1, $2, $3) ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name", "amount" = EXCLUDED."amount""#
         );
         // Every column is part of the key -> nothing to update.
         let all = cols(&["id", "name", "amount"]);
-        assert!(build_insert_statement("t", &columns, &ph, Some(&all))
-            .ends_with("ON CONFLICT (id, name, amount) DO NOTHING"));
+        assert!(build_insert_statement("t", &columns, Some(&all), pg)
+            .ends_with(r#"ON CONFLICT ("id", "name", "amount") DO NOTHING"#));
 
-        // Through row_statement with typed placeholders.
-        let mut types = HashMap::new();
-        types.insert("amount".to_string(), "numeric".to_string());
+        // Through row_statement; a key spelled differently resolves to the
+        // transferred column.
         let c = upsert_config(serde_json::json!({
-            "type": "postgres", "table": "t", "key_columns": "id"
+            "type": "postgres", "table": "t", "key_columns": "ID"
         }));
         assert_eq!(
-            row_statement(&c, &columns, &pg_placeholders(&columns, &types), BindStyle::Dollar)
-                .unwrap(),
-            "INSERT INTO t (id, name, amount) VALUES ($1, $2, $3::text::numeric) \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, amount = EXCLUDED.amount"
+            row_statement(&c, &columns, pg).unwrap(),
+            r#"INSERT INTO "t" ("id", "name", "amount") VALUES ($1, $2, $3) ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name", "amount" = EXCLUDED."amount""#
         );
     }
 
     #[test]
     fn duckdb_statements() {
         let columns = cols(&["id", "name", "amount"]);
-        let qs = cols(&["?", "?", "?"]);
         let c = config_with(serde_json::json!({"type": "duckdb", "table": "t"}), "append");
         assert_eq!(
-            row_statement(&c, &columns, &qs, BindStyle::Question).unwrap(),
-            "INSERT INTO t (id, name, amount) VALUES (?, ?, ?)"
+            row_statement(&c, &columns, Dialect::DuckDb).unwrap(),
+            r#"INSERT INTO "t" ("id", "name", "amount") VALUES (?, ?, ?)"#
         );
         let c = upsert_config(serde_json::json!({
             "type": "duckdb", "table": "t", "key": "id"
         }));
         assert_eq!(
-            row_statement(&c, &columns, &qs, BindStyle::Question).unwrap(),
-            "INSERT INTO t (id, name, amount) VALUES (?, ?, ?) \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, amount = EXCLUDED.amount"
+            row_statement(&c, &columns, Dialect::DuckDb).unwrap(),
+            r#"INSERT INTO "t" ("id", "name", "amount") VALUES (?, ?, ?) ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name", "amount" = EXCLUDED."amount""#
         );
+    }
+
+    #[test]
+    fn identifiers_are_quoted_per_backend() {
+        use Dialect::*;
+        // Plain names fold like the unquoted name did; reserved words work.
+        assert_eq!(quote_ident("order", Postgres), r#""order""#);
+        assert_eq!(quote_ident("MyCol", Postgres), r#""mycol""#);
+        assert_eq!(quote_ident("MyCol", Snowflake), r#""MYCOL""#);
+        assert_eq!(quote_ident("MyCol", DuckDb), r#""MyCol""#);
+        assert_eq!(quote_ident("c$1", Postgres), r#""c$1""#);
+        // Other names are quoted verbatim, embedded quotes doubled, so an
+        // HTTP field name can't break out of the identifier.
+        assert_eq!(quote_ident("my col", Postgres), r#""my col""#);
+        assert_eq!(quote_ident("1st", Snowflake), r#""1st""#);
+        assert_eq!(
+            quote_ident(r#"x"); DROP TABLE t; --"#, Postgres),
+            r#""x""); DROP TABLE t; --""#
+        );
+        assert_eq!(quote_ident(r#"a"b"#, Postgres), r#""a""b""#);
+        // Already quoted names are kept as written; malformed ones are not.
+        assert_eq!(quote_ident(r#""MixedCase""#, Postgres), r#""MixedCase""#);
+        assert_eq!(quote_ident(r#""a""b""#, Postgres), r#""a""b""#);
+        assert_eq!(quote_ident(r#""a"b""#, Postgres), r#""""a""b""""#);
+
+        // Qualified table names: each part on its own.
+        assert_eq!(quote_table("public.t", Postgres), r#""public"."t""#);
+        assert_eq!(quote_table("DB.Sch.T", Snowflake), r#""DB"."SCH"."T""#);
+        assert_eq!(
+            quote_table(r#"public."my.table""#, Postgres),
+            r#""public"."my.table""#
+        );
+        assert_eq!(quote_table(" s . t ", DuckDb), r#""s"."t""#);
+    }
+
+    #[test]
+    fn sql_source_mapping_is_target_to_source() {
+        let mut m = HashMap::new();
+        m.insert("target_id".to_string(), "source_id".to_string());
+        m.insert("label".to_string(), "NAME".to_string());
+        // Ordered by source SELECT position; the source spelling is kept for
+        // reading rows (case-insensitive match).
+        let (targets, sources) =
+            sql_transfer_columns(&cols(&["name", "unused", "source_id"]), Some(&m)).unwrap();
+        assert_eq!(targets, cols(&["label", "target_id"]));
+        assert_eq!(sources, cols(&["name", "source_id"]));
+        let row = serde_json::json!({"source_id": 7, "name": "n", "unused": 0});
+        assert_eq!(
+            row_values(&row, &sources),
+            vec![serde_json::json!("n"), serde_json::json!(7)]
+        );
+        // Statements target the mapped (target) names.
+        let c = upsert_config(serde_json::json!({
+            "type": "postgres", "table": "t", "key_columns": "target_id"
+        }));
+        assert_eq!(
+            row_statement(&c, &targets, Dialect::Postgres).unwrap(),
+            r#"INSERT INTO "t" ("label", "target_id") VALUES ($1, $2) ON CONFLICT ("target_id") DO UPDATE SET "label" = EXCLUDED."label""#
+        );
+        // A key naming the *source* column is not a transferred column.
+        let c = upsert_config(serde_json::json!({
+            "type": "postgres", "table": "t", "key_columns": "source_id"
+        }));
+        assert!(row_statement(&c, &targets, Dialect::Postgres).is_err());
+        // A mapped source column the query doesn't return is an error.
+        let err = sql_transfer_columns(&cols(&["name"]), Some(&m)).unwrap_err();
+        assert!(err.to_string().contains("source_id"), "{err}");
+        // Ties on one source column break by target name.
+        let mut m = HashMap::new();
+        m.insert("b".to_string(), "x".to_string());
+        m.insert("a".to_string(), "x".to_string());
+        assert_eq!(
+            sql_transfer_columns(&cols(&["x"]), Some(&m)).unwrap(),
+            (cols(&["a", "b"]), cols(&["x", "x"]))
+        );
+        // Unknown source schema (empty source): sorted by target name.
+        let mut m = HashMap::new();
+        m.insert("z".to_string(), "s1".to_string());
+        m.insert("y".to_string(), "s2".to_string());
+        assert_eq!(
+            sql_transfer_columns(&[], Some(&m)).unwrap(),
+            (cols(&["y", "z"]), cols(&["s2", "s1"]))
+        );
+        // No mapping: source columns as-is.
+        assert_eq!(
+            sql_transfer_columns(&cols(&["b", "a"]), None).unwrap(),
+            (cols(&["b", "a"]), cols(&["b", "a"]))
+        );
+    }
+
+    #[test]
+    fn http_mapping_is_sorted_by_target() {
+        let mut m = HashMap::new();
+        m.insert("post_id".to_string(), "id".to_string());
+        m.insert("body".to_string(), "text".to_string());
+        assert_eq!(
+            http_transfer_columns(&[], Some(&m)).unwrap(),
+            (cols(&["body", "post_id"]), cols(&["text", "id"]))
+        );
+        let rows = vec![serde_json::json!({"b": 1, "a": 2})];
+        assert_eq!(
+            http_transfer_columns(&rows, None).unwrap(),
+            (cols(&["a", "b"]), cols(&["a", "b"]))
+        );
+    }
+
+    #[test]
+    fn keys_are_validated_on_an_empty_source() {
+        let empty: Vec<Vec<serde_json::Value>> = Vec::new();
+        let c = upsert_config(serde_json::json!({
+            "type": "postgres", "table": "t", "key_columns": "nope"
+        }));
+        // Columns known from the source schema (or the mapping keys).
+        let err = write_statement(&c, &cols(&["id", "name"]), &empty, Dialect::Postgres)
+            .unwrap_err();
+        assert!(err.to_string().contains("'nope'"), "{err}");
+        assert!(snowflake_write_batches(&c, &cols(&["id", "name"]), &[]).is_err());
+        // A valid key on an empty source writes nothing.
+        let c = upsert_config(serde_json::json!({
+            "type": "postgres", "table": "t", "key_columns": "id"
+        }));
+        assert_eq!(
+            write_statement(&c, &cols(&["id", "name"]), &empty, Dialect::Postgres).unwrap(),
+            None
+        );
+        // A custom query's placeholder count is checked too.
+        let c = config_with(
+            serde_json::json!({"type": "postgres", "query": "INSERT INTO t VALUES (%s)"}),
+            "append",
+        );
+        assert!(write_statement(&c, &cols(&["id", "name"]), &empty, Dialect::Postgres).is_err());
+        assert!(snowflake_write_batches(&c, &cols(&["id", "name"]), &[]).is_err());
+        // Unknown columns (empty HTTP source, no mapping): nothing to check.
+        let c = upsert_config(serde_json::json!({
+            "type": "postgres", "table": "t", "key_columns": "nope"
+        }));
+        assert_eq!(write_statement(&c, &[], &empty, Dialect::Postgres).unwrap(), None);
     }
 
     #[test]
@@ -2132,15 +2540,15 @@ mod tests {
         assert_eq!(
             build_snowflake_merge("DB.S.T", &columns, &rows, &cols(&["id"])),
             // The repeated key 1 keeps its last row only.
-            "MERGE INTO DB.S.T AS tgt USING (SELECT 2 AS id, 'c' AS name UNION ALL \
-             SELECT 1 AS id, 'z' AS name) AS src \
-             ON tgt.id = src.id WHEN MATCHED THEN UPDATE SET name = src.name \
-             WHEN NOT MATCHED THEN INSERT (id, name) VALUES (src.id, src.name)"
+            r#"MERGE INTO "DB"."S"."T" AS tgt USING (SELECT 2 AS "ID", 'c' AS "NAME" UNION ALL SELECT 1 AS "ID", 'z' AS "NAME") AS src ON tgt."ID" = src."ID" WHEN MATCHED THEN UPDATE SET "NAME" = src."NAME" WHEN NOT MATCHED THEN INSERT ("ID", "NAME") VALUES (src."ID", src."NAME")"#
         );
         // All-key: insert-only MERGE.
         let m = build_snowflake_merge("T", &columns, &rows, &cols(&["id", "name"]));
         assert!(!m.contains("WHEN MATCHED"), "{m}");
-        assert!(m.contains("ON tgt.id = src.id AND tgt.name = src.name"), "{m}");
+        assert!(
+            m.contains(r#"ON tgt."ID" = src."ID" AND tgt."NAME" = src."NAME""#),
+            "{m}"
+        );
     }
 
     #[test]
@@ -2154,15 +2562,15 @@ mod tests {
         assert_eq!(
             snowflake_write_batches(&c, &columns, &rows).unwrap(),
             vec![
-                vec!["INSERT INTO T (id, name) VALUES (1, 'a'), (2, 'b')".to_string()],
-                vec!["INSERT INTO T (id, name) VALUES (3, 'c')".to_string()],
+                vec![r#"INSERT INTO "T" ("ID", "NAME") VALUES (1, 'a'), (2, 'b')"#.to_string()],
+                vec![r#"INSERT INTO "T" ("ID", "NAME") VALUES (3, 'c')"#.to_string()],
             ]
         );
 
         // Replace: TRUNCATE before the first chunk.
         c.mode = TransferMode::Replace;
         let b = snowflake_write_batches(&c, &columns, &rows).unwrap();
-        assert_eq!(b[0], vec!["TRUNCATE TABLE T".to_string()]);
+        assert_eq!(b[0], vec![r#"TRUNCATE TABLE "T""#.to_string()]);
         assert_eq!(b.len(), 3);
 
         // Upsert: one MERGE per chunk.
@@ -2172,7 +2580,9 @@ mod tests {
         c.chunk_size = 2;
         let b = snowflake_write_batches(&c, &columns, &rows).unwrap();
         assert_eq!(b.len(), 2);
-        assert!(b.iter().all(|batch| batch.len() == 1 && batch[0].starts_with("MERGE INTO T")));
+        assert!(b
+            .iter()
+            .all(|batch| batch.len() == 1 && batch[0].starts_with(r#"MERGE INTO "T""#)));
 
         // Custom %s query: one statement per row, grouped per chunk, and it
         // may stand in for target.table.
@@ -2198,7 +2608,7 @@ mod tests {
         let c = config_with(serde_json::json!({"type": "snowflake", "table": "T"}), "replace");
         assert_eq!(
             snowflake_write_batches(&c, &[], &[]).unwrap(),
-            vec![vec!["TRUNCATE TABLE T".to_string()]]
+            vec![vec![r#"TRUNCATE TABLE "T""#.to_string()]]
         );
         // Append with nothing to write runs nothing.
         let c = config_with(serde_json::json!({"type": "snowflake", "table": "T"}), "append");
@@ -2250,15 +2660,11 @@ mod tests {
         }
 
         fn write(conn: &mut duckdb::Connection, c: &TransferConfig, rows: Vec<serde_json::Value>) {
-            let columns = cols(&["id", "name"]);
+            let (columns, sources) =
+                sql_transfer_columns(&cols(&["id", "name"]), c.target.mapping.as_ref()).unwrap();
             let params: Vec<Vec<serde_json::Value>> =
-                rows.iter().map(|r| row_values(r, &columns, None)).collect();
-            let stmt = if params.is_empty() {
-                None
-            } else {
-                let ph = vec!["?".to_string(); columns.len()];
-                Some(row_statement(c, &columns, &ph, BindStyle::Question).unwrap())
-            };
+                rows.iter().map(|r| row_values(r, &sources)).collect();
+            let stmt = write_statement(c, &columns, &params, Dialect::DuckDb).unwrap();
             write_duckdb(conn, c, stmt.as_deref(), &params).unwrap();
         }
 
@@ -2334,8 +2740,7 @@ mod tests {
             let replace =
                 config_with(serde_json::json!({"type": "duckdb", "table": "t"}), "replace");
             let columns = cols(&["id", "name"]);
-            let stmt = row_statement(&replace, &columns, &cols(&["?", "?"]), BindStyle::Question)
-                .unwrap();
+            let stmt = row_statement(&replace, &columns, Dialect::DuckDb).unwrap();
             // Duplicate primary key -> the load fails -> nothing is cleared.
             let params = vec![
                 vec![serde_json::json!(7), serde_json::json!("x")],
@@ -2359,6 +2764,30 @@ mod tests {
             write(&mut conn, &c, vec![serde_json::json!({"id": 1, "name": "a"})]);
             write(&mut conn, &c, vec![serde_json::json!({"id": 1, "name": "b"})]);
             assert_eq!(rows_of(&conn), vec![(1, "b".into())]);
+        }
+
+        #[test]
+        fn reserved_identifiers_and_mapping() {
+            let mut conn = duckdb::Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                r#"CREATE TABLE "order" ("select" BIGINT PRIMARY KEY, label VARCHAR)"#,
+            )
+            .unwrap();
+            let c = upsert_config(serde_json::json!({
+                "type": "duckdb", "table": "order", "key_columns": "select",
+                "mapping": {"select": "id", "label": "name"}
+            }));
+            write(&mut conn, &c, vec![serde_json::json!({"id": 1, "name": "a"})]);
+            write(&mut conn, &c, vec![serde_json::json!({"id": 1, "name": "b"})]);
+            let mut stmt = conn
+                .prepare(r#"SELECT "select", label FROM "order""#)
+                .unwrap();
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(rows, vec![(1, "b".into())]);
         }
     }
 
@@ -2386,10 +2815,14 @@ mod tests {
 
         impl Table {
             async fn create(url: &str) -> Self {
+                Self::create_with(url, "id BIGINT PRIMARY KEY, name TEXT").await
+            }
+
+            async fn create_with(url: &str, columns_ddl: &str) -> Self {
                 let name = format!("noetl_transfer_it_{}", uuid::Uuid::new_v4().simple());
                 let pg = PostgresTool::new();
                 pg.execute_query(
-                    &format!("CREATE TABLE {name} (id BIGINT PRIMARY KEY, name TEXT)"),
+                    &format!("CREATE TABLE {name} ({columns_ddl})"),
                     &[],
                     url,
                     None,
@@ -2398,6 +2831,40 @@ mod tests {
                 .await
                 .unwrap();
                 Self { name, url: url.to_string(), pg }
+            }
+
+            /// For the typed table: (id, amount as text, ts as UTC ISO, "order").
+            async fn typed_rows(&self) -> Vec<(i64, String, String, i64)> {
+                let res = self
+                    .pg
+                    .execute_query(
+                        &format!(
+                            "SELECT id::int8 AS id, amount::text AS amount, \
+                             to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') AS ts, \
+                             \"order\"::int8 AS ord FROM {} ORDER BY id",
+                            self.name
+                        ),
+                        &[],
+                        &self.url,
+                        None,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                res.data.unwrap()["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| {
+                        (
+                            r["id"].as_i64().unwrap(),
+                            // NULL amounts read back as "" (asserted separately).
+                            r["amount"].as_str().unwrap_or_default().to_string(),
+                            r["ts"].as_str().unwrap().to_string(),
+                            r["ord"].as_i64().unwrap(),
+                        )
+                    })
+                    .collect()
             }
 
             async fn rows(&self) -> Vec<(i64, String)> {
@@ -2531,6 +2998,197 @@ mod tests {
             let rows = t.rows().await;
             t.drop().await;
             assert_eq!(rows, vec![(1, "b".into())]);
+        }
+
+        /// INT4 / NUMERIC / TIMESTAMPTZ columns plus a reserved-word column.
+        const TYPED_DDL: &str =
+            "id INT4 PRIMARY KEY, amount NUMERIC(12,2), ts TIMESTAMPTZ, \"order\" INT4";
+
+        fn ts(s: &str) -> String {
+            s.to_string()
+        }
+
+        #[tokio::test]
+        async fn generated_upsert_binds_int4_numeric_timestamptz() {
+            let Some(url) = url() else { return };
+            let t = Table::create_with(&url, TYPED_DDL).await;
+            let target = serde_json::json!({"table": t.name, "key_columns": "id"});
+            // JSON integers (i64), a float8 into numeric, a timestamptz string.
+            let first = run(
+                &url,
+                "SELECT 1 AS id, 10.5::float8 AS amount, \
+                 '2026-01-02T03:04:05Z'::timestamptz AS ts, 2 AS \"order\" \
+                 UNION ALL SELECT 2, 3.25, '2026-02-03T00:00:00Z', 3",
+                target.clone(),
+                "upsert",
+            )
+            .await;
+            // Text values into numeric / timestamptz.
+            let second = run(
+                &url,
+                "SELECT 1 AS id, '99.99'::text AS amount, \
+                 '2026-03-04T05:06:07+00:00'::text AS ts, 4 AS \"order\"",
+                target,
+                "upsert",
+            )
+            .await;
+            let rows = t.typed_rows().await;
+            t.drop().await;
+            first.unwrap();
+            second.unwrap();
+            assert_eq!(
+                rows,
+                vec![
+                    (1, "99.99".into(), ts("2026-03-04T05:06:07"), 4),
+                    (2, "3.25".into(), ts("2026-02-03T00:00:00"), 3),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn custom_percent_s_query_needs_no_casts() {
+            let Some(url) = url() else { return };
+            let t = Table::create_with(&url, TYPED_DDL).await;
+            let target = serde_json::json!({
+                "query": format!(
+                    "INSERT INTO {} (id, amount, ts, \"order\") VALUES (%s, %s, %s, %s) \
+                     ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount, \
+                     ts = EXCLUDED.ts, \"order\" = EXCLUDED.\"order\"",
+                    t.name
+                )
+            });
+            let first = run(
+                &url,
+                "SELECT 5 AS id, 1.5::float8 AS amount, \
+                 '2026-01-01T00:00:00Z'::timestamptz AS ts, 6 AS \"order\"",
+                target.clone(),
+                "append",
+            )
+            .await;
+            let second = run(
+                &url,
+                "SELECT 5::int8 AS id, '7.25'::text AS amount, \
+                 '2026-05-06T07:08:09Z'::text AS ts, 9::int8 AS \"order\"",
+                target,
+                "upsert",
+            )
+            .await;
+            let rows = t.typed_rows().await;
+            t.drop().await;
+            first.unwrap();
+            second.unwrap();
+            assert_eq!(rows, vec![(5, "7.25".into(), ts("2026-05-06T07:08:09"), 9)]);
+        }
+
+        #[tokio::test]
+        async fn snowflake_shaped_string_rows_bind_to_typed_columns() {
+            let Some(url) = url() else { return };
+            let t = Table::create_with(&url, TYPED_DDL).await;
+            let c: TransferConfig = serde_json::from_value(serde_json::json!({
+                "source": {"type": "snowflake", "query": "SELECT 1"},
+                "target": {
+                    "type": "postgres", "table": t.name, "connection": url,
+                    "key_columns": "id"
+                },
+                "mode": "upsert"
+            }))
+            .unwrap();
+            // Snowflake returns upper-case column names and string cells.
+            let columns = cols(&["ID", "AMOUNT", "TS", "ORDER"]);
+            let params = vec![
+                vec![
+                    serde_json::json!("7"),
+                    serde_json::json!("12.50"),
+                    serde_json::json!("1781494755.203000000 1020"),
+                    serde_json::json!("8"),
+                ],
+                vec![
+                    serde_json::json!("9"),
+                    serde_json::Value::Null,
+                    serde_json::json!("2026-01-01T00:00:00Z"),
+                    serde_json::json!("10.0"),
+                ],
+            ];
+            let stmt = write_statement(&c, &columns, &params, Dialect::Postgres).unwrap();
+            let res = write_postgres(
+                &url,
+                &c,
+                stmt.as_deref(),
+                &params,
+                CellKind::SnowflakeText,
+            )
+            .await;
+            let res2 = t
+                .pg
+                .execute_query(
+                    &format!("SELECT count(*)::int8 AS n FROM {} WHERE amount IS NULL", t.name),
+                    &[],
+                    &url,
+                    None,
+                    true,
+                )
+                .await
+                .unwrap();
+            let rows = t.typed_rows().await;
+            t.drop().await;
+            assert_eq!(res.unwrap(), (2, 1));
+            assert_eq!(res2.data.unwrap()["rows"][0]["n"], serde_json::json!(1));
+            let expected_ts = chrono::DateTime::from_timestamp(1781494755, 0)
+                .unwrap()
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string();
+            assert_eq!(rows[0], (7, "12.50".into(), expected_ts, 8));
+            assert_eq!(rows[1].0, 9);
+            assert_eq!(rows[1].2, "2026-01-01T00:00:00");
+            assert_eq!(rows[1].3, 10);
+        }
+
+        #[tokio::test]
+        async fn mapping_writes_target_columns_from_source_columns() {
+            let Some(url) = url() else { return };
+            let t = Table::create(&url).await;
+            let target = serde_json::json!({
+                "table": t.name,
+                "key_columns": "id",
+                "mapping": {"id": "source_id", "name": "source_name"}
+            });
+            let res = run(
+                &url,
+                "SELECT 'ignored'::text AS extra, 'm'::text AS source_name, 5 AS source_id",
+                target.clone(),
+                "upsert",
+            )
+            .await;
+            let rows = t.rows().await;
+            t.drop().await;
+            res.unwrap();
+            assert_eq!(rows, vec![(5, "m".into())]);
+        }
+
+        #[tokio::test]
+        async fn empty_source_still_validates_upsert_keys() {
+            let Some(url) = url() else { return };
+            let t = Table::create(&url).await;
+            let empty = "SELECT 1::bigint AS id, 'x'::text AS name WHERE false";
+            let bad = run(
+                &url,
+                empty,
+                serde_json::json!({"table": t.name, "key_columns": "nope"}),
+                "upsert",
+            )
+            .await;
+            let good = run(
+                &url,
+                empty,
+                serde_json::json!({"table": t.name, "key_columns": "id"}),
+                "upsert",
+            )
+            .await;
+            t.drop().await;
+            let err = bad.unwrap_err();
+            assert!(matches!(err, ToolError::Configuration(_)), "{err}");
+            assert!(err.to_string().contains("'nope'"), "{err}");
+            good.unwrap();
         }
     }
 }
