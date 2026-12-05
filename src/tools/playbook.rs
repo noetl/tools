@@ -539,10 +539,12 @@ impl Tool for PlaybookTool {
         // Blocking wait mode.  `return_result` (#136) defaults to a longer
         // timeout than the legacy `return_step` poll because composing MCP
         // children incurs several NATS hops + an external API call.
-        let timeout_seconds =
-            playbook_config
-                .timeout
-                .unwrap_or(if want_child_result { 180 } else { 300 });
+        // Same precedence as the parked path: the step timeout lifted onto
+        // `ToolConfig`, then one left inside the playbook config.
+        let timeout_seconds = config
+            .timeout
+            .or(playbook_config.timeout)
+            .unwrap_or(if want_child_result { 180 } else { 300 });
         let poll_interval = playbook_config.poll_interval.unwrap_or(2).max(1);
         let detail_url = Self::detail_url(&ctx.server_url, &child_execution_id, &start_result);
         let status_url = format!("{}/status", detail_url);
@@ -887,6 +889,91 @@ mod tests {
         assert_eq!(run(inline).await, 60);
 
         std::env::remove_var("NOETL_PLAYBOOK_AWAIT_PARK");
+    }
+
+    /// The blocking (non-parked) wait must honour the step's own `timeout`
+    /// too. serde lifts it onto `ToolConfig.timeout`, so reading only
+    /// `PlaybookConfig.timeout` fell back to 180 s (`return_result`) or 300 s
+    /// (`return_step`). The child never finishes here, so the wait ends at
+    /// the step's 1 s deadline. No `command_id` on the context, so parking
+    /// is off whatever `NOETL_PLAYBOOK_AWAIT_PARK` another test has set.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn polling_playbook_honors_the_step_timeout() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        async fn server() -> MockServer {
+            let server = MockServer::start().await;
+            let running = serde_json::json!({"execution_id": 99, "status": "RUNNING", "is_cancelled": false});
+            Mock::given(method("POST"))
+                .and(path("/api/execute"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"execution_id": "99"}),
+                ))
+                .mount(&server)
+                .await;
+            // Every read reports the child still running; `/wait` (if another
+            // test turned it on) has no `x-noetl-wait` header, so it falls
+            // back to the poll.
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(running))
+                .mount(&server)
+                .await;
+            server
+        }
+
+        // `return_result`: the real command shape, `timeout` lifted onto
+        // `ToolConfig` and absent from the flattened config.
+        let lifted: ToolConfig = serde_json::from_value(serde_json::json!({
+            "kind": "playbook",
+            "path": "muno/playbooks/profile",
+            "return_result": true,
+            "poll_interval": 1,
+            "timeout": 1
+        }))
+        .unwrap();
+        assert_eq!(lifted.timeout, Some(1), "serde lifts timeout onto ToolConfig");
+        assert!(lifted.config.get("timeout").is_none());
+        let server_a = server().await;
+        let ctx = ExecutionContext::new(1, "save_profile", server_a.uri());
+        assert!(ctx.command_id.is_none(), "no command_id, so no park");
+        let t = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            PlaybookTool::new().execute(&lifted, &ctx),
+        )
+        .await
+        .expect("the wait must end at the step timeout, not the 180 s default")
+        .expect_err("a child that never finishes times out");
+        assert!(
+            matches!(err, ToolError::Timeout(1)),
+            "timeout must be the step's 1 s, got {err:?}"
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+
+        // Legacy `return_step`: the timeout payload names the step timeout,
+        // not the 300 s default.
+        let legacy: ToolConfig = serde_json::from_value(serde_json::json!({
+            "kind": "playbook",
+            "path": "muno/playbooks/profile",
+            "return_step": "end",
+            "poll_interval": 1,
+            "timeout": 1
+        }))
+        .unwrap();
+        assert_eq!(legacy.timeout, Some(1));
+        let server_b = server().await;
+        let ctx = ExecutionContext::new(1, "save_profile", server_b.uri());
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            PlaybookTool::new().execute(&legacy, &ctx),
+        )
+        .await
+        .expect("the wait must end at the step timeout, not the 300 s default")
+        .expect("legacy timeout returns a status payload");
+        let data = out.data.expect("payload");
+        assert_eq!(data["status"], serde_json::json!("timeout"));
+        assert_eq!(data["timeout_seconds"], serde_json::json!(1));
     }
 
     /// ⚠ The #328 regression, pinned at the shape that caused it.
