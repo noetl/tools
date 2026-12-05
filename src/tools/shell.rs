@@ -14,11 +14,31 @@ use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
 
+/// Legacy CLI-dialect `cmds:` value — a single command string or a
+/// list of commands, each run as its own process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ShellCmds {
+    /// `cmds: "echo hi"` — same as `command:`.
+    One(String),
+    /// `cmds: ["a", "b"]` — run in order, stop at the first failure.
+    Many(Vec<String>),
+}
+
 /// Shell tool configuration.
+///
+/// Exactly one of `command` (canonical) or `cmds` (deprecated CLI
+/// dialect, product-fix plan #11) must be set; see [`ShellConfig::commands`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShellConfig {
     /// Command to execute.
-    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+
+    /// Deprecated: CLI-dialect command(s).  Accepted only when
+    /// `command` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmds: Option<ShellCmds>,
 
     /// Shell to use (default: "bash").
     #[serde(default = "default_shell")]
@@ -62,6 +82,41 @@ fn default_shell() -> String {
 
 fn default_capture() -> bool {
     true
+}
+
+impl ShellConfig {
+    /// Resolve the configured command(s) into the ordered list of
+    /// commands to run, one process each.
+    ///
+    /// * `command` alone → that single command.
+    /// * `cmds` string alone → that single command (deprecated).
+    /// * `cmds` list alone → each entry in order (deprecated).
+    /// * both, or neither → configuration error.
+    pub fn commands(&self) -> Result<Vec<String>, ToolError> {
+        match (&self.command, &self.cmds) {
+            (Some(_), Some(_)) => Err(ToolError::Configuration(
+                "Invalid shell config: set either `command` or the legacy `cmds`, not both"
+                    .to_string(),
+            )),
+            (None, None) => Err(ToolError::Configuration(
+                "Invalid shell config: missing `command` (the command to run)".to_string(),
+            )),
+            (Some(command), None) => Ok(vec![command.clone()]),
+            (None, Some(cmds)) => {
+                tracing::warn!(
+                    "shell tool: `cmds` is deprecated (CLI dialect); use `command` instead \
+                     (product-fix plan #11)"
+                );
+                match cmds {
+                    ShellCmds::One(command) => Ok(vec![command.clone()]),
+                    ShellCmds::Many(list) if list.is_empty() => Err(ToolError::Configuration(
+                        "Invalid shell config: `cmds` list is empty".to_string(),
+                    )),
+                    ShellCmds::Many(list) => Ok(list.clone()),
+                }
+            }
+        }
+    }
 }
 
 /// Shell command execution tool.
@@ -179,6 +234,75 @@ impl ShellTool {
         Ok(ToolResult::from_shell(exit_code, stdout, stderr).with_duration(duration_ms))
     }
 
+    /// Execute commands in order, one process each, with the same shell,
+    /// cwd, env and capture settings.  Stops at the first command that
+    /// does not succeed and returns its result; otherwise returns the
+    /// last command's result (matching the CLI's local behaviour).  The
+    /// timeout, if any, is a budget for the whole sequence.
+    pub async fn execute_commands(
+        &self,
+        commands: &[String],
+        shell: &str,
+        cwd: Option<&str>,
+        env: &HashMap<String, String>,
+        timeout_duration: Option<Duration>,
+        capture: bool,
+    ) -> Result<ToolResult, ToolError> {
+        let start = std::time::Instant::now();
+        let total = commands.len();
+        let mut last: Option<ToolResult> = None;
+
+        for (index, command) in commands.iter().enumerate() {
+            let remaining = match timeout_duration {
+                Some(budget) => match budget.checked_sub(start.elapsed()) {
+                    Some(left) if !left.is_zero() => Some(left),
+                    _ => {
+                        let duration_ms = start.elapsed().as_millis() as u64;
+                        return Ok(ToolResult::timeout(budget.as_secs()).with_duration(duration_ms));
+                    }
+                },
+                None => None,
+            };
+
+            tracing::debug!(
+                command = %command,
+                index,
+                total,
+                shell = %shell,
+                cwd = ?cwd,
+                timeout = ?remaining,
+                "Executing shell command"
+            );
+
+            let result = self
+                .execute_command(command, shell, cwd, env, remaining, capture)
+                .await?;
+
+            // execute_command reports the limit it was handed, which is the
+            // shrinking remainder; report the configured budget instead.
+            if result.status.is_timeout() {
+                if let Some(budget) = timeout_duration {
+                    let duration_ms = start.elapsed().as_millis() as u64;
+                    return Ok(ToolResult::timeout(budget.as_secs()).with_duration(duration_ms));
+                }
+            }
+
+            if !result.is_success() {
+                if total > 1 {
+                    tracing::debug!(index, total, "shell command failed; stopping sequence");
+                }
+                let duration_ms = start.elapsed().as_millis() as u64;
+                return Ok(result.with_duration(duration_ms));
+            }
+            last = Some(result);
+        }
+
+        let duration_ms = start.elapsed().as_millis() as u64;
+        last.map(|r| r.with_duration(duration_ms)).ok_or_else(|| {
+            ToolError::Configuration("Invalid shell config: no command to run".to_string())
+        })
+    }
+
     /// Parse shell config from tool config.
     fn parse_config(
         &self,
@@ -222,19 +346,12 @@ impl Tool for ShellTool {
         ctx: &ExecutionContext,
     ) -> Result<ToolResult, ToolError> {
         let shell_config = self.parse_config(config, ctx)?;
+        let commands = shell_config.commands()?;
 
         let timeout_duration = shell_config.timeout_seconds.map(Duration::from_secs);
 
-        tracing::debug!(
-            command = %shell_config.command,
-            shell = %shell_config.shell,
-            cwd = ?shell_config.cwd,
-            timeout = ?timeout_duration,
-            "Executing shell command"
-        );
-
-        self.execute_command(
-            &shell_config.command,
+        self.execute_commands(
+            &commands,
             &shell_config.shell,
             shell_config.cwd.as_deref(),
             &shell_config.env,
@@ -379,6 +496,29 @@ mod tests {
         assert_eq!(result.status, ToolStatus::Timeout);
     }
 
+    /// Through `Tool::execute`, a timeout reports the CONFIGURED limit, not
+    /// the remainder left after setup (which would truncate 1s to "0").
+    #[tokio::test]
+    async fn test_shell_timeout_reports_configured_limit() {
+        let tool = ShellTool::new();
+        let config = ToolConfig {
+            kind: "shell".to_string(),
+            config: serde_json::json!({ "command": "sleep 10" }),
+            timeout: Some(1),
+            retry: None,
+            auth: None,
+        };
+        let result = tool
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .unwrap();
+        assert_eq!(result.status, ToolStatus::Timeout);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("Execution timed out after 1 seconds")
+        );
+    }
+
     #[tokio::test]
     async fn test_shell_tool_interface() {
         let tool = ShellTool::new();
@@ -418,5 +558,145 @@ mod tests {
         let result = tool.execute(&config, &ctx).await.unwrap();
         assert!(result.is_success());
         assert!(result.stdout.as_ref().unwrap().contains("rendered"));
+    }
+
+    fn shell_tool_config(config: serde_json::Value) -> ToolConfig {
+        ToolConfig {
+            kind: "shell".to_string(),
+            config,
+            timeout: None,
+            retry: None,
+            auth: None,
+        }
+    }
+
+    /// Legacy `cmds:` as a string behaves like `command:` (product-fix plan #11).
+    #[tokio::test]
+    async fn test_shell_legacy_cmds_string() {
+        let tool = ShellTool::new();
+        let config = shell_tool_config(serde_json::json!({ "cmds": "echo legacy" }));
+        let result = tool
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .unwrap();
+        assert!(result.is_success(), "got: {:?}", result);
+        assert_eq!(result.stdout.as_deref(), Some("legacy\n"));
+    }
+
+    /// Legacy `cmds:` as a list runs each entry as its own process, in
+    /// order, and returns the LAST command's stdout.
+    #[tokio::test]
+    async fn test_shell_legacy_cmds_list_runs_in_order_returns_last() {
+        let dir = std::env::temp_dir().join(format!(
+            "noetl-shell-cmds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = ShellTool::new();
+        let config = shell_tool_config(serde_json::json!({
+            "cmds": [
+                "echo first > order.txt",
+                // separate process: a shell variable set here must not leak
+                "LEAK=1; echo second >> order.txt",
+                "echo \"leak=[$LEAK]\"; cat order.txt"
+            ],
+            "cwd": dir.to_string_lossy(),
+        }));
+        let result = tool
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_success(), "got: {:?}", result);
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.stdout.as_deref(), Some("leak=[]\nfirst\nsecond\n"));
+    }
+
+    /// A list stops at the first non-zero exit; that is the step's result.
+    #[tokio::test]
+    async fn test_shell_legacy_cmds_list_stops_on_first_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "noetl-shell-cmds-stop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = ShellTool::new();
+        let config = shell_tool_config(serde_json::json!({
+            "cmds": ["echo one", "echo boom >&2; exit 3", "touch never.marker"],
+            "cwd": dir.to_string_lossy(),
+        }));
+        let result = tool
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .unwrap();
+        let ran_third = dir.join("never.marker").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!result.is_success());
+        assert_eq!(result.exit_code, Some(3));
+        assert!(result.stderr.as_deref().unwrap().contains("boom"));
+        assert!(!ran_third, "third command ran after a failure");
+    }
+
+    #[tokio::test]
+    async fn test_shell_command_and_cmds_both_present_errors() {
+        let tool = ShellTool::new();
+        let config = shell_tool_config(serde_json::json!({
+            "command": "echo a",
+            "cmds": ["echo b"]
+        }));
+        let err = tool
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::Configuration(msg) => assert!(msg.contains("not both"), "{msg}"),
+            other => panic!("expected configuration error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_shell_missing_command_errors_clearly() {
+        let tool = ShellTool::new();
+        let config = shell_tool_config(serde_json::json!({ "shell": "sh" }));
+        let err = tool
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::Configuration(msg) => assert!(msg.contains("missing `command`"), "{msg}"),
+            other => panic!("expected configuration error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_shell_empty_cmds_list_errors() {
+        let cfg: ShellConfig = serde_json::from_value(serde_json::json!({ "cmds": [] })).unwrap();
+        assert!(matches!(cfg.commands(), Err(ToolError::Configuration(_))));
+    }
+
+    /// Serialization keeps the canonical shape: no `cmds` key when unset.
+    #[test]
+    fn test_shell_config_serialization_round_trip() {
+        let cfg: ShellConfig =
+            serde_json::from_value(serde_json::json!({ "command": "echo hi" })).unwrap();
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(value["command"], "echo hi");
+        assert!(value.get("cmds").is_none());
+        let back: ShellConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(back.commands().unwrap(), vec!["echo hi".to_string()]);
+
+        let legacy: ShellConfig =
+            serde_json::from_value(serde_json::json!({ "cmds": ["a", "b"] })).unwrap();
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(value["cmds"], serde_json::json!(["a", "b"]));
+        assert!(value.get("command").is_none());
     }
 }
