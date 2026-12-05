@@ -23,6 +23,7 @@ pub mod error;
 pub mod http_client;
 pub mod registry;
 pub mod result;
+pub mod retry;
 pub mod spool;
 pub mod template;
 pub mod tools;
