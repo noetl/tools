@@ -26,9 +26,26 @@
 //! | `retry_on_status`           | HTTP status codes that retry an HTTP result (default 429, 502, 503, 504) |
 //! | `retry_on`                  | optional filter on error categories                  |
 //!
+//! `retry:` must be a mapping. `retry: {}` gives the defaults;
+//! `retry: {max_attempts: 3}` is the usual short form. The scalar forms
+//! `retry: true` / `retry: 3` and a `jitter` key are **deliberately
+//! unsupported**: the server registration check (noetl/server#611) and the
+//! ops lint reject them too, so the parser stays strict rather than accepting
+//! a form the rest of the platform refuses. Each is a `Configuration` error
+//! whose message gives the mapping form.
+//!
 //! `max_retries` is clamped to 10 and `max_delay_ms` to 60 000 (with a warning).
-//! The whole retry loop is also bounded by a wall-clock budget,
-//! `NOETL_TOOL_RETRY_MAX_TOTAL_MS` (default 60 000).
+//!
+//! # Retry budget
+//!
+//! Each retry loop also has a **retry budget**, `NOETL_TOOL_RETRY_BUDGET_MS`
+//! (default 60 000), measured from the start of the first attempt. Before
+//! every retry the loop checks `elapsed + planned_sleep`; if that exceeds the
+//! budget, no further attempt is started and the last outcome is returned.
+//! The budget limits the backoff and further attempts; it does **not**
+//! cancel an attempt that is already running — a single run is bounded by
+//! the tool's own `timeout`. So the loop can end later than the budget by at
+//! most the length of the last attempt.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -44,10 +61,12 @@ pub const MAX_RETRIES_CAP: u32 = 10;
 pub const MAX_DELAY_MS_CAP: u64 = 60_000;
 /// HTTP statuses retried when `retry_on_status` is not given.
 pub const DEFAULT_RETRY_ON_STATUS: [u16; 4] = [429, 502, 503, 504];
-/// Env var holding the wall-clock budget for one retry loop, in milliseconds.
-pub const MAX_TOTAL_MS_ENV: &str = "NOETL_TOOL_RETRY_MAX_TOTAL_MS";
-/// Default wall-clock budget for one retry loop.
-pub const DEFAULT_MAX_TOTAL_MS: u64 = 60_000;
+/// Env var holding the retry budget for one retry loop, in milliseconds
+/// (see the module docs: it gates backoff and further attempts, it does not
+/// cancel a running attempt).
+pub const RETRY_BUDGET_MS_ENV: &str = "NOETL_TOOL_RETRY_BUDGET_MS";
+/// Default retry budget for one retry loop.
+pub const DEFAULT_RETRY_BUDGET_MS: u64 = 60_000;
 
 /// Kinds that are never retried at the tool level: each run dispatches a
 /// child execution, so a retry would start a second one.
@@ -65,6 +84,11 @@ const RETRY_ON_CATEGORIES: &[&str] = &[
     "connection",
     "connection_error",
 ];
+
+/// How to write a `retry:` block; appended to "wrong shape" errors.
+const MAPPING_FORM_HINT: &str = "write `retry:` as a mapping, e.g. \
+     `retry: {max_attempts: 3}`, or `retry: {}` for the defaults \
+     (`retry: true`, `retry: <number>` and `jitter` are not supported)";
 
 const ACCEPTED_KEYS: &str = "max_retries, max_attempts, initial_delay_ms, initial_delay, \
      backoff_seconds, backoff, max_delay_ms, max_delay, backoff_multiplier, retry_on_status, retry_on";
@@ -188,9 +212,11 @@ impl RetryConfig {
     /// Parse and normalise a `retry:` block. Unknown keys, conflicting keys
     /// and malformed values are a [`ToolError::Configuration`].
     pub fn from_value(value: &Value) -> Result<Self, ToolError> {
-        let obj = value
-            .as_object()
-            .ok_or_else(|| cfg_err(format!("expected a mapping, got {value}")))?;
+        let obj = value.as_object().ok_or_else(|| {
+            cfg_err(format!(
+                "expected a mapping, got {value}; {MAPPING_FORM_HINT}"
+            ))
+        })?;
 
         let mut out = Self::default();
         let mut count_key: Option<&str> = None;
@@ -298,6 +324,12 @@ impl RetryConfig {
                          rule (`spec.policy.rules` with `then: {{do: retry}}`) instead"
                     )));
                 }
+                "jitter" => {
+                    return Err(cfg_err(format!(
+                        "`jitter` is not supported on a tool `retry:` block; remove it. \
+                         {MAPPING_FORM_HINT}"
+                    )));
+                }
                 other => {
                     return Err(cfg_err(format!(
                         "unknown key `{other}`; accepted keys: {ACCEPTED_KEYS}"
@@ -375,22 +407,23 @@ impl RetryConfig {
     }
 }
 
-/// The wall-clock budget for one retry loop, from
-/// [`MAX_TOTAL_MS_ENV`] (default [`DEFAULT_MAX_TOTAL_MS`]).
-pub fn max_total_from_env() -> Duration {
-    let ms = match std::env::var(MAX_TOTAL_MS_ENV) {
+/// The retry budget for one retry loop, from [`RETRY_BUDGET_MS_ENV`]
+/// (default [`DEFAULT_RETRY_BUDGET_MS`]). See the module docs for what it
+/// does and does not bound.
+pub fn retry_budget_from_env() -> Duration {
+    let ms = match std::env::var(RETRY_BUDGET_MS_ENV) {
         Ok(raw) => match raw.trim().parse::<u64>() {
             Ok(ms) => ms,
             Err(_) => {
                 tracing::warn!(
                     value = %raw,
-                    default = DEFAULT_MAX_TOTAL_MS,
-                    "tool retry: invalid {MAX_TOTAL_MS_ENV}, using default"
+                    default = DEFAULT_RETRY_BUDGET_MS,
+                    "tool retry: invalid {RETRY_BUDGET_MS_ENV}, using default"
                 );
-                DEFAULT_MAX_TOTAL_MS
+                DEFAULT_RETRY_BUDGET_MS
             }
         },
-        Err(_) => DEFAULT_MAX_TOTAL_MS,
+        Err(_) => DEFAULT_RETRY_BUDGET_MS,
     };
     Duration::from_millis(ms)
 }
@@ -398,13 +431,19 @@ pub fn max_total_from_env() -> Duration {
 /// Run `run` under `policy`, retrying retryable failures with backoff.
 ///
 /// Stops on the first non-retryable outcome, after `max_retries` retries, or
-/// when the next sleep would exceed `max_total` of wall clock; the last
-/// outcome is returned unchanged. Kinds that dispatch a child execution
-/// (`playbook`, `agent`) run once.
+/// when the retry budget would be overrun; the last outcome is returned
+/// unchanged. Kinds that dispatch a child execution (`playbook`, `agent`)
+/// run once.
+///
+/// `retry_budget` is checked **before every retry attempt**: a retry starts
+/// only if the time elapsed since the first attempt began, plus the planned
+/// backoff sleep, fits within it. It never cancels a running attempt (the
+/// tool's own `timeout` bounds a single run), so the loop may end after the
+/// budget by at most the length of the last attempt.
 pub async fn execute_with_retry<F, Fut>(
     kind: &str,
     policy: &RetryConfig,
-    max_total: Duration,
+    retry_budget: Duration,
     mut run: F,
 ) -> Result<ToolResult, ToolError>
 where
@@ -443,15 +482,10 @@ where
             return outcome;
         }
 
+        // Gate 1: the planned sleep must fit in what is left of the budget.
         let delay = policy.delay_for_retry(attempt);
-        if start.elapsed() + delay > max_total {
-            tracing::warn!(
-                kind,
-                attempts = attempt,
-                budget_ms = max_total.as_millis() as u64,
-                reason = %reason,
-                "tool retry: wall-clock budget exhausted, not retrying"
-            );
+        if start.elapsed().saturating_add(delay) > retry_budget {
+            log_budget_exhausted(kind, attempt, retry_budget, start, &reason);
             return outcome;
         }
 
@@ -464,8 +498,32 @@ where
             "tool retry: attempt failed, retrying"
         );
         tokio::time::sleep(delay).await;
+
+        // Gate 2: re-check right before starting the attempt, in case the
+        // sleep overshot.
+        if start.elapsed() > retry_budget {
+            log_budget_exhausted(kind, attempt, retry_budget, start, &reason);
+            return outcome;
+        }
         attempt += 1;
     }
+}
+
+fn log_budget_exhausted(
+    kind: &str,
+    attempts: u32,
+    retry_budget: Duration,
+    start: tokio::time::Instant,
+    reason: &str,
+) {
+    tracing::warn!(
+        kind,
+        attempts,
+        budget_ms = retry_budget.as_millis() as u64,
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        reason = %reason,
+        "tool retry: retry budget exhausted, not starting another attempt"
+    );
 }
 
 #[cfg(test)]
@@ -475,6 +533,78 @@ mod tests {
 
     fn parse(v: Value) -> Result<RetryConfig, ToolError> {
         RetryConfig::from_value(&v)
+    }
+
+    /// Runs `execute_with_retry` with an always-failing (retryable) attempt
+    /// that takes `attempt_ms` of (paused) clock; returns the start time of
+    /// each attempt relative to the loop start, and the total elapsed time.
+    async fn slow_attempts(
+        policy: &RetryConfig,
+        attempt_ms: u64,
+        budget_ms: u64,
+    ) -> (Vec<Duration>, Duration) {
+        let start = tokio::time::Instant::now();
+        let starts = std::sync::Mutex::new(Vec::new());
+        let out = execute_with_retry("http", policy, Duration::from_millis(budget_ms), || {
+            starts.lock().unwrap().push(start.elapsed());
+            async move {
+                tokio::time::sleep(Duration::from_millis(attempt_ms)).await;
+                Err::<ToolResult, _>(ToolError::Http("connection reset".into()))
+            }
+        })
+        .await;
+        assert!(matches!(out, Err(ToolError::Http(_))));
+        (starts.into_inner().unwrap(), start.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attempt_longer_than_budget_is_not_retried() {
+        // Each attempt takes 3s, the budget is 2s: the first attempt runs to
+        // completion (it is not cancelled), and no second attempt starts.
+        let policy =
+            parse(json!({"max_retries": 5, "backoff": "fixed", "initial_delay_ms": 10})).unwrap();
+        let (starts, elapsed) = slow_attempts(&policy, 3000, 2000).await;
+        assert_eq!(starts, vec![Duration::ZERO]);
+        assert_eq!(elapsed, Duration::from_millis(3000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_attempt_starts_after_budget_is_spent() {
+        // 700ms attempts, 100ms fixed backoff, 2s budget:
+        // run 0-0.7, sleep, run 0.8-1.5, sleep, run 1.6-2.3; 2.3+0.1 > 2 → stop.
+        let policy =
+            parse(json!({"max_retries": 10, "backoff": "fixed", "initial_delay_ms": 100})).unwrap();
+        let (starts, elapsed) = slow_attempts(&policy, 700, 2000).await;
+        assert_eq!(
+            starts,
+            vec![
+                Duration::ZERO,
+                Duration::from_millis(800),
+                Duration::from_millis(1600)
+            ]
+        );
+        assert!(starts.iter().all(|s| *s < Duration::from_millis(2000)));
+        // Overrun is bounded by one attempt.
+        assert_eq!(elapsed, Duration::from_millis(2300));
+    }
+
+    #[test]
+    fn scalar_forms_rejected_with_mapping_hint() {
+        for v in [json!(true), json!(false), json!(3), json!("3"), json!(null)] {
+            let err = parse(v.clone()).unwrap_err();
+            assert!(matches!(err, ToolError::Configuration(_)), "{v}: {err}");
+            let msg = err.to_string();
+            assert!(msg.contains("retry: {max_attempts: 3}"), "{v}: {msg}");
+            assert!(msg.contains("retry: {}"), "{v}: {msg}");
+        }
+    }
+
+    #[test]
+    fn jitter_rejected_with_mapping_hint() {
+        let err = parse(json!({"max_attempts": 3, "jitter": true})).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("jitter"), "{msg}");
+        assert!(msg.contains("retry: {max_attempts: 3}"), "{msg}");
     }
 
     #[test]

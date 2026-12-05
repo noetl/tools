@@ -198,7 +198,8 @@ impl ToolRegistry {
     /// With no `config.retry` the tool runs exactly once. With a `retry:`
     /// block, retryable failures (see [`ToolError::is_retryable`] and
     /// [`RetryConfig::retryable_status`]) are re-run with backoff, bounded by
-    /// `max_retries` and the `NOETL_TOOL_RETRY_MAX_TOTAL_MS` wall-clock budget.
+    /// `max_retries` and the `NOETL_TOOL_RETRY_BUDGET_MS` retry budget (which
+    /// gates backoff and further attempts; it does not cancel a running one).
     pub async fn execute(
         &self,
         name: &str,
@@ -215,7 +216,7 @@ impl ToolRegistry {
                 crate::retry::execute_with_retry(
                     name,
                     policy,
-                    crate::retry::max_total_from_env(),
+                    crate::retry::retry_budget_from_env(),
                     move || tool.execute(config, ctx),
                 )
                 .await
@@ -519,7 +520,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn wall_clock_budget_stops_retrying() {
+    async fn retry_budget_stops_retrying() {
         // Fixed 1s delay, budget 2.5s: runs at t=0, 1, 2; the next sleep would
         // end at 3s > 2.5s, so it stops after 3 runs despite max_retries 10.
         let (tool, calls) = FlakyTool::new("flaky", 100, Failure::HttpErr);
