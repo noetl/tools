@@ -95,12 +95,13 @@ fn default_follow_redirects() -> bool {
 
 /// Coerce a JSON-valued map into a string-valued map. Template rendering
 /// commonly produces non-string scalars for header / query-param values —
-/// e.g. `offset: "{{ ctx.offset }}"` rendering to an integer, or an
-/// undefined reference rendering to null. Without coercion these fail
-/// deserialization with `invalid type: integer/null, expected a string`,
-/// which blocks the bulk of the pagination / http fixtures. Numbers and
-/// bools are stringified; null entries are dropped (an unset param/header
-/// is omitted rather than sent as the literal "null").
+/// e.g. `offset: "{{ ctx.offset }}"` rendering to an integer. Without
+/// coercion these fail deserialization with `invalid type: integer,
+/// expected a string`, which blocks the bulk of the pagination / http
+/// fixtures. Numbers and bools are stringified; JSON null is dropped (an
+/// explicit null param/header is omitted rather than sent as "null").
+/// A missing field renders as "" and is sent as an empty value
+/// (noetl/tools#130).
 fn coerce_string_map(raw: HashMap<String, serde_json::Value>) -> HashMap<String, String> {
     let mut out = HashMap::with_capacity(raw.len());
     for (k, v) in raw {
