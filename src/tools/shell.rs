@@ -278,6 +278,15 @@ impl ShellTool {
                 .execute_command(command, shell, cwd, env, remaining, capture)
                 .await?;
 
+            // execute_command reports the limit it was handed, which is the
+            // shrinking remainder; report the configured budget instead.
+            if result.status.is_timeout() {
+                if let Some(budget) = timeout_duration {
+                    let duration_ms = start.elapsed().as_millis() as u64;
+                    return Ok(ToolResult::timeout(budget.as_secs()).with_duration(duration_ms));
+                }
+            }
+
             if !result.is_success() {
                 if total > 1 {
                     tracing::debug!(index, total, "shell command failed; stopping sequence");
@@ -487,6 +496,26 @@ mod tests {
         assert_eq!(result.status, ToolStatus::Timeout);
     }
 
+    /// Through `Tool::execute`, a timeout reports the CONFIGURED limit, not
+    /// the remainder left after setup (which would truncate 1s to "0").
+    #[tokio::test]
+    async fn test_shell_timeout_reports_configured_limit() {
+        let tool = ShellTool::new();
+        let config = ToolConfig {
+            kind: "shell".to_string(),
+            config: serde_json::json!({ "command": "sleep 10" }),
+            timeout: Some(1),
+            retry: None,
+            auth: None,
+        };
+        let result = tool
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .unwrap();
+        assert_eq!(result.status, ToolStatus::Timeout);
+        assert_eq!(result.error.as_deref(), Some("Execution timed out after 1 seconds"));
+    }
+
     #[tokio::test]
     async fn test_shell_tool_interface() {
         let tool = ShellTool::new();
@@ -587,18 +616,30 @@ mod tests {
     /// A list stops at the first non-zero exit; that is the step's result.
     #[tokio::test]
     async fn test_shell_legacy_cmds_list_stops_on_first_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "noetl-shell-cmds-stop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
         let tool = ShellTool::new();
         let config = shell_tool_config(serde_json::json!({
-            "cmds": ["echo one", "echo boom >&2; exit 3", "echo never"]
+            "cmds": ["echo one", "echo boom >&2; exit 3", "touch never.marker"],
+            "cwd": dir.to_string_lossy(),
         }));
         let result = tool
             .execute(&config, &ExecutionContext::default())
             .await
             .unwrap();
+        let ran_third = dir.join("never.marker").exists();
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(!result.is_success());
         assert_eq!(result.exit_code, Some(3));
         assert!(result.stderr.as_deref().unwrap().contains("boom"));
-        assert!(!result.stdout.as_deref().unwrap_or("").contains("never"));
+        assert!(!ran_third, "third command ran after a failure");
     }
 
     #[tokio::test]
