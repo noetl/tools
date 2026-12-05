@@ -138,10 +138,17 @@ fn default_http_method() -> String {
 
 /// Render a JSON value as a SQL literal for an inlined `INSERT ... VALUES`
 /// (used writing to Snowflake, whose SQL API statements are generated rather
-/// than parameterised).  Strings are single-quoted with `'` doubled; objects /
-/// arrays are emitted as quoted JSON text (Snowflake parses these into VARIANT
-/// on insert).
+/// than parameterised).  Strings are single-quoted with `\` escaped as `\\`
+/// first (Snowflake reads backslash escape sequences in single-quoted
+/// strings, so `C:\temp` would otherwise become `C:<TAB>emp` and a trailing
+/// `\'` could swallow a doubled quote) and then `'` doubled; objects / arrays
+/// are emitted as quoted JSON text (Snowflake parses these into VARIANT on
+/// insert).  Snowflake-only: Postgres and DuckDB targets get bind parameters,
+/// never inlined literals.
 fn sql_literal(value: &serde_json::Value) -> String {
+    fn quote(s: &str) -> String {
+        format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+    }
     match value {
         serde_json::Value::Null => "NULL".to_string(),
         serde_json::Value::Bool(b) => {
@@ -152,8 +159,8 @@ fn sql_literal(value: &serde_json::Value) -> String {
             }
         }
         serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => format!("'{}'", s.replace('\'', "''")),
-        other => format!("'{}'", other.to_string().replace('\'', "''")),
+        serde_json::Value::String(s) => quote(s),
+        other => quote(&other.to_string()),
     }
 }
 
@@ -623,7 +630,8 @@ fn metadata_ident(label: &str, source: Dialect) -> String {
 /// Find the metadata label a configured (author-written, `source`-dialect)
 /// mapping source names: exact spelling first, then the identifier it denotes
 /// (a quoted name matches its exact label, a plain one the label it folds
-/// to), then — for plain names only — a case-insensitive match.
+/// to).  There is no case-insensitive fallback: a Postgres `id` never selects
+/// a quoted label `ID`, nor a Snowflake `ID` a quoted label `id`.
 fn find_source_column(source_columns: &[String], source: &str, dialect: Dialect) -> Option<usize> {
     let key = ident_key(source, dialect);
     source_columns
@@ -633,12 +641,6 @@ fn find_source_column(source_columns: &[String], source: &str, dialect: Dialect)
             source_columns
                 .iter()
                 .position(|c| ident_key(&metadata_ident(c, dialect), dialect) == key)
-        })
-        .or_else(|| {
-            is_plain_ident(source.trim()).then_some(())?;
-            source_columns
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case(source.trim()))
         })
 }
 
@@ -2702,7 +2704,7 @@ mod tests {
         m.insert("target_id".to_string(), "source_id".to_string());
         m.insert("label".to_string(), "NAME".to_string());
         // Ordered by source SELECT position; the source spelling is kept for
-        // reading rows (case-insensitive match).
+        // reading rows (plain `NAME` folds to the Postgres label `name`).
         let (targets, sources) =
             sql_transfer_columns(&cols(&["name", "unused", "source_id"]), Some(&m), Dialect::Postgres)
                 .unwrap();
@@ -2763,6 +2765,37 @@ mod tests {
         let mut m = HashMap::new();
         m.insert("x".to_string(), r#""Id""#.to_string());
         assert!(sql_transfer_columns(&cols(&["id", "ID"]), Some(&m), pg).is_err());
+    }
+
+    #[test]
+    fn mapping_source_never_case_folds_onto_a_quoted_label() {
+        use Dialect::{Postgres, Snowflake};
+        let map = |source: &str| {
+            let mut m = HashMap::new();
+            m.insert("t".to_string(), source.to_string());
+            m
+        };
+        // A solitary case-distinct label is not a fallback match: Postgres
+        // `id` denotes `id`, not the quoted `ID`; Snowflake `ID` denotes `ID`,
+        // not the quoted `id`.
+        assert!(sql_transfer_columns(&cols(&["ID"]), Some(&map("id")), Postgres).is_err());
+        assert!(sql_transfer_columns(&cols(&["ID"]), Some(&map("iD")), Postgres).is_err());
+        assert!(sql_transfer_columns(&cols(&["id"]), Some(&map("ID")), Snowflake).is_err());
+        assert!(sql_transfer_columns(&cols(&["id"]), Some(&map("Id")), Snowflake).is_err());
+        assert_eq!(find_source_column(&cols(&["ID"]), "id", Postgres), None);
+        assert_eq!(find_source_column(&cols(&["id"]), "ID", Snowflake), None);
+        // The valid folded matches still resolve.
+        assert_eq!(
+            sql_transfer_columns(&cols(&["id"]), Some(&map("ID")), Postgres).unwrap(),
+            (cols(&["t"]), cols(&["id"]))
+        );
+        assert_eq!(
+            sql_transfer_columns(&cols(&["ID"]), Some(&map("id")), Snowflake).unwrap(),
+            (cols(&["t"]), cols(&["ID"]))
+        );
+        // A quoted mapping source still picks its exact label.
+        assert_eq!(find_source_column(&cols(&["ID"]), r#""ID""#, Postgres), Some(0));
+        assert_eq!(find_source_column(&cols(&["id"]), r#""id""#, Snowflake), Some(0));
     }
 
     #[test]
@@ -3093,6 +3126,68 @@ mod tests {
                 vec!["INSERT INTO X VALUES (3, 'c')".to_string()],
             ]
         );
+    }
+
+    #[test]
+    fn snowflake_literals_escape_backslashes() {
+        use serde_json::json;
+        // Backslash escaped before quotes are doubled.
+        assert_eq!(sql_literal(&json!(r"C:\temp")), r"'C:\\temp'");
+        assert_eq!(sql_literal(&json!("it's")), "'it''s'");
+        let hostile = r"\'; DROP TABLE t; --";
+        assert_eq!(sql_literal(&json!(hostile)), r"'\\''; DROP TABLE t; --'");
+        // Trailing backslash cannot escape the closing quote.
+        assert_eq!(sql_literal(&json!(r"a\")), r"'a\\'");
+        // JSON text (VARIANT) is escaped the same way.
+        assert_eq!(sql_literal(&json!({"p": r"C:\t"})), r#"'{"p":"C:\\\\t"}'"#);
+
+        let columns = cols(&["id", "name"]);
+        let rows: Vec<Vec<String>> = [r"C:\temp", hostile]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| vec![sql_literal(&json!(i + 1)), sql_literal(&json!(s))])
+            .collect();
+        // Generated MERGE.
+        let c = upsert_config(json!({"type": "snowflake", "table": "T", "key_columns": "id"}));
+        let b = snowflake_write_batches(&c, &columns, &rows).unwrap();
+        assert_eq!(
+            b,
+            vec![vec![
+                r#"MERGE INTO "T" AS tgt USING (SELECT 1 AS "ID", 'C:\\temp' AS "NAME" UNION ALL SELECT 2 AS "ID", '\\''; DROP TABLE t; --' AS "NAME") AS src ON tgt."ID" = src."ID" WHEN MATCHED THEN UPDATE SET "NAME" = src."NAME" WHEN NOT MATCHED THEN INSERT ("ID", "NAME") VALUES (src."ID", src."NAME")"#
+                    .to_string()
+            ]]
+        );
+        // Custom `%s` substitution.
+        let c = config_with(
+            json!({"type": "snowflake", "query": "INSERT INTO X VALUES (%s, %s)"}),
+            "append",
+        );
+        assert_eq!(
+            snowflake_write_batches(&c, &columns, &rows).unwrap(),
+            vec![vec![
+                r"INSERT INTO X VALUES (1, 'C:\\temp')".to_string(),
+                r"INSERT INTO X VALUES (2, '\\''; DROP TABLE t; --')".to_string(),
+            ]]
+        );
+    }
+
+    #[test]
+    fn bind_params_keep_backslashes_verbatim() {
+        use tokio_postgres::types::Type;
+        // Postgres / DuckDB targets bind values, so a backslash is never
+        // escaped (no inlined literal, standard_conforming_strings irrelevant).
+        let v = serde_json::json!(r"C:\temp \'x");
+        let p = json_to_pg_param(&v, &Type::TEXT, CellKind::Native).unwrap();
+        assert_eq!(format!("{p:?}"), format!("{:?}", PgText(r"C:\temp \'x".to_string())));
+        #[cfg(feature = "duckdb-integration")]
+        {
+            let d = json_to_duckdb_param(&v);
+            let expected: Box<dyn duckdb::ToSql> = Box::new(r"C:\temp \'x".to_string());
+            assert_eq!(
+                format!("{:?}", d.to_sql().unwrap()),
+                format!("{:?}", expected.to_sql().unwrap())
+            );
+        }
     }
 
     #[test]
