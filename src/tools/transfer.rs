@@ -279,7 +279,12 @@ fn json_to_pg_param(
     Ok(match *ty {
         Type::BOOL => match value {
             V::Bool(b) => Box::new(*b),
-            V::Number(_) => Box::new(json_integer(value).ok_or_else(bad)? != 0),
+            // Like Postgres' own numeric boolean input: only 0 and 1.
+            V::Number(_) => match json_integer(value) {
+                Some(0) => Box::new(false),
+                Some(1) => Box::new(true),
+                _ => return Err(bad()),
+            },
             // Postgres parses true/false/t/f/yes/no/on/off/1/0.
             _ => Box::new(PgText(text())),
         },
@@ -437,15 +442,8 @@ fn validate_write_config(config: &TransferConfig) -> Result<(), ToolError> {
     }
 }
 
-/// An identifier with any surrounding double quotes removed, for matching.
-fn bare_ident(name: &str) -> &str {
-    let n = name.trim();
-    n.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(n)
-}
-
-/// The identifier `name` denotes on `dialect`, with the same rules as
+/// The identifier `name` (author-written identifier syntax, or a target column
+/// from [`metadata_ident`]) denotes on `dialect`, with the same rules as
 /// [`quote_ident`]: a well-formed quoted name is its exact inner text (`""`
 /// unescaped); a plain name is folded the way the backend folds an unquoted
 /// name; anything else is taken verbatim.  DuckDB resolves identifiers
@@ -459,10 +457,7 @@ fn ident_key(name: &str, dialect: Dialect) -> String {
     {
         name[1..name.len() - 1].replace("\"\"", "\"")
     } else {
-        let mut chars = name.chars();
-        let plain = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-        match (plain, dialect) {
+        match (is_plain_ident(name), dialect) {
             (true, Dialect::Postgres) => name.to_ascii_lowercase(),
             (true, Dialect::Snowflake) => name.to_ascii_uppercase(),
             _ => name.to_string(),
@@ -532,7 +527,7 @@ fn validate_columns(
     }
     match custom_write_query(&config.target) {
         Some(q) => {
-            let (_, percents, dollars) = rewrite_placeholders(q, |_| None);
+            let (_, percents, dollars) = rewrite_placeholders(q, dialect, |_| None);
             check_placeholder_counts(percents, dollars, columns)
         }
         None => resolve_key_columns(config, columns, dialect).map(|_| ()),
@@ -560,10 +555,7 @@ fn quote_ident(name: &str, dialect: Dialect) -> String {
             return name.to_string();
         }
     }
-    let mut chars = name.chars();
-    let plain = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    let folded = match (plain, dialect) {
+    let folded = match (is_plain_ident(name), dialect) {
         (true, Dialect::Postgres) => name.to_ascii_lowercase(),
         (true, Dialect::Snowflake) => name.to_ascii_uppercase(),
         _ => name.to_string(),
@@ -597,19 +589,79 @@ fn quote_all(names: &[String], dialect: Dialect) -> Vec<String> {
     names.iter().map(|n| quote_ident(n, dialect)).collect()
 }
 
+/// Whether `name` is a plain (unquoted-style) SQL identifier.
+fn is_plain_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Turn a column label reported by a SQL source's result metadata (an
+/// already-resolved name such as `id` or `ID`, never SQL text) into
+/// identifier syntax for the target, the form [`quote_ident`] and
+/// [`ident_key`] take.  A label that is exactly what `source` makes of an
+/// unquoted name (`id` on Postgres, `ID` on Snowflake, any plain name on
+/// DuckDB) is returned as a plain name, so it folds on the target the way it
+/// always did (a Snowflake `ID` still writes Postgres `id`).  Any other label
+/// (`ID` from Postgres, `My Col`) could only have been created quoted, so it
+/// is returned as a delimited identifier (embedded `"` doubled) and is used
+/// verbatim.
+fn metadata_ident(label: &str, source: Dialect) -> String {
+    let canonical = is_plain_ident(label)
+        && match source {
+            Dialect::Postgres => label == label.to_ascii_lowercase(),
+            Dialect::Snowflake => label == label.to_ascii_uppercase(),
+            Dialect::DuckDb => true,
+        };
+    if canonical {
+        label.to_string()
+    } else {
+        format!("\"{}\"", label.replace('"', "\"\""))
+    }
+}
+
+/// Find the metadata label a configured (author-written, `source`-dialect)
+/// mapping source names: exact spelling first, then the identifier it denotes
+/// (a quoted name matches its exact label, a plain one the label it folds
+/// to), then — for plain names only — a case-insensitive match.
+fn find_source_column(source_columns: &[String], source: &str, dialect: Dialect) -> Option<usize> {
+    let key = ident_key(source, dialect);
+    source_columns
+        .iter()
+        .position(|c| c == source)
+        .or_else(|| {
+            source_columns
+                .iter()
+                .position(|c| ident_key(&metadata_ident(c, dialect), dialect) == key)
+        })
+        .or_else(|| {
+            is_plain_ident(source.trim()).then_some(())?;
+            source_columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(source.trim()))
+        })
+}
+
 /// Transfer columns for a SQL source: `(target columns, source columns)`,
-/// index-aligned.  Without a mapping both are the source columns in SELECT
-/// order.  With a mapping (`target -> source`) the pairs are ordered by the
-/// source column's SELECT position, then target name; every mapped source
-/// column must be returned by the source (matched case-insensitively, the
-/// source's own spelling is used to read the row).  When the source schema is
-/// unknown (`source_columns` empty) the pairs are sorted by target name.
+/// index-aligned.  Source columns are the metadata labels (used to read the
+/// row); target columns are identifier syntax.  Without a mapping the targets
+/// are the source labels via [`metadata_ident`], in SELECT order.  With a
+/// mapping (`target -> source`, both author-written) the pairs are ordered by
+/// the source column's SELECT position, then target name; every mapped source
+/// column must be returned by the source (see [`find_source_column`]).  When
+/// the source schema is unknown (`source_columns` empty) the pairs are sorted
+/// by target name.
 fn sql_transfer_columns(
     source_columns: &[String],
     mapping: Option<&HashMap<String, String>>,
+    source_dialect: Dialect,
 ) -> Result<(Vec<String>, Vec<String>), ToolError> {
     let Some(mapping) = mapping else {
-        return Ok((source_columns.to_vec(), source_columns.to_vec()));
+        let targets = source_columns
+            .iter()
+            .map(|c| metadata_ident(c, source_dialect))
+            .collect();
+        return Ok((targets, source_columns.to_vec()));
     };
     let mut pairs: Vec<(usize, String, String)> = Vec::with_capacity(mapping.len());
     for (target, source) in mapping {
@@ -617,14 +669,7 @@ fn sql_transfer_columns(
             pairs.push((0, target.clone(), source.clone()));
             continue;
         }
-        let pos = source_columns
-            .iter()
-            .position(|c| c == source)
-            .or_else(|| {
-                source_columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(bare_ident(source)))
-            })
+        let pos = find_source_column(source_columns, source, source_dialect)
             .ok_or_else(|| {
                 ToolError::Configuration(format!(
                     "target.mapping maps '{}' to source column '{}', which the source query does not return ({})",
@@ -697,21 +742,33 @@ fn dollar_quote_tag(chars: &[char], i: usize) -> Option<String> {
 /// Walk `query` and hand every placeholder in plain SQL text to `f`:
 /// `Some(s)` replaces it, `None` keeps it verbatim.  Text inside single- /
 /// double-quoted strings, `--` line comments, `/* */` block comments and
-/// Postgres dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) is copied
-/// untouched and not counted.  `%%` in plain text is the escaped literal `%`
-/// (psycopg convention).  Returns the rewritten SQL plus the number of `%s`
-/// and `$n` placeholders seen.
+/// dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) is copied untouched and
+/// not counted.  `%%` in plain text is the escaped literal `%` (psycopg
+/// convention).  Returns the rewritten SQL plus the number of `%s` and `$n`
+/// placeholders seen.
+///
+/// Lexing follows `dialect`.  Postgres (and DuckDB, which uses the Postgres
+/// parser): block comments nest, a quote inside a string is doubled (`''`),
+/// and only an `E'...'` escape string also takes a backslash escape (`\'`).
+/// Snowflake: block comments don't nest and every `'...'` string takes
+/// backslash escapes.
 fn rewrite_placeholders(
     query: &str,
+    dialect: Dialect,
     mut f: impl FnMut(Placeholder) -> Option<String>,
 ) -> (String, usize, usize) {
     enum State {
         Plain,
-        Quoted(char),
+        /// Inside a quoted string / identifier; `backslash`: `\` escapes the
+        /// next character.
+        Quoted { quote: char, backslash: bool },
         LineComment,
-        BlockComment,
+        /// Inside a block comment, `depth` levels deep.
+        BlockComment(usize),
         DollarQuoted(String),
     }
+    let nested_comments = dialect != Dialect::Snowflake;
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let chars: Vec<char> = query.chars().collect();
     let mut out = String::with_capacity(query.len());
     let mut state = State::Plain;
@@ -721,12 +778,26 @@ fn rewrite_placeholders(
         let ch = chars[i];
         let next = chars.get(i + 1).copied();
         match &state {
-            State::Quoted(q) => {
-                if ch == *q {
-                    state = State::Plain;
+            State::Quoted { quote, backslash } => {
+                if *backslash && ch == '\\' {
+                    // The escaped character (possibly a quote) stays in the string.
+                    out.push(ch);
+                    if let Some(n) = next {
+                        out.push(n);
+                    }
+                    i += 2;
+                } else if ch == *quote && next == Some(*quote) {
+                    // A doubled quote is a literal quote; the string goes on.
+                    out.push(ch);
+                    out.push(ch);
+                    i += 2;
+                } else {
+                    if ch == *quote {
+                        state = State::Plain;
+                    }
+                    out.push(ch);
+                    i += 1;
                 }
-                out.push(ch);
-                i += 1;
                 continue;
             }
             State::LineComment => {
@@ -737,10 +808,17 @@ fn rewrite_placeholders(
                 i += 1;
                 continue;
             }
-            State::BlockComment => {
+            State::BlockComment(depth) => {
                 if ch == '*' && next == Some('/') {
                     out.push_str("*/");
-                    state = State::Plain;
+                    state = match depth {
+                        1 => State::Plain,
+                        d => State::BlockComment(d - 1),
+                    };
+                    i += 2;
+                } else if nested_comments && ch == '/' && next == Some('*') {
+                    out.push_str("/*");
+                    state = State::BlockComment(depth + 1);
                     i += 2;
                 } else {
                     out.push(ch);
@@ -764,13 +842,18 @@ fn rewrite_placeholders(
         }
         // `$` right after an identifier character is part of the identifier
         // (`c$1`), not a placeholder or a dollar-quote opener.
-        let after_ident = i > 0 && {
-            let p = chars[i - 1];
-            p.is_alphanumeric() || p == '_' || p == '$'
-        };
+        let after_ident = i > 0 && is_ident_char(chars[i - 1]);
         match ch {
             '\'' | '"' => {
-                state = State::Quoted(ch);
+                // `E'...'` / `e'...'` (the `E` not ending a longer word) is a
+                // Postgres escape string.
+                let escape_string = ch == '\''
+                    && i > 0
+                    && matches!(chars[i - 1], 'E' | 'e')
+                    && !(i > 1 && is_ident_char(chars[i - 2]));
+                let backslash =
+                    ch == '\'' && (dialect == Dialect::Snowflake || escape_string);
+                state = State::Quoted { quote: ch, backslash };
                 out.push(ch);
                 i += 1;
             }
@@ -780,7 +863,7 @@ fn rewrite_placeholders(
                 i += 2;
             }
             '/' if next == Some('*') => {
-                state = State::BlockComment;
+                state = State::BlockComment(1);
                 out.push_str("/*");
                 i += 2;
             }
@@ -873,7 +956,8 @@ fn bind_custom_query(
     style: BindStyle,
     columns: &[String],
 ) -> Result<String, ToolError> {
-    let (sql, percents, dollars) = rewrite_placeholders(query, |ph| match ph {
+    // Postgres and DuckDB (the Postgres parser) lex SQL the same way.
+    let (sql, percents, dollars) = rewrite_placeholders(query, Dialect::Postgres, |ph| match ph {
         Placeholder::Percent(i) => Some(match style {
             BindStyle::Dollar => format!("${}", i + 1),
             BindStyle::Question => "?".to_string(),
@@ -892,7 +976,7 @@ fn substitute_literals(
     columns: &[String],
     literals: &[String],
 ) -> Result<String, ToolError> {
-    let (sql, percents, dollars) = rewrite_placeholders(query, |ph| match ph {
+    let (sql, percents, dollars) = rewrite_placeholders(query, Dialect::Snowflake, |ph| match ph {
         Placeholder::Percent(i) => literals.get(i).cloned(),
         Placeholder::Dollar(n) => n.checked_sub(1).and_then(|i| literals.get(i)).cloned(),
     });
@@ -1658,7 +1742,7 @@ impl TransferTool {
         let (rows, source_columns) =
             Self::read_postgres_source(&pg_tool, &config.source.query, source_conn).await?;
         let (columns, sources) =
-            sql_transfer_columns(&source_columns, config.target.mapping.as_ref())?;
+            sql_transfer_columns(&source_columns, config.target.mapping.as_ref(), Dialect::Postgres)?;
         let params: Vec<Vec<serde_json::Value>> =
             rows.iter().map(|r| row_values(r, &sources)).collect();
 
@@ -1797,7 +1881,7 @@ impl TransferTool {
 
         let (rows, source_columns) = SnowflakeTool::new().query_rows(&sf_config).await?;
         let (columns, sources) =
-            sql_transfer_columns(&source_columns, config.target.mapping.as_ref())?;
+            sql_transfer_columns(&source_columns, config.target.mapping.as_ref(), Dialect::Snowflake)?;
 
         let conn = pg_connection_string(config.target.connection.as_ref(), &config.target.extra)?;
 
@@ -1848,7 +1932,7 @@ impl TransferTool {
         let (rows, source_columns) =
             Self::read_postgres_source(&pg_tool, &config.source.query, &conn).await?;
         let (columns, sources) =
-            sql_transfer_columns(&source_columns, config.target.mapping.as_ref())?;
+            sql_transfer_columns(&source_columns, config.target.mapping.as_ref(), Dialect::Postgres)?;
 
         let literal_rows: Vec<Vec<String>> = rows
             .iter()
@@ -1917,7 +2001,7 @@ impl TransferTool {
             .as_array()
             .ok_or_else(|| ToolError::Database("Invalid source data format".to_string()))?;
         let (columns, sources) =
-            sql_transfer_columns(&result_columns(&source_data), config.target.mapping.as_ref())?;
+            sql_transfer_columns(&result_columns(&source_data), config.target.mapping.as_ref(), Dialect::DuckDb)?;
         let params: Vec<Vec<serde_json::Value>> =
             rows.iter().map(|r| row_values(r, &sources)).collect();
 
@@ -1955,7 +2039,7 @@ impl TransferTool {
         let (rows, source_columns) =
             Self::read_postgres_source(&pg_tool, &config.source.query, source_conn).await?;
         let (columns, sources) =
-            sql_transfer_columns(&source_columns, config.target.mapping.as_ref())?;
+            sql_transfer_columns(&source_columns, config.target.mapping.as_ref(), Dialect::Postgres)?;
         let params: Vec<Vec<serde_json::Value>> =
             rows.iter().map(|r| row_values(r, &sources)).collect();
 
@@ -2126,6 +2210,18 @@ mod tests {
             Ok((BINARY, Some(vec![1])))
         );
         assert_eq!(encode(json!("TRUE"), Type::BOOL, sf), text("TRUE"));
+        // Numbers: only 0 and 1, as Postgres' own boolean input accepts.
+        assert_eq!(encode(json!(1), Type::BOOL, n), Ok((BINARY, Some(vec![1]))));
+        assert_eq!(encode(json!(0), Type::BOOL, n), Ok((BINARY, Some(vec![0]))));
+        assert_eq!(encode(json!(1.0), Type::BOOL, n), Ok((BINARY, Some(vec![1]))));
+        for bad in [json!(2), json!(-1), json!(0.5)] {
+            let err = encode(bad.clone(), Type::BOOL, n).unwrap_err();
+            assert!(err.contains("cannot convert"), "{bad}: {err}");
+        }
+        // Strings ("0", "1", "true", ...) go to Postgres as text, which
+        // parses them (and rejects "2").
+        assert_eq!(encode(json!("1"), Type::BOOL, n), text("1"));
+        assert_eq!(encode(json!("2"), Type::BOOL, n), text("2"));
 
         // numeric / timestamptz / date / uuid / text: text format.
         assert_eq!(encode(json!(10.5), Type::NUMERIC, n), text("10.5"));
@@ -2442,37 +2538,71 @@ mod tests {
                 "type": "postgres", "table": "t", "key_columns": [k]
             }))
         };
-        // Both case-distinct quoted columns are transferred.
+        // Source metadata reports bare labels, never SQL text: Postgres
+        // returns `id` and `ID` for case-distinct columns "id" and "ID".
+        let (columns, sources) =
+            sql_transfer_columns(&cols(&["id", "ID", "name"]), None, Postgres).unwrap();
+        assert_eq!(sources, cols(&["id", "ID", "name"]));
+        // `id` is what Postgres makes of an unquoted name; `ID` is not, so it
+        // stays a delimited identifier and is never folded.
+        assert_eq!(columns, cols(&["id", r#""ID""#, "name"]));
+        assert_eq!(quote_all(&columns, Postgres), cols(&[r#""id""#, r#""ID""#, r#""name""#]));
+        assert_eq!(
+            resolve_key_columns(&key(r#""id""#), &columns, Postgres).unwrap(),
+            Some(cols(&["id"]))
+        );
+        assert_eq!(
+            resolve_key_columns(&key(r#""ID""#), &columns, Postgres).unwrap(),
+            Some(cols(&[r#""ID""#]))
+        );
+        // A plain key folds (lower on Postgres) and so matches `id`, not `ID`.
+        assert_eq!(
+            resolve_key_columns(&key("Id"), &columns, Postgres).unwrap(),
+            Some(cols(&["id"]))
+        );
+        // The generated ON CONFLICT names the right one.
+        assert!(row_statement(&key(r#""ID""#), &columns, Postgres)
+            .unwrap()
+            .contains(r#"ON CONFLICT ("ID") DO UPDATE SET "id" = EXCLUDED."id", "name" = EXCLUDED."name""#));
+        // A transferred `ID` label alone: a quoted lowercase key doesn't match.
+        let (only_upper, _) = sql_transfer_columns(&cols(&["ID", "name"]), None, Postgres).unwrap();
+        assert!(resolve_key_columns(&key(r#""id""#), &only_upper, Postgres).is_err());
+        assert!(resolve_key_columns(&key("id"), &only_upper, Postgres).is_err());
+
+        // Snowflake folds unquoted names up: `ID` is canonical, `id` is not.
+        let (sf, _) = sql_transfer_columns(&cols(&["ID", "id"]), None, Snowflake).unwrap();
+        assert_eq!(sf, cols(&["ID", r#""id""#]));
+        assert_eq!(
+            resolve_key_columns(&key("Id"), &sf, Snowflake).unwrap(),
+            Some(cols(&["ID"]))
+        );
+        assert_eq!(
+            resolve_key_columns(&key(r#""id""#), &sf, Snowflake).unwrap(),
+            Some(cols(&[r#""id""#]))
+        );
+        // Cross-backend: a Snowflake `ID` label still writes Postgres `id`,
+        // while a Postgres `ID` label stays exact on Snowflake.
+        assert_eq!(quote_ident(&sf[0], Postgres), r#""id""#);
+        assert_eq!(quote_ident(&columns[1], Snowflake), r#""ID""#);
+        assert_eq!(
+            sql_transfer_columns(&cols(&["My Col", r#"a"b"#]), None, DuckDb).unwrap().0,
+            cols(&[r#""My Col""#, r#""a""b""#])
+        );
+
+        // Author-written key / column syntax (mapping targets): quoted names
+        // are exact, plain names fold.
         let columns = cols(&[r#""id""#, r#""ID""#, "name"]);
         for dialect in [Postgres, Snowflake] {
-            assert_eq!(
-                resolve_key_columns(&key(r#""id""#), &columns, dialect).unwrap(),
-                Some(cols(&[r#""id""#])),
-                "{dialect:?}"
-            );
             assert_eq!(
                 resolve_key_columns(&key(r#""ID""#), &columns, dialect).unwrap(),
                 Some(cols(&[r#""ID""#])),
                 "{dialect:?}"
             );
         }
-        // A plain key folds: lower on Postgres, upper on Snowflake.
-        assert_eq!(
-            resolve_key_columns(&key("Id"), &columns, Postgres).unwrap(),
-            Some(cols(&[r#""id""#]))
-        );
         assert_eq!(
             resolve_key_columns(&key("Id"), &columns, Snowflake).unwrap(),
             Some(cols(&[r#""ID""#]))
         );
-        // The generated ON CONFLICT names the right one.
-        assert!(row_statement(&key(r#""ID""#), &columns, Postgres)
-            .unwrap()
-            .contains(r#"ON CONFLICT ("ID") DO UPDATE SET "id" = EXCLUDED."id", "name" = EXCLUDED."name""#));
-        // A quoted key never matches a column of different case.
-        let only_upper = cols(&[r#""ID""#, "name"]);
-        assert!(resolve_key_columns(&key(r#""id""#), &only_upper, Postgres).is_err());
-        assert!(resolve_key_columns(&key(r#""id""#), &only_upper, Snowflake).is_err());
         // ...nor a plain column that folds to another case.
         assert!(resolve_key_columns(&key(r#""ID""#), &cols(&["id"]), Postgres).is_err());
         assert!(resolve_key_columns(&key(r#""id""#), &cols(&["id"]), Snowflake).is_err());
@@ -2574,7 +2704,8 @@ mod tests {
         // Ordered by source SELECT position; the source spelling is kept for
         // reading rows (case-insensitive match).
         let (targets, sources) =
-            sql_transfer_columns(&cols(&["name", "unused", "source_id"]), Some(&m)).unwrap();
+            sql_transfer_columns(&cols(&["name", "unused", "source_id"]), Some(&m), Dialect::Postgres)
+                .unwrap();
         assert_eq!(targets, cols(&["label", "target_id"]));
         assert_eq!(sources, cols(&["name", "source_id"]));
         let row = serde_json::json!({"source_id": 7, "name": "n", "unused": 0});
@@ -2596,14 +2727,15 @@ mod tests {
         }));
         assert!(row_statement(&c, &targets, Dialect::Postgres).is_err());
         // A mapped source column the query doesn't return is an error.
-        let err = sql_transfer_columns(&cols(&["name"]), Some(&m)).unwrap_err();
+        let pg = Dialect::Postgres;
+        let err = sql_transfer_columns(&cols(&["name"]), Some(&m), pg).unwrap_err();
         assert!(err.to_string().contains("source_id"), "{err}");
         // Ties on one source column break by target name.
         let mut m = HashMap::new();
         m.insert("b".to_string(), "x".to_string());
         m.insert("a".to_string(), "x".to_string());
         assert_eq!(
-            sql_transfer_columns(&cols(&["x"]), Some(&m)).unwrap(),
+            sql_transfer_columns(&cols(&["x"]), Some(&m), pg).unwrap(),
             (cols(&["a", "b"]), cols(&["x", "x"]))
         );
         // Unknown source schema (empty source): sorted by target name.
@@ -2611,14 +2743,26 @@ mod tests {
         m.insert("z".to_string(), "s1".to_string());
         m.insert("y".to_string(), "s2".to_string());
         assert_eq!(
-            sql_transfer_columns(&[], Some(&m)).unwrap(),
+            sql_transfer_columns(&[], Some(&m), pg).unwrap(),
             (cols(&["y", "z"]), cols(&["s2", "s1"]))
         );
         // No mapping: source columns as-is.
         assert_eq!(
-            sql_transfer_columns(&cols(&["b", "a"]), None).unwrap(),
+            sql_transfer_columns(&cols(&["b", "a"]), None, pg).unwrap(),
             (cols(&["b", "a"]), cols(&["b", "a"]))
         );
+        // Case-distinct source columns: a quoted mapping source picks the
+        // exact label, a plain one the label it folds to.
+        let mut m = HashMap::new();
+        m.insert("upper".to_string(), r#""ID""#.to_string());
+        m.insert("lower".to_string(), "Id".to_string());
+        assert_eq!(
+            sql_transfer_columns(&cols(&["id", "ID"]), Some(&m), pg).unwrap(),
+            (cols(&["lower", "upper"]), cols(&["id", "ID"]))
+        );
+        let mut m = HashMap::new();
+        m.insert("x".to_string(), r#""Id""#.to_string());
+        assert!(sql_transfer_columns(&cols(&["id", "ID"]), Some(&m), pg).is_err());
     }
 
     #[test]
@@ -2753,7 +2897,7 @@ mod tests {
             "/* upsert: %s\n %s %s */ INSERT INTO t VALUES (?, /* %s */ ?)"
         );
         // A line comment ends at the newline; code after it is scanned.
-        let (_, percents, _) = rewrite_placeholders("-- %s\n%s -- %s", |_| None);
+        let (_, percents, _) = rewrite_placeholders("-- %s\n%s -- %s", Dialect::Postgres, |_| None);
         assert_eq!(percents, 1);
         // `$$...$$` and `$tag$...$tag$` text: `$n` and `%s` inside are text.
         let q = "INSERT INTO t VALUES (%s, %s || $$ costs $1 or %s $$ || $fn$ $2 'x %s $fn$)";
@@ -2762,7 +2906,7 @@ mod tests {
             "INSERT INTO t VALUES ($1, $2 || $$ costs $1 or %s $$ || $fn$ $2 'x %s $fn$)"
         );
         let (_, percents, dollars) =
-            rewrite_placeholders("SELECT $$ $1 $$, $a$ $$ %s $a$, $3", |_| None);
+            rewrite_placeholders("SELECT $$ $1 $$, $a$ $$ %s $a$, $3", Dialect::Postgres, |_| None);
         assert_eq!((percents, dollars), (0, 1));
         // So a dollar-quoted `$1` no longer counts as mixing forms.
         assert!(bind_custom_query("SELECT %s, %s, $$ $1 $$", BindStyle::Dollar, &columns).is_ok());
@@ -2777,11 +2921,53 @@ mod tests {
             "INSERT INTO t VALUES (1, 'a') -- %s\n/* $1 */"
         );
         // `$` inside an identifier is neither a placeholder nor a quote.
-        let (sql, _, dollars) = rewrite_placeholders("SELECT c$1, x$y$ FROM t WHERE a = $1", |ph| {
+        let (sql, _, dollars) = rewrite_placeholders("SELECT c$1, x$y$ FROM t WHERE a = $1", Dialect::Postgres, |ph| {
             matches!(ph, Placeholder::Dollar(1)).then(|| "?".to_string())
         });
         assert_eq!(sql, "SELECT c$1, x$y$ FROM t WHERE a = ?");
         assert_eq!(dollars, 1);
+    }
+
+    #[test]
+    fn nested_comments_and_escape_strings_hide_placeholders() {
+        use Dialect::*;
+        let columns = cols(&["id", "name"]);
+        let count = |q: &str, d| {
+            let (_, p, n) = rewrite_placeholders(q, d, |_| None);
+            (p, n)
+        };
+        // Postgres block comments nest: `%s` after the inner `*/` is still
+        // inside the outer comment.
+        let q = "/* outer /* inner */ %s */ INSERT INTO t VALUES (%s, %s)";
+        assert_eq!(
+            bind_custom_query(q, BindStyle::Dollar, &columns).unwrap(),
+            "/* outer /* inner */ %s */ INSERT INTO t VALUES ($1, $2)"
+        );
+        assert_eq!(count("/* a /* b /* c */ $1 */ %s */ %s", Postgres), (1, 0));
+        // Snowflake comments don't nest: the first `*/` closes it.
+        assert_eq!(count("/* outer /* inner */ %s", Snowflake), (1, 0));
+
+        // An E-string takes backslash escapes: `\'` doesn't end it.
+        let q = r"INSERT INTO t VALUES (%s, %s || E'it\'s %s')";
+        assert_eq!(
+            bind_custom_query(q, BindStyle::Dollar, &columns).unwrap(),
+            r"INSERT INTO t VALUES ($1, $2 || E'it\'s %s')"
+        );
+        assert_eq!(count(r"SELECT e'\\', %s", Postgres), (1, 0));
+        assert_eq!(count(r"SELECT E'a''b\'c %s', %s", Postgres), (1, 0));
+        // A standard string has no backslash escape: `'a\'` is complete.
+        assert_eq!(count(r"SELECT 'a\', %s", Postgres), (1, 0));
+        // `E` ending a longer word is not an escape-string prefix.
+        assert_eq!(count(r"SELECT name'a\', %s", Postgres), (1, 0));
+        // Doubled quotes keep a string open.
+        assert_eq!(count("SELECT 'it''s %s', %s", Postgres), (1, 0));
+        // Snowflake strings take backslash escapes.
+        assert_eq!(count(r"SELECT 'it\'s %s', %s", Snowflake), (1, 0));
+        assert_eq!(
+            substitute_literals(r"INSERT INTO t VALUES (%s, '\' %s', %s)", &columns, &cols(&["1", "2"]))
+                .unwrap(),
+            r"INSERT INTO t VALUES (1, '\' %s', 2)"
+        );
     }
 
     #[test]
@@ -2967,7 +3153,8 @@ mod tests {
 
         fn write(conn: &mut duckdb::Connection, c: &TransferConfig, rows: Vec<serde_json::Value>) {
             let (columns, sources) =
-                sql_transfer_columns(&cols(&["id", "name"]), c.target.mapping.as_ref()).unwrap();
+                sql_transfer_columns(&cols(&["id", "name"]), c.target.mapping.as_ref(), Dialect::DuckDb)
+                    .unwrap();
             let params: Vec<Vec<serde_json::Value>> =
                 rows.iter().map(|r| row_values(r, &sources)).collect();
             let stmt = write_statement(c, &columns, &params, Dialect::DuckDb).unwrap();
@@ -3223,6 +3410,64 @@ mod tests {
             .unwrap();
             let ctx = ExecutionContext::new(1, "transfer", "http://localhost:0");
             TransferTool::new().execute_transfer(&c, &ctx).await
+        }
+
+        /// Case-distinct quoted columns "id" and "ID": the source reports bare
+        /// labels `id` / `ID`, each lands in its own column, and a quoted key
+        /// picks the exact one while a plain key folds to "id".
+        #[tokio::test]
+        async fn case_distinct_quoted_columns() {
+            let Some(url) = url() else { return };
+            let t = Table::create_with(
+                &url,
+                r#""id" BIGINT UNIQUE, "ID" BIGINT UNIQUE, name TEXT"#,
+            )
+            .await;
+            let read = || async {
+                let res = t
+                    .pg
+                    .execute_query(
+                        &format!(r#"SELECT "id" AS lo, "ID" AS hi, name FROM {} ORDER BY lo"#, t.name),
+                        &[],
+                        &t.url,
+                        None,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                res.data.unwrap()["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| {
+                        (
+                            r["lo"].as_i64().unwrap(),
+                            r["hi"].as_i64().unwrap(),
+                            r["name"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let src = |lo: i64, hi: i64, name: &str| {
+                format!(r#"SELECT {lo}::bigint AS "id", {hi}::bigint AS "ID", '{name}'::text AS name"#)
+            };
+            let key = |k: &str| serde_json::json!({"table": t.name, "key_columns": k});
+
+            run(&url, &src(1, 10, "a"), key(r#""ID""#), "upsert").await.unwrap();
+            assert_eq!(read().await, vec![(1, 10, "a".to_string())]);
+            // Conflict on "ID" (10): "id" and name are updated.
+            run(&url, &src(2, 10, "b"), key(r#""ID""#), "upsert").await.unwrap();
+            assert_eq!(read().await, vec![(2, 10, "b".to_string())]);
+            // Conflict on "id" (2) via the quoted key: "ID" is updated.
+            run(&url, &src(2, 20, "c"), key(r#""id""#), "upsert").await.unwrap();
+            assert_eq!(read().await, vec![(2, 20, "c".to_string())]);
+            // A plain key folds to "id".
+            run(&url, &src(2, 30, "d"), key("ID"), "upsert").await.unwrap();
+            assert_eq!(read().await, vec![(2, 30, "d".to_string())]);
+            // A quoted key of another case names no transferred column.
+            let err = run(&url, &src(3, 40, "e"), key(r#""Id""#), "upsert").await.unwrap_err();
+            assert!(err.to_string().contains("not among the transferred columns"), "{err}");
+            t.drop().await;
         }
 
         #[tokio::test]
