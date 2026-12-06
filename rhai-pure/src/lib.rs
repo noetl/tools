@@ -270,9 +270,7 @@ fn judged(code: &str) -> (Vec<(&str, usize)>, Option<Impure>) {
     // statement blocks stored on script-function bodies. That is the body
     // itself; nothing is sliced back out of the source.
     ast.walk(&mut |path| {
-        if let Some(node) = path.last() {
-            found.note(*node);
-        }
+        found.note(path);
         true
     });
     for def in ast.iter_fn_def() {
@@ -343,28 +341,54 @@ impl<'a> Finder<'a> {
         }
     }
 
-    fn note(&mut self, node: rhai::ASTNode) {
-        match node {
+    fn note(&mut self, path: &[rhai::ASTNode]) {
+        let Some(node) = path.last() else {
+            return;
+        };
+        match *node {
             rhai::ASTNode::Stmt(stmt) => self.note_stmt(stmt),
-            rhai::ASTNode::Expr(expr) => self.note_expr(expr),
-            _ => {}
+            rhai::ASTNode::Expr(expr) => self.note_expr(path, expr),
+            // `ASTNode` is non-exhaustive. A node we do not know about can
+            // hide a call, so it is impure.
+            _ => self.unknown(node.position()),
         }
     }
 
+    /// Names on this statement, plus children `AST::walk` does not visit.
+    ///
+    /// Rhai 1.26.1's `Stmt::walk` skips:
+    /// - `break`/`continue` values (`BreakLoop`)
+    /// - the `catch` expression (`TryCatch`, usually just the variable)
+    /// - the unused `branch` block of `while` / `do` / `for` (empty today)
+    /// - `switch` expressions that are not indexed by a case, range, or default
+    ///
+    /// `return` and `throw` values are visited by Rhai. They are walked again
+    /// here so a later edit to that match cannot hide them.
     fn note_stmt(&mut self, stmt: &rhai::Stmt) {
         use rhai::Stmt::*;
         match stmt {
+            Noop(_) => {}
+            If(_, _) | Block(_) | Expr(_) | Assignment(_) => {}
+            Switch(sw, _) => {
+                for case in &sw.1.expressions {
+                    self.walk_expr(&case.lhs);
+                    self.walk_expr(&case.rhs);
+                }
+            }
+            While(flow, _) | Do(flow, _, _) => self.walk_block(&flow.branch),
             For(info, _) => {
                 self.consider(info.0.as_str(), info.0.pos);
                 if let Some(counter) = &info.1 {
                     self.consider(counter.as_str(), counter.pos);
                 }
+                self.walk_block(&info.2.branch);
             }
             Var(info, _, _) => self.consider(info.0.as_str(), info.0.pos),
-            FnCall(call, pos) => self.consider(call.name.as_str(), *pos),
-            TryCatch(flow, _) => {
-                if let rhai::Expr::Variable(info, _, pos) = &flow.expr {
-                    self.consider(info.1.as_str(), *pos);
+            FnCall(call, pos) => self.consider_call(call, *pos, false),
+            TryCatch(flow, _) => self.walk_expr(&flow.expr),
+            BreakLoop(expr, _, _) | Return(expr, _, _) => {
+                if let Some(expr) = expr {
+                    self.walk_expr(expr);
                 }
             }
             Import(info, pos) => {
@@ -380,16 +404,36 @@ impl<'a> Finder<'a> {
                     self.consider(ident.as_str(), ident.pos);
                 }
             }
-            _ => {}
+            _ => self.unknown(stmt.position()),
         }
     }
 
-    fn note_expr(&mut self, expr: &rhai::Expr) {
+    /// Names on this expression. Children are visited by `Expr::walk`, except
+    /// a map's keys (they are idents, not expressions) and a custom-syntax
+    /// token that is not an input expression.
+    fn note_expr(&mut self, path: &[rhai::ASTNode], expr: &rhai::Expr) {
         use rhai::Expr::*;
         match expr {
+            DynamicConstant(_, _)
+            | BoolConstant(_, _)
+            | IntegerConstant(_, _)
+            | FloatConstant(_, _)
+            | CharConstant(_, _)
+            | StringConstant(_, _)
+            | Unit(_)
+            | ThisPtr(_)
+            | InterpolatedString(_, _)
+            | Array(_, _)
+            | Stmt(_)
+            | Dot(_, _, _)
+            | Index(_, _, _)
+            | And(_, _)
+            | Or(_, _)
+            | Coalesce(_, _) => {}
             Variable(info, _, pos) => self.consider(info.1.as_str(), *pos),
             Property(info, pos) => self.consider(info.2.as_str(), *pos),
-            MethodCall(call, pos) | FnCall(call, pos) => self.consider(call.name.as_str(), *pos),
+            MethodCall(call, pos) => self.consider_call(call, *pos, false),
+            FnCall(call, pos) => self.consider_call(call, *pos, self.generated_curry(path, call)),
             Map(map, _) => {
                 for (ident, _) in map.0.iter() {
                     // `#{ "timestamp": 1 }` and `#{ timestamp: 1 }` both become
@@ -400,7 +444,61 @@ impl<'a> Finder<'a> {
                     }
                 }
             }
-            _ => {}
+            Custom(custom, pos) => {
+                for token in &custom.tokens {
+                    self.consider(token.as_str(), *pos);
+                }
+            }
+            _ => self.unknown(expr.position()),
+        }
+    }
+
+    fn consider_call(&mut self, call: &rhai::FnCallExpr, pos: rhai::Position, skip_name: bool) {
+        if !skip_name {
+            self.consider(call.name.as_str(), pos);
+        }
+    }
+
+    /// A capturing closure is compiled as `Share` of the captured names plus
+    /// one `curry(...)` of the anonymous function. That `curry` is not a call
+    /// the script wrote. A `curry` written in the script is not in that shape.
+    fn generated_curry(&self, path: &[rhai::ASTNode], call: &rhai::FnCallExpr) -> bool {
+        if call.name.as_str() != "curry" || call.op_token.is_some() || path.len() < 3 {
+            return false;
+        }
+        let rhai::ASTNode::Expr(rhai::Expr::Stmt(block)) = path[path.len() - 3] else {
+            return false;
+        };
+        let stmts = block.statements();
+        stmts.len() == 2
+            && matches!(stmts[0], rhai::Stmt::Share(_))
+            && matches!(stmts[1], rhai::Stmt::Expr(_))
+    }
+
+    fn walk_expr(&mut self, expr: &rhai::Expr) {
+        let mut path = Vec::new();
+        expr.walk(&mut path, &mut |nodes| {
+            self.note(nodes);
+            true
+        });
+    }
+
+    fn walk_block(&mut self, block: &rhai::StmtBlock) {
+        for stmt in block.statements() {
+            let mut path = Vec::new();
+            stmt.walk(&mut path, &mut |nodes| {
+                self.note(nodes);
+                true
+            });
+        }
+    }
+
+    fn unknown(&mut self, pos: rhai::Position) {
+        if self.fail.is_none() {
+            self.fail = Some(Impure {
+                symbol: UNPARSEABLE.to_string(),
+                line: pos.line().unwrap_or(1),
+            });
         }
     }
 }
@@ -955,6 +1053,57 @@ mod raw_string_scan {
         assert_eq!(scan(r#"#{"timestamp": 1}"#), Ok(()));
         // A bare key is still a name.
         assert_eq!(scan("#{ timestamp: 1 }").unwrap_err().symbol, "timestamp");
+        // The compiler's curry of a capturing closure is not the script's `curry`.
+        assert_eq!(scan("let y = 1; let f = |x| x + y; f"), Ok(()));
+        assert_eq!(
+            scan("let f = |x| x; curry(f, 1)").unwrap_err().symbol,
+            "curry"
+        );
+    }
+
+    /// `Stmt::walk` does not enter a `break` value. `return` and `throw` are
+    /// walked again explicitly so they cannot regress the same way.
+    #[test]
+    fn break_return_and_throw_values_are_visible() {
+        let break_sleep = "loop { break sleep(1); }";
+        assert_eq!(sleep_invocations(break_sleep), 1);
+        assert_eq!(scan(break_sleep).unwrap_err().symbol, "sleep");
+
+        let return_sleep = "fn f() { return sleep(1); } f()";
+        assert_eq!(sleep_invocations(return_sleep), 1);
+        assert_eq!(scan(return_sleep).unwrap_err().symbol, "sleep");
+
+        let throw_sleep = "fn f() { throw sleep(1); } f()";
+        assert_eq!(sleep_invocations(throw_sleep), 1);
+        assert_eq!(scan(throw_sleep).unwrap_err().symbol, "sleep");
+    }
+
+    /// `internals` is not covered by semver. The pin and the lock must stay
+    /// on the release whose `AST::walk` was audited.
+    #[test]
+    fn rhai_is_pinned_to_the_audited_release() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            manifest.contains("version = \"=1.26.1\""),
+            "re-audit AST::walk before changing the rhai pin"
+        );
+        let lock = include_str!("../../Cargo.lock");
+        let mut saw_rhai = false;
+        let mut version = None;
+        for line in lock.lines() {
+            let line = line.trim();
+            if line == "name = \"rhai\"" {
+                saw_rhai = true;
+            } else if saw_rhai {
+                if let Some(rest) = line.strip_prefix("version = \"") {
+                    version = Some(rest.trim_end_matches('"').to_string());
+                    break;
+                }
+            } else if line.starts_with("name = ") {
+                saw_rhai = false;
+            }
+        }
+        assert_eq!(version.as_deref(), Some("1.26.1"));
     }
 
     fn assert_tokenizer_agreement(code: &str) {
