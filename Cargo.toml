@@ -147,7 +147,7 @@ minijinja = { version = "2.5", features = ["loader"] }
 # Rhai scripting
 rhai = { version = "1.19", features = ["sync"] }
 # The pure rhai functions + JSON bridge + scope, shared with compiled playbooks.
-noetl-rhai-pure = { version = "0.1", path = "rhai-pure" }
+noetl-rhai-pure = { version = "0.1.1", path = "rhai-pure" }
 
 # DuckDB — optional, behind the non-default `duckdb-integration` feature.
 # `features = ["bundled"]` compiles the full DuckDB C++ amalgamation via

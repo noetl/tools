@@ -180,24 +180,59 @@ pub struct Impure {
     pub line: usize,
 }
 
+/// Lexical failures are reported through [`Impure::symbol`] with one of these
+/// values. They are wrapped in `<>` so they cannot collide with a Rhai
+/// identifier, and [`Display`] prints the reason rather than the host-function
+/// message.
+const UNTERMINATED_STRING: &str = "<unterminated string>";
+const UNTERMINATED_CHAR: &str = "<unterminated character>";
+const UNTERMINATED_COMMENT: &str = "<unterminated block comment>";
+const UNPARSEABLE_STRING: &str = "<unparseable string>";
+const UNPARSEABLE_CHAR: &str = "<unparseable character>";
+
 impl std::fmt::Display for Impure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "line {}: '{}' is not available in a compiled playbook (pure functions: {:?})",
-            self.line, self.symbol, PURE_FUNCTIONS
-        )
+        if let Some(reason) = lexical_failure_reason(&self.symbol) {
+            write!(f, "line {}: {reason}", self.line)
+        } else {
+            write!(
+                f,
+                "line {}: '{}' is not available in a compiled playbook (pure functions: {:?})",
+                self.line, self.symbol, PURE_FUNCTIONS
+            )
+        }
+    }
+}
+
+fn lexical_failure_reason(symbol: &str) -> Option<&str> {
+    let inner = symbol.strip_prefix('<')?.strip_suffix('>')?;
+    match inner {
+        "unterminated string"
+        | "unterminated character"
+        | "unterminated block comment"
+        | "unparseable string"
+        | "unparseable character" => Some(inner),
+        _ => None,
     }
 }
 
 /// The build-time purity check: every identifier in `code`, outside strings
 /// and comments, must not be a host-only function or a dynamic symbol.
 ///
+/// A string, character literal, or block comment that is unterminated or
+/// cannot be tokenized fails the check. The tail of the input is not skipped
+/// as though it were inside that literal: a host call after the break is
+/// still visible to the scanner, and the script is rejected either way.
+///
 /// Deliberately conservative: a variable or map key written as a bare
 /// identifier with one of those names (`#{ timestamp: 1 }`) is refused too.
 /// Quote the key (`#{ "timestamp": 1 }`) or rename the variable.
 pub fn scan(code: &str) -> Result<(), Impure> {
-    for (ident, line) in identifiers(code) {
+    let lexed = lex(code);
+    if let Some(fail) = lexed.fail {
+        return Err(fail);
+    }
+    for (ident, line) in lexed.idents {
         if HOST_ONLY_FUNCTIONS.contains(&ident) || DYNAMIC_SYMBOLS.contains(&ident) {
             return Err(Impure {
                 symbol: ident.to_string(),
@@ -209,30 +244,53 @@ pub fn scan(code: &str) -> Result<(), Impure> {
 }
 
 /// Identifiers outside string, character and comment literals, with their
-/// 1-based line. Handles `"..."` (with escapes), `` `...` `` (with `${...}`
+/// 1-based line. Handles `"..."` (with escapes), Rhai raw strings
+/// (`#"..."#`, `##"..."##`, any hash count), `` `...` `` (with `${...}`
 /// interpolation scanned as code), `'c'`, `// ...` and nested `/* ... */`.
+///
+/// When a literal is unterminated or unparseable, scanning resumes after the
+/// opener so the tail is not swallowed. [`scan`] rejects that input; this
+/// function still returns every identifier it could see outside a literal
+/// that closed.
 pub fn identifiers(code: &str) -> Vec<(&str, usize)> {
+    lex(code).idents
+}
+
+struct Lexed<'a> {
+    idents: Vec<(&'a str, usize)>,
+    fail: Option<Impure>,
+}
+
+/// Open backtick string. `depth` is the `{` depth of the `${ ... }`
+/// interpolation currently being scanned as code (`0`: in the text part).
+struct Tick {
+    depth: usize,
+    line: usize,
+}
+
+fn lex(code: &str) -> Lexed<'_> {
     let b = code.as_bytes();
-    let mut out = Vec::new();
+    let mut idents = Vec::new();
+    let mut fail = None;
     let mut i = 0;
-    let mut line = 1;
-    // Stack of open backtick strings; each entry counts the `{` depth of the
-    // `${ ... }` interpolation currently being scanned as code (0: in text).
-    let mut ticks: Vec<usize> = Vec::new();
+    let mut line = 1usize;
+    let mut ticks: Vec<Tick> = Vec::new();
     while i < b.len() {
         let c = b[i];
         if c == b'\n' {
             line += 1;
         }
         // Inside the text part of a backtick string.
-        if let Some(&0) = ticks.last() {
+        if ticks.last().is_some_and(|t| t.depth == 0) {
             match c {
                 b'`' => {
                     ticks.pop();
                 }
                 b'\\' => i += 1,
                 b'$' if b.get(i + 1) == Some(&b'{') => {
-                    *ticks.last_mut().unwrap() = 1;
+                    if let Some(t) = ticks.last_mut() {
+                        t.depth = 1;
+                    }
                     i += 1;
                 }
                 _ => {}
@@ -248,50 +306,66 @@ pub fn identifiers(code: &str) -> Vec<(&str, usize)> {
                 continue;
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                let mut depth = 1;
-                i += 2;
-                while i < b.len() && depth > 0 {
-                    if b[i] == b'\n' {
-                        line += 1;
+                let start = i;
+                let start_line = line;
+                if !skip_block_comment(b, &mut i, &mut line) {
+                    note(&mut fail, UNTERMINATED_COMMENT, start_line);
+                    // Do not treat the rest of the file as comment text.
+                    i = start + 2;
+                    line = start_line;
+                }
+                continue;
+            }
+            // Raw string: N hashes then `"`, closed by `"` then N hashes.
+            // `#{` is a map literal, not a raw string. A lone `#` is not one
+            // either; Rhai only enters this form when the next byte is `#` or `"`.
+            b'#' if matches!(b.get(i + 1), Some(b'#' | b'"')) => {
+                match skip_raw_string(b, i) {
+                    Ok((end, newlines)) => {
+                        line += newlines;
+                        i = end;
                     }
-                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                        depth += 1;
-                        i += 1;
-                    } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                        depth -= 1;
-                        i += 1;
+                    Err((symbol, resume)) => {
+                        note(&mut fail, symbol, line);
+                        i = resume.max(i + 1);
                     }
-                    i += 1;
                 }
                 continue;
             }
             b'"' | b'\'' => {
-                let q = c;
-                i += 1;
-                while i < b.len() && b[i] != q {
-                    if b[i] == b'\\' {
-                        i += 1;
-                    } else if b[i] == b'\n' {
-                        line += 1;
+                let start_line = line;
+                match skip_quoted(code, b, i, c) {
+                    Quoted::Done {
+                        end,
+                        newlines,
+                        bad_char,
+                    } => {
+                        line += newlines;
+                        if bad_char {
+                            note(&mut fail, UNPARSEABLE_CHAR, start_line);
+                        }
+                        i = end;
                     }
-                    i += 1;
+                    Quoted::Unterminated { symbol, resume } => {
+                        note(&mut fail, symbol, start_line);
+                        i = resume.max(i + 1);
+                    }
                 }
-                i += 1;
                 continue;
             }
             b'`' => {
-                ticks.push(0);
+                ticks.push(Tick { depth: 0, line });
                 i += 1;
                 continue;
             }
             b'{' => {
-                if let Some(d) = ticks.last_mut() {
-                    *d += 1;
+                if let Some(t) = ticks.last_mut() {
+                    t.depth += 1;
                 }
             }
             b'}' => {
-                if let Some(d) = ticks.last_mut() {
-                    *d -= 1; // back to text at 0
+                if let Some(t) = ticks.last_mut() {
+                    t.depth -= 1; // back to text at 0
                 }
             }
             _ => {}
@@ -301,7 +375,7 @@ pub fn identifiers(code: &str) -> Vec<(&str, usize)> {
             while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
                 i += 1;
             }
-            out.push((&code[start..i], line));
+            idents.push((&code[start..i], line));
             continue;
         }
         if c.is_ascii_digit() {
@@ -316,7 +390,170 @@ pub fn identifiers(code: &str) -> Vec<(&str, usize)> {
         }
         i += 1;
     }
-    out
+    if let Some(open) = ticks.first() {
+        note(&mut fail, UNTERMINATED_STRING, open.line);
+    }
+    Lexed { idents, fail }
+}
+
+fn note(fail: &mut Option<Impure>, symbol: &'static str, line: usize) {
+    if fail.is_none() {
+        *fail = Some(Impure {
+            symbol: symbol.to_string(),
+            line,
+        });
+    }
+}
+
+/// `true` when the comment closed. On `false`, `i` and `line` are unspecified
+/// and the caller rewinds.
+fn skip_block_comment(b: &[u8], i: &mut usize, line: &mut usize) -> bool {
+    let mut depth = 1;
+    *i += 2;
+    while *i < b.len() && depth > 0 {
+        if b[*i] == b'\n' {
+            *line += 1;
+        }
+        if b[*i] == b'/' && b.get(*i + 1) == Some(&b'*') {
+            depth += 1;
+            *i += 1;
+        } else if b[*i] == b'*' && b.get(*i + 1) == Some(&b'/') {
+            depth -= 1;
+            *i += 1;
+        }
+        *i += 1;
+    }
+    depth == 0
+}
+
+/// Skip a raw string that starts at `start` (the first `#`).
+///
+/// Opens with N hashes followed by `"`, closes with `"` followed by the same
+/// N hashes. A `"` or a run of fewer hashes inside the body is literal text.
+/// Returns `(index after the closer, newlines inside the literal)`.
+fn skip_raw_string(b: &[u8], start: usize) -> Result<(usize, usize), (&'static str, usize)> {
+    let mut n = 0usize;
+    let mut j = start;
+    while j < b.len() && b[j] == b'#' {
+        n += 1;
+        j += 1;
+    }
+    if j >= b.len() {
+        return Err((UNTERMINATED_STRING, j.max(start + 1)));
+    }
+    if b[j] != b'"' {
+        // `##foo` is not a raw string and not a valid token. Reject it
+        // instead of scanning the hashes as if they were nothing.
+        return Err((UNPARSEABLE_STRING, j));
+    }
+    let body = j + 1;
+    j = body;
+    while j < b.len() {
+        if b[j] == b'"' && has_n_hashes(b, j + 1, n) {
+            let end = j + 1 + n;
+            return Ok((end, count_newlines(&b[start..end])));
+        }
+        j += 1;
+    }
+    Err((UNTERMINATED_STRING, body))
+}
+
+fn has_n_hashes(b: &[u8], at: usize, n: usize) -> bool {
+    match b.get(at..at.saturating_add(n)) {
+        Some(slice) if slice.len() == n => slice.iter().all(|c| *c == b'#'),
+        _ => false,
+    }
+}
+
+fn count_newlines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&c| c == b'\n').count()
+}
+
+enum Quoted {
+    Done {
+        end: usize,
+        newlines: usize,
+        bad_char: bool,
+    },
+    Unterminated {
+        symbol: &'static str,
+        resume: usize,
+    },
+}
+
+/// Skip a `"` string or `'` character literal starting at `start`.
+/// Escapes (`\`) consume the next byte, matching the previous scanner.
+/// A character literal must decode to exactly one character; otherwise it is
+/// unparseable but still delimited, so the tail after the closer is scanned.
+fn skip_quoted(code: &str, b: &[u8], start: usize, quote: u8) -> Quoted {
+    let mut i = start + 1;
+    while i < b.len() && b[i] != quote {
+        if b[i] == b'\\' {
+            i += 1;
+            if i >= b.len() {
+                return unterminated_quote(quote, start);
+            }
+        }
+        i += 1;
+    }
+    if i >= b.len() || b[i] != quote {
+        return unterminated_quote(quote, start);
+    }
+    let end = i + 1;
+    let bad_char = quote == b'\'' && !is_one_char_literal(&code[start + 1..i]);
+    Quoted::Done {
+        end,
+        newlines: count_newlines(&b[start..end]),
+        bad_char,
+    }
+}
+
+fn unterminated_quote(quote: u8, start: usize) -> Quoted {
+    Quoted::Unterminated {
+        symbol: if quote == b'\'' {
+            UNTERMINATED_CHAR
+        } else {
+            UNTERMINATED_STRING
+        },
+        resume: start + 1,
+    }
+}
+
+/// Rhai character literal: one character, or one escape (`\n`, `\r`, `\t`,
+/// `\\`, `\'`, `\xNN`, `\uNNNN`, `\UNNNNNNNN`).
+fn is_one_char_literal(body: &str) -> bool {
+    let mut chars = body.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first != '\\' {
+        return chars.next().is_none();
+    }
+    let Some(esc) = chars.next() else {
+        return false;
+    };
+    match esc {
+        'n' | 'r' | 't' | '\\' | '\'' => chars.next().is_none(),
+        'x' => hex_escape(chars.as_str(), 2),
+        'u' => hex_escape(chars.as_str(), 4),
+        'U' => hex_escape(chars.as_str(), 8),
+        _ => false,
+    }
+}
+
+fn hex_escape(rest: &str, digits: usize) -> bool {
+    let mut chars = rest.chars();
+    let mut value: u32 = 0;
+    for _ in 0..digits {
+        let Some(c) = chars.next() else {
+            return false;
+        };
+        let Some(d) = c.to_digit(16) else {
+            return false;
+        };
+        value = value * 16 + d;
+    }
+    chars.next().is_none() && char::from_u32(value).is_some()
 }
 
 // JSON <-> Dynamic, exactly as the rhai tool has always converted.
@@ -485,5 +722,153 @@ mod tests {
             assert_eq!(e.symbol, sym, "{code}");
         }
         assert_eq!(scan("let a = 1;\n\nget_gcp_token()").unwrap_err().line, 3);
+    }
+}
+
+/// Raw-string bypass and fail-closed literal tests. These do not need the
+/// `engine` feature: the scanner has no runtime dependency.
+#[cfg(test)]
+mod raw_string_scan {
+    use super::*;
+
+    fn names(code: &str) -> Vec<&str> {
+        identifiers(code).into_iter().map(|(n, _)| n).collect()
+    }
+
+    #[test]
+    fn raw_string_bypass_does_not_hide_sleep() {
+        // The closer is `"#`. An older scanner ended the string at the inner
+        // quote, then treated `"#` as an unterminated string running to EOF,
+        // so `sleep` never reached the purity check.
+        let code = r##"let s = #"a" b"#; sleep(30)"##;
+        let e = scan(code).unwrap_err();
+        assert_eq!(e.symbol, "sleep");
+        assert_eq!(e.line, 1);
+        let found = names(code);
+        assert!(found.contains(&"sleep"), "{found:?}");
+        assert!(!found.contains(&"b"), "{found:?}");
+    }
+
+    #[test]
+    fn multihash_raw_strings_keep_embedded_quotes_and_hashes() {
+        // Rhai's own example: the inner `"#` is text, not a closer, when the
+        // opener used two hashes.
+        assert_eq!(scan(r###"let s = ##"hello #"# world"##; s"###), Ok(()));
+        assert_eq!(
+            scan(r###"let s = ##"hello #"# world"##; sleep(1)"###)
+                .unwrap_err()
+                .symbol,
+            "sleep"
+        );
+
+        let two = r###"let s = ##"say "hi" # there"##; sleep(1)"###;
+        assert_eq!(scan(two).unwrap_err().symbol, "sleep");
+        let three = r####"let s = ###"a " b # c ## d"###; http_get("u")"####;
+        assert_eq!(scan(three).unwrap_err().symbol, "http_get");
+
+        // Same bodies with no trailing call: names inside the literal are not calls.
+        assert_eq!(
+            scan(r###"let s = ##"sleep(30) "still" # inside"##"###),
+            Ok(())
+        );
+        assert_eq!(
+            scan(r####"let s = ###"http_get("u") # not a call"###"####),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn forbidden_name_inside_a_raw_string_stays_pure() {
+        assert_eq!(scan(r##"let s = #"sleep(30); http_get("u")"#"##), Ok(()));
+        assert_eq!(scan(r###"let s = ##"sleep(1)"##"###), Ok(()));
+        assert_eq!(scan(r####"let s = ###"http_get("u")"###"####), Ok(()));
+        let found = names(r##"let s = #"http_get("u")"#"##);
+        assert!(!found.contains(&"http_get"), "{found:?}");
+        assert!(!found.contains(&"sleep"), "{found:?}");
+    }
+
+    #[test]
+    fn unterminated_raw_and_normal_strings_are_impure() {
+        let raw = scan(r##"let s = #"unterminated"##).unwrap_err();
+        assert_eq!(raw.symbol, "<unterminated string>");
+        assert_eq!(raw.line, 1);
+        assert_eq!(raw.to_string(), "line 1: unterminated string");
+
+        let normal = scan("let s = \"unterminated").unwrap_err();
+        assert_eq!(normal.symbol, "<unterminated string>");
+
+        // No forbidden name at all: still rejected. Swallowing the tail used
+        // to make this look pure.
+        assert!(scan("let s = \"hello").is_err());
+
+        let later = scan("let a = 1;\nlet s = \"oops").unwrap_err();
+        assert_eq!(later.symbol, "<unterminated string>");
+        assert_eq!(later.line, 2);
+    }
+
+    #[test]
+    fn forbidden_call_after_a_raw_string_is_visible() {
+        assert_eq!(
+            scan(r##"let s = #"ok"#; http_get("u")"##)
+                .unwrap_err()
+                .symbol,
+            "http_get"
+        );
+        assert_eq!(
+            scan(r##"let s = #"ok"#; sleep(30)"##).unwrap_err().symbol,
+            "sleep"
+        );
+        // A newline inside the raw string must not shift the call onto the
+        // wrong line or hide it.
+        let code = "#\"\n\"#\nsleep(1)";
+        let e = scan(code).unwrap_err();
+        assert_eq!(e.symbol, "sleep");
+        assert_eq!(e.line, 3);
+    }
+
+    #[test]
+    fn unterminated_or_unparseable_literals_do_not_hide_the_tail() {
+        let hidden = "let s = \"oops; sleep(1)";
+        assert!(names(hidden).contains(&"sleep"), "{hidden}");
+        assert_eq!(scan(hidden).unwrap_err().symbol, "<unterminated string>");
+
+        assert_eq!(
+            scan("let c = 'a").unwrap_err().symbol,
+            "<unterminated character>"
+        );
+        assert_eq!(
+            scan("let x = 1; /* sleep(30)").unwrap_err().symbol,
+            "<unterminated block comment>"
+        );
+        assert_eq!(
+            scan("let s = ##not a string").unwrap_err().symbol,
+            "<unparseable string>"
+        );
+        assert_eq!(
+            scan("let c = ''").unwrap_err().symbol,
+            "<unparseable character>"
+        );
+        assert_eq!(
+            scan("let c = 'ab'; sleep(1)").unwrap_err().symbol,
+            "<unparseable character>"
+        );
+        assert_eq!(
+            scan("let t = `hello").unwrap_err().symbol,
+            "<unterminated string>"
+        );
+
+        // Well-formed character literals, including escapes, stay pure.
+        assert_eq!(
+            scan(r"let c = 'e'; let d = '\n'; let q = '\''; let b = '\\'; let h = '\x41'; c"),
+            Ok(())
+        );
+        // A raw string inside an interpolation is still a string.
+        assert_eq!(scan(r##"let t = `ok ${ #"sleep"# }`; t"##), Ok(()));
+        assert_eq!(
+            scan(r##"let t = `ok ${ #"a"#; sleep(1) }`"##)
+                .unwrap_err()
+                .symbol,
+            "sleep"
+        );
     }
 }
