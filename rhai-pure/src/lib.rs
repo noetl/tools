@@ -14,15 +14,19 @@
 //!
 //! [`scan`] is the build-time purity check for a script: it refuses any use of
 //! a host-only function, and any way to reach one indirectly (`eval`, `Fn`,
-//! `call`, `curry`, `import`).
+//! `call`, `curry`, `import`). Names come from Rhai's own tokenizer, so string
+//! and comment boundaries are the ones the runtime uses.
 
 #[cfg(feature = "engine")]
 use std::collections::HashMap;
 
 #[cfg(feature = "engine")]
 pub use rhai;
+#[cfg(test)]
+use rhai::Token;
 #[cfg(feature = "engine")]
-use rhai::{Dynamic, Engine, Scope};
+use rhai::{Dynamic, Scope};
+use rhai::{Engine, LexError, OptimizationLevel};
 
 /// The host functions a compiled playbook provides. Deterministic: no
 /// clock, network, filesystem or randomness. The logging family runs the
@@ -183,12 +187,12 @@ pub struct Impure {
 /// Lexical failures are reported through [`Impure::symbol`] with one of these
 /// values. They are wrapped in `<>` so they cannot collide with a Rhai
 /// identifier, and [`Display`] prints the reason rather than the host-function
-/// message.
+/// message. Rhai reports an unclosed character literal as an unterminated
+/// string, so there is no separate character variant.
 const UNTERMINATED_STRING: &str = "<unterminated string>";
-const UNTERMINATED_CHAR: &str = "<unterminated character>";
-const UNTERMINATED_COMMENT: &str = "<unterminated block comment>";
 const UNPARSEABLE_STRING: &str = "<unparseable string>";
 const UNPARSEABLE_CHAR: &str = "<unparseable character>";
+const UNPARSEABLE: &str = "<unparseable>";
 
 impl std::fmt::Display for Impure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -207,353 +211,363 @@ impl std::fmt::Display for Impure {
 fn lexical_failure_reason(symbol: &str) -> Option<&str> {
     let inner = symbol.strip_prefix('<')?.strip_suffix('>')?;
     match inner {
-        "unterminated string"
-        | "unterminated character"
-        | "unterminated block comment"
-        | "unparseable string"
-        | "unparseable character" => Some(inner),
+        "unterminated string" | "unparseable string" | "unparseable character" | "unparseable" => {
+            Some(inner)
+        }
         _ => None,
     }
 }
 
-/// The build-time purity check: every identifier in `code`, outside strings
-/// and comments, must not be a host-only function or a dynamic symbol.
+/// The build-time purity check. Names come from the AST `Engine::compile`
+/// builds with Rhai's own parser and tokenizer, so string and comment
+/// boundaries are the ones the runtime uses. A backtick string is literal
+/// (only `${` is special) and a `//` comment ends at `\n` or `\r`.
 ///
-/// A string, character literal, or block comment that is unterminated or
-/// cannot be tokenized fails the check. The tail of the input is not skipped
-/// as though it were inside that literal: a host call after the break is
-/// still visible to the scanner, and the script is rejected either way.
+/// `Engine::lex` alone is not enough: the parser, not the lexer, resumes a
+/// backtick string after `${ ... }`. Compiling and walking the tree follows
+/// that. A script that fails to compile is impure.
 ///
 /// Deliberately conservative: a variable or map key written as a bare
 /// identifier with one of those names (`#{ timestamp: 1 }`) is refused too.
 /// Quote the key (`#{ "timestamp": 1 }`) or rename the variable.
 pub fn scan(code: &str) -> Result<(), Impure> {
-    let lexed = lex(code);
-    if let Some(fail) = lexed.fail {
-        return Err(fail);
+    match judged(code) {
+        (_, Some(fail)) => Err(fail),
+        (_, None) => Ok(()),
     }
-    for (ident, line) in lexed.idents {
-        if HOST_ONLY_FUNCTIONS.contains(&ident) || DYNAMIC_SYMBOLS.contains(&ident) {
-            return Err(Impure {
-                symbol: ident.to_string(),
-                line,
-            });
-        }
-    }
-    Ok(())
 }
 
-/// Identifiers outside string, character and comment literals, with their
-/// 1-based line. Handles `"..."` (with escapes), Rhai raw strings
-/// (`#"..."#`, `##"..."##`, any hash count), `` `...` `` (with `${...}`
-/// interpolation scanned as code), `'c'`, `// ...` and nested `/* ... */`.
-///
-/// When a literal is unterminated or unparseable, scanning resumes after the
-/// opener so the tail is not swallowed. [`scan`] rejects that input; this
-/// function still returns every identifier it could see outside a literal
-/// that closed.
+/// Names the compiled AST uses outside string and comment text, with their
+/// 1-based line: calls, methods, variables, map keys, imports, and script
+/// functions. Empty when the script does not compile.
 pub fn identifiers(code: &str) -> Vec<(&str, usize)> {
-    lex(code).idents
+    judged(code).0
 }
 
-struct Lexed<'a> {
+fn judged(code: &str) -> (Vec<(&str, usize)>, Option<Impure>) {
+    let engine = scripting_engine();
+    let ast = match engine.compile(code) {
+        Ok(ast) => ast,
+        Err(err) => return (Vec::new(), Some(impure_from_parse(&err))),
+    };
+    let mut found = Finder {
+        code,
+        idents: Vec::new(),
+        fail: None,
+    };
+    for stmt in ast.statements() {
+        found.stmt(stmt);
+    }
+    for def in ast.iter_fn_def() {
+        // `ScriptFuncPayload` is not re-exported, so the body is re-parsed from
+        // the source span the definition records. That span is the `{ ... }`
+        // block, which compiles as statements rather than another `fn`.
+        let at = def.body.start_position();
+        found.consider(def.name.as_str(), at);
+        for param in &def.params {
+            found.consider(param.as_str(), at);
+        }
+        found.reparse_span(def.body.start_position(), def.body.end_position());
+    }
+    (found.idents, found.fail)
+}
+
+struct Finder<'a> {
+    code: &'a str,
     idents: Vec<(&'a str, usize)>,
     fail: Option<Impure>,
 }
 
-/// Open backtick string. `depth` is the `{` depth of the `${ ... }`
-/// interpolation currently being scanned as code (`0`: in the text part).
-struct Tick {
-    depth: usize,
-    line: usize,
+impl<'a> Finder<'a> {
+    fn consider(&mut self, name: &str, pos: rhai::Position) {
+        let line = pos.line().unwrap_or(1);
+        if let Some(slice) = span_at(self.code, line, pos.position(), name) {
+            self.idents.push((slice, line));
+        }
+        if self.fail.is_none() && is_forbidden(name) {
+            self.fail = Some(Impure {
+                symbol: name.to_string(),
+                line,
+            });
+        }
+    }
+
+    fn block(&mut self, block: &rhai::StmtBlock) {
+        for stmt in block.statements() {
+            self.stmt(stmt);
+        }
+    }
+
+    fn flow(&mut self, flow: &rhai::FlowControl) {
+        self.expr(&flow.expr);
+        self.block(&flow.body);
+        self.block(&flow.branch);
+    }
+
+    fn call(&mut self, call: &rhai::FnCallExpr, pos: rhai::Position) {
+        self.consider(call.name.as_str(), pos);
+        for arg in &call.args {
+            self.expr(arg);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &rhai::Stmt) {
+        use rhai::Stmt::*;
+        match stmt {
+            Noop(_) => {}
+            If(flow, _) | While(flow, _) | TryCatch(flow, _) => self.flow(flow),
+            Do(flow, _, _) => self.flow(flow),
+            Switch(sw, _) => {
+                self.expr(&sw.0);
+                for case in &sw.1.expressions {
+                    self.expr(&case.lhs);
+                    self.expr(&case.rhs);
+                }
+            }
+            For(info, _) => {
+                self.consider(info.0.as_str(), info.0.pos);
+                if let Some(counter) = &info.1 {
+                    self.consider(counter.as_str(), counter.pos);
+                }
+                self.flow(&info.2);
+            }
+            Var(info, _, _) => {
+                self.consider(info.0.as_str(), info.0.pos);
+                self.expr(&info.1);
+            }
+            Assignment(info) => {
+                self.expr(&info.1.lhs);
+                self.expr(&info.1.rhs);
+            }
+            FnCall(call, pos) => self.call(call, *pos),
+            Block(block) => self.block(block),
+            Expr(expr) => self.expr(expr),
+            BreakLoop(expr, _, _) | Return(expr, _, _) => {
+                if let Some(expr) = expr {
+                    self.expr(expr);
+                }
+            }
+            Import(info, pos) => {
+                self.consider("import", *pos);
+                self.expr(&info.0);
+                self.consider(info.1.as_str(), info.1.pos);
+            }
+            Export(info, _) => {
+                self.consider(info.0.as_str(), info.0.pos);
+                self.consider(info.1.as_str(), info.1.pos);
+            }
+            Share(list) => {
+                for (ident, _) in list.iter() {
+                    self.consider(ident.as_str(), ident.pos);
+                }
+            }
+            // A statement shape this walker does not know. Refuse it so a
+            // host call inside cannot hide.
+            _ => self.unknown(rhai::Position::NONE),
+        }
+    }
+
+    fn expr(&mut self, expr: &rhai::Expr) {
+        use rhai::Expr::*;
+        match expr {
+            DynamicConstant(_, _)
+            | BoolConstant(_, _)
+            | IntegerConstant(_, _)
+            | FloatConstant(_, _)
+            | CharConstant(_, _)
+            | StringConstant(_, _)
+            | Unit(_)
+            | ThisPtr(_) => {}
+            InterpolatedString(parts, _) | Array(parts, _) => {
+                for part in parts {
+                    self.expr(part);
+                }
+            }
+            Map(map, _) => {
+                for (ident, value) in map.0.iter() {
+                    self.consider(ident.as_str(), ident.pos);
+                    self.expr(value);
+                }
+                for key in map.1.keys() {
+                    self.consider(key.as_str(), rhai::Position::NONE);
+                }
+            }
+            Variable(info, _, pos) => self.consider(info.1.as_str(), *pos),
+            Property(info, pos) => self.consider(info.2.as_str(), *pos),
+            MethodCall(call, pos) | FnCall(call, pos) => self.call(call, *pos),
+            Stmt(block) => self.block(block),
+            Dot(bin, _, _) | Index(bin, _, _) => {
+                self.expr(&bin.lhs);
+                self.expr(&bin.rhs);
+            }
+            And(list, _) | Or(list, _) | Coalesce(list, _) => {
+                for item in list.iter() {
+                    self.expr(item);
+                }
+            }
+            Custom(custom, pos) => {
+                for item in &custom.inputs {
+                    self.expr(item);
+                }
+                for token in &custom.tokens {
+                    self.consider(token.as_str(), *pos);
+                }
+            }
+            _ => self.unknown(rhai::Position::NONE),
+        }
+    }
+
+    fn reparse_span(&mut self, start: rhai::Position, end: rhai::Position) {
+        let Some(from) = byte_at(self.code, start) else {
+            self.unknown(start);
+            return;
+        };
+        let Some(to) = byte_at(self.code, end) else {
+            self.unknown(start);
+            return;
+        };
+        let Some(ch) = self.code[to..].chars().next() else {
+            self.unknown(start);
+            return;
+        };
+        let until = to + ch.len_utf8();
+        let Some(slice) = self.code.get(from..until) else {
+            self.unknown(start);
+            return;
+        };
+        // The recorded span is the function body. If it is the whole script,
+        // re-parsing it would find the same `fn` and recurse.
+        if slice.len() == self.code.len() {
+            self.unknown(start);
+            return;
+        }
+        let base = start.line().unwrap_or(1);
+        let (idents, fail) = judged(slice);
+        for (name, line) in idents {
+            let abs = base + line - 1;
+            self.idents.push((name, abs));
+            if self.fail.is_none() && is_forbidden(name) {
+                self.fail = Some(Impure {
+                    symbol: name.to_string(),
+                    line: abs,
+                });
+            }
+        }
+        if self.fail.is_none() {
+            if let Some(err) = fail {
+                self.fail = Some(Impure {
+                    symbol: err.symbol,
+                    line: base + err.line - 1,
+                });
+            }
+        }
+    }
+
+    fn unknown(&mut self, pos: rhai::Position) {
+        if self.fail.is_none() {
+            self.fail = Some(Impure {
+                symbol: UNPARSEABLE.to_string(),
+                line: pos.line().unwrap_or(1),
+            });
+        }
+    }
 }
 
-fn lex(code: &str) -> Lexed<'_> {
-    let b = code.as_bytes();
-    let mut idents = Vec::new();
-    let mut fail = None;
-    let mut i = 0;
-    let mut line = 1usize;
-    let mut ticks: Vec<Tick> = Vec::new();
-    while i < b.len() {
-        let c = b[i];
-        if c == b'\n' {
-            line += 1;
+fn scripting_engine() -> Engine {
+    let mut engine = Engine::new();
+    // Parsing only. Optimization does not change which names the tokenizer sees.
+    engine.set_optimization_level(OptimizationLevel::None);
+    engine
+}
+
+fn is_forbidden(name: &str) -> bool {
+    HOST_ONLY_FUNCTIONS.contains(&name) || DYNAMIC_SYMBOLS.contains(&name)
+}
+
+#[cfg(test)]
+fn token_name(token: &Token) -> Option<&str> {
+    let name = match token {
+        Token::Identifier(s) | Token::Reserved(s) => s.as_str(),
+        Token::Custom(s) => s.as_str(),
+        other if other.is_literal() => other.literal_syntax(),
+        _ => return None,
+    };
+    is_name(name).then_some(name)
+}
+
+#[cfg(test)]
+fn is_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {
+            chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
         }
-        // Inside the text part of a backtick string.
-        if ticks.last().is_some_and(|t| t.depth == 0) {
-            match c {
-                b'`' => {
-                    ticks.pop();
+        _ => false,
+    }
+}
+
+fn impure_from_parse(err: &rhai::ParseError) -> Impure {
+    let line = err.position().line().unwrap_or(1);
+    match err.err_type() {
+        rhai::ParseErrorType::BadInput(lex) => impure_from_lex(lex, line),
+        _ => Impure {
+            symbol: UNPARSEABLE.to_string(),
+            line,
+        },
+    }
+}
+
+fn impure_from_lex(err: &LexError, line: usize) -> Impure {
+    let symbol = match err {
+        LexError::UnterminatedString => UNTERMINATED_STRING,
+        LexError::MalformedChar(_) => UNPARSEABLE_CHAR,
+        LexError::UnexpectedInput(_) | LexError::ImproperSymbol(_, _) => UNPARSEABLE_STRING,
+        _ => UNPARSEABLE,
+    };
+    Impure {
+        symbol: symbol.to_string(),
+        line,
+    }
+}
+
+/// Slice `name` out of `code` at Rhai's 1-based line and character position.
+///
+/// Rhai counts a line break at `\n` and at `\r` (`\r\n` is one break), and the
+/// character index counts Unicode scalars. Identifiers are ASCII, so `name.len()`
+/// is the byte length.
+fn span_at<'a>(code: &'a str, line: usize, char_pos: Option<usize>, name: &str) -> Option<&'a str> {
+    let byte = byte_at(
+        code,
+        rhai::Position::new(line as u16, char_pos.unwrap_or(1) as u16),
+    )?;
+    let end = byte.checked_add(name.len())?;
+    code.get(byte..end).filter(|slice| *slice == name)
+}
+
+/// Byte index of `pos` in `code`. Rhai counts a break at `\n` and at `\r`
+/// (`\r\n` is one break). Character positions count Unicode scalars and are
+/// 1-based; `None` means the first character on the line.
+fn byte_at(code: &str, pos: rhai::Position) -> Option<usize> {
+    let line = pos.line().unwrap_or(1);
+    let mut chars = code.char_indices().peekable();
+    let mut cur = 1usize;
+    while cur < line {
+        match chars.next()? {
+            (_, '\r') => {
+                if chars.peek().is_some_and(|(_, c)| *c == '\n') {
+                    chars.next();
                 }
-                b'\\' => i += 1,
-                b'$' if b.get(i + 1) == Some(&b'{') => {
-                    if let Some(t) = ticks.last_mut() {
-                        t.depth = 1;
-                    }
-                    i += 1;
-                }
-                _ => {}
+                cur += 1;
             }
-            i += 1;
-            continue;
-        }
-        match c {
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                let start = i;
-                let start_line = line;
-                if !skip_block_comment(b, &mut i, &mut line) {
-                    note(&mut fail, UNTERMINATED_COMMENT, start_line);
-                    // Do not treat the rest of the file as comment text.
-                    i = start + 2;
-                    line = start_line;
-                }
-                continue;
-            }
-            // Raw string: N hashes then `"`, closed by `"` then N hashes.
-            // `#{` is a map literal, not a raw string. A lone `#` is not one
-            // either; Rhai only enters this form when the next byte is `#` or `"`.
-            b'#' if matches!(b.get(i + 1), Some(b'#' | b'"')) => {
-                match skip_raw_string(b, i) {
-                    Ok((end, newlines)) => {
-                        line += newlines;
-                        i = end;
-                    }
-                    Err((symbol, resume)) => {
-                        note(&mut fail, symbol, line);
-                        i = resume.max(i + 1);
-                    }
-                }
-                continue;
-            }
-            b'"' | b'\'' => {
-                let start_line = line;
-                match skip_quoted(code, b, i, c) {
-                    Quoted::Done {
-                        end,
-                        newlines,
-                        bad_char,
-                    } => {
-                        line += newlines;
-                        if bad_char {
-                            note(&mut fail, UNPARSEABLE_CHAR, start_line);
-                        }
-                        i = end;
-                    }
-                    Quoted::Unterminated { symbol, resume } => {
-                        note(&mut fail, symbol, start_line);
-                        i = resume.max(i + 1);
-                    }
-                }
-                continue;
-            }
-            b'`' => {
-                ticks.push(Tick { depth: 0, line });
-                i += 1;
-                continue;
-            }
-            b'{' => {
-                if let Some(t) = ticks.last_mut() {
-                    t.depth += 1;
-                }
-            }
-            b'}' => {
-                if let Some(t) = ticks.last_mut() {
-                    t.depth -= 1; // back to text at 0
-                }
-            }
+            (_, '\n') => cur += 1,
             _ => {}
         }
-        if c == b'_' || c.is_ascii_alphabetic() {
-            let start = i;
-            while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
-                i += 1;
-            }
-            idents.push((&code[start..i], line));
-            continue;
-        }
-        if c.is_ascii_digit() {
-            // A number, including suffixes like 1e5 or 0x1f: not an identifier.
-            while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric() || b[i] == b'.') {
-                if b[i] == b'.' && !b.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
     }
-    if let Some(open) = ticks.first() {
-        note(&mut fail, UNTERMINATED_STRING, open.line);
+    let skip = pos.position().unwrap_or(1).saturating_sub(1);
+    for _ in 0..skip {
+        chars.next()?;
     }
-    Lexed { idents, fail }
-}
-
-fn note(fail: &mut Option<Impure>, symbol: &'static str, line: usize) {
-    if fail.is_none() {
-        *fail = Some(Impure {
-            symbol: symbol.to_string(),
-            line,
-        });
-    }
-}
-
-/// `true` when the comment closed. On `false`, `i` and `line` are unspecified
-/// and the caller rewinds.
-fn skip_block_comment(b: &[u8], i: &mut usize, line: &mut usize) -> bool {
-    let mut depth = 1;
-    *i += 2;
-    while *i < b.len() && depth > 0 {
-        if b[*i] == b'\n' {
-            *line += 1;
-        }
-        if b[*i] == b'/' && b.get(*i + 1) == Some(&b'*') {
-            depth += 1;
-            *i += 1;
-        } else if b[*i] == b'*' && b.get(*i + 1) == Some(&b'/') {
-            depth -= 1;
-            *i += 1;
-        }
-        *i += 1;
-    }
-    depth == 0
-}
-
-/// Skip a raw string that starts at `start` (the first `#`).
-///
-/// Opens with N hashes followed by `"`, closes with `"` followed by the same
-/// N hashes. A `"` or a run of fewer hashes inside the body is literal text.
-/// Returns `(index after the closer, newlines inside the literal)`.
-fn skip_raw_string(b: &[u8], start: usize) -> Result<(usize, usize), (&'static str, usize)> {
-    let mut n = 0usize;
-    let mut j = start;
-    while j < b.len() && b[j] == b'#' {
-        n += 1;
-        j += 1;
-    }
-    if j >= b.len() {
-        return Err((UNTERMINATED_STRING, j.max(start + 1)));
-    }
-    if b[j] != b'"' {
-        // `##foo` is not a raw string and not a valid token. Reject it
-        // instead of scanning the hashes as if they were nothing.
-        return Err((UNPARSEABLE_STRING, j));
-    }
-    let body = j + 1;
-    j = body;
-    while j < b.len() {
-        if b[j] == b'"' && has_n_hashes(b, j + 1, n) {
-            let end = j + 1 + n;
-            return Ok((end, count_newlines(&b[start..end])));
-        }
-        j += 1;
-    }
-    Err((UNTERMINATED_STRING, body))
-}
-
-fn has_n_hashes(b: &[u8], at: usize, n: usize) -> bool {
-    match b.get(at..at.saturating_add(n)) {
-        Some(slice) if slice.len() == n => slice.iter().all(|c| *c == b'#'),
-        _ => false,
-    }
-}
-
-fn count_newlines(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&c| c == b'\n').count()
-}
-
-enum Quoted {
-    Done {
-        end: usize,
-        newlines: usize,
-        bad_char: bool,
-    },
-    Unterminated {
-        symbol: &'static str,
-        resume: usize,
-    },
-}
-
-/// Skip a `"` string or `'` character literal starting at `start`.
-/// Escapes (`\`) consume the next byte, matching the previous scanner.
-/// A character literal must decode to exactly one character; otherwise it is
-/// unparseable but still delimited, so the tail after the closer is scanned.
-fn skip_quoted(code: &str, b: &[u8], start: usize, quote: u8) -> Quoted {
-    let mut i = start + 1;
-    while i < b.len() && b[i] != quote {
-        if b[i] == b'\\' {
-            i += 1;
-            if i >= b.len() {
-                return unterminated_quote(quote, start);
-            }
-        }
-        i += 1;
-    }
-    if i >= b.len() || b[i] != quote {
-        return unterminated_quote(quote, start);
-    }
-    let end = i + 1;
-    let bad_char = quote == b'\'' && !is_one_char_literal(&code[start + 1..i]);
-    Quoted::Done {
-        end,
-        newlines: count_newlines(&b[start..end]),
-        bad_char,
-    }
-}
-
-fn unterminated_quote(quote: u8, start: usize) -> Quoted {
-    Quoted::Unterminated {
-        symbol: if quote == b'\'' {
-            UNTERMINATED_CHAR
-        } else {
-            UNTERMINATED_STRING
-        },
-        resume: start + 1,
-    }
-}
-
-/// Rhai character literal: one character, or one escape (`\n`, `\r`, `\t`,
-/// `\\`, `\'`, `\xNN`, `\uNNNN`, `\UNNNNNNNN`).
-fn is_one_char_literal(body: &str) -> bool {
-    let mut chars = body.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if first != '\\' {
-        return chars.next().is_none();
-    }
-    let Some(esc) = chars.next() else {
-        return false;
-    };
-    match esc {
-        'n' | 'r' | 't' | '\\' | '\'' => chars.next().is_none(),
-        'x' => hex_escape(chars.as_str(), 2),
-        'u' => hex_escape(chars.as_str(), 4),
-        'U' => hex_escape(chars.as_str(), 8),
-        _ => false,
-    }
-}
-
-fn hex_escape(rest: &str, digits: usize) -> bool {
-    let mut chars = rest.chars();
-    let mut value: u32 = 0;
-    for _ in 0..digits {
-        let Some(c) = chars.next() else {
-            return false;
-        };
-        let Some(d) = c.to_digit(16) else {
-            return false;
-        };
-        value = value * 16 + d;
-    }
-    chars.next().is_none() && char::from_u32(value).is_some()
+    chars.next().map(|(byte, _)| byte)
 }
 
 // JSON <-> Dynamic, exactly as the rhai tool has always converted.
@@ -819,8 +833,10 @@ mod raw_string_scan {
             "sleep"
         );
         // A newline inside the raw string must not shift the call onto the
-        // wrong line or hide it.
-        let code = "#\"\n\"#\nsleep(1)";
+        // wrong line or hide it. The semicolon is what makes this a script
+        // Rhai will actually run.
+        let code = "#\"\n\"#;\nsleep(1)";
+        assert_eq!(sleep_invocations(code), 1);
         let e = scan(code).unwrap_err();
         assert_eq!(e.symbol, "sleep");
         assert_eq!(e.line, 3);
@@ -828,18 +844,23 @@ mod raw_string_scan {
 
     #[test]
     fn unterminated_or_unparseable_literals_do_not_hide_the_tail() {
+        // Rhai consumes the rest of an unclosed string, so `sleep` is not a
+        // call. The script still fails to tokenize, which is impure.
         let hidden = "let s = \"oops; sleep(1)";
-        assert!(names(hidden).contains(&"sleep"), "{hidden}");
+        assert!(!names(hidden).contains(&"sleep"), "{:?}", names(hidden));
         assert_eq!(scan(hidden).unwrap_err().symbol, "<unterminated string>");
+        assert_eq!(sleep_invocations(hidden), 0);
 
+        // Rhai's lexer reports an unclosed character as an unterminated string.
         assert_eq!(
             scan("let c = 'a").unwrap_err().symbol,
-            "<unterminated character>"
+            "<unterminated string>"
         );
-        assert_eq!(
-            scan("let x = 1; /* sleep(30)").unwrap_err().symbol,
-            "<unterminated block comment>"
-        );
+        // An unclosed block comment runs to EOF in Rhai, so the call inside
+        // it does not execute. `scan` follows that tokenizer.
+        let commented = "let x = 1; /* sleep(30)";
+        assert_eq!(sleep_invocations(commented), 0);
+        assert!(names(commented).iter().all(|n| *n != "sleep"));
         assert_eq!(
             scan("let s = ##not a string").unwrap_err().symbol,
             "<unparseable string>"
@@ -870,5 +891,206 @@ mod raw_string_scan {
                 .symbol,
             "sleep"
         );
+    }
+
+    /// Backtick strings are literal in Rhai. `\` does not escape the closer,
+    /// so these scripts really call `sleep`.
+    #[test]
+    fn backtick_backslash_does_not_hide_sleep() {
+        let cases = [
+            "let s = `ok\\`; sleep(30); // `",
+            "let s = `a\\`; sleep(1); let x = #\"`\"#; // \"",
+        ];
+        for code in cases {
+            assert_eq!(sleep_invocations(code), 1, "{code:?}");
+            assert_eq!(scan(code).unwrap_err().symbol, "sleep", "{code:?}");
+            assert!(names(code).contains(&"sleep"), "{code:?}");
+        }
+    }
+
+    /// Rhai ends a `//` comment at `\r` as well as `\n`.
+    #[test]
+    fn carriage_return_ends_a_line_comment() {
+        let code = "// comment\rsleep(30)";
+        assert_eq!(sleep_invocations(code), 1);
+        let e = scan(code).unwrap_err();
+        assert_eq!(e.symbol, "sleep");
+        assert_eq!(e.line, token_line(code, "sleep"));
+    }
+
+    /// A continued normal string (`\` + newline) must not shift the next call's line.
+    #[test]
+    fn escaped_newline_keeps_the_following_call_on_its_line() {
+        // The semicolon keeps `sleep` a separate statement after the continued string.
+        let code = "\"hello\\\nworld\";\nsleep(1)";
+        assert_eq!(sleep_invocations(code), 1);
+        let e = scan(code).unwrap_err();
+        assert_eq!(e.symbol, "sleep");
+        assert_eq!(e.line, 3);
+        assert_eq!(e.line, token_line(code, "sleep"));
+    }
+
+    /// Generated scripts: a compile failure is impure, and a forbidden name
+    /// the tokenizer emits in a clean token stream is impure too.
+    ///
+    /// `Engine::lex` by itself mis-reads `${ ... }` (the parser resumes the
+    /// backtick string). Those scripts are covered by the explicit cases;
+    /// the corpus only demands agreement where the lexer stream is clean.
+    #[test]
+    fn scanner_agrees_with_rhai_tokenizer() {
+        let explicit = [
+            r##"let s = #"a" b"#; sleep(30)"##,
+            r###"let s = ##"hello #"# world"##; sleep(1)"###,
+            r####"let s = ###"a " b # c ## d"###; http_get("u")"####,
+            r##"let s = #"sleep(30); http_get("u")"#"##,
+            "let s = \"unterminated",
+            "let c = 'ab'",
+            "let s = ##not",
+            "let s = `ok\\`; sleep(30); // `",
+            "let s = `a\\`; sleep(1); let x = #\"`\"#; // \"",
+            "// comment\rsleep(30)",
+            "\"hello\\\nworld\";\nsleep(1)",
+            "let x = 1; /* sleep(30)",
+            "",
+            "let n = 1e5 + 0x1f; n",
+            "let t = `ok ${ 1 }`; t",
+            "`a ${ sleep(1) }`",
+            "switch 1 { 1 => sleep(1), _ => 0 }",
+            "fn hide() { sleep(1) }",
+            "`a ${ sleep(1) }`",
+        ];
+        for code in explicit {
+            assert_tokenizer_agreement(code);
+        }
+        assert_eq!(scan("`a ${ sleep(1) }`").unwrap_err().symbol, "sleep");
+        assert_eq!(sleep_invocations("`a ${ sleep(1) }`"), 1);
+        assert_eq!(scan("fn hide() { sleep(1) }").unwrap_err().symbol, "sleep");
+        assert_eq!(
+            scan("switch 1 { 1 => sleep(1), _ => 0 }")
+                .unwrap_err()
+                .symbol,
+            "sleep"
+        );
+
+        let pieces = [
+            "",
+            "sleep(1);",
+            "let s=",
+            "#\"",
+            "\"",
+            "`",
+            "\\",
+            "\r",
+            "\n",
+            "//",
+            "/*",
+            "#",
+            "a",
+            " ",
+        ];
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    assert_tokenizer_agreement(&format!("{a}{b}{c}"));
+                }
+            }
+        }
+    }
+    fn assert_tokenizer_agreement(code: &str) {
+        let engine = scripting_engine();
+        let compiled = engine.compile(code).is_ok();
+        let scanned = scan(code);
+        if !compiled {
+            assert!(
+                scanned.is_err(),
+                "Rhai rejected the script but scan accepted it: {code:?}"
+            );
+            return;
+        }
+        match forbidden_token_in_clean_lex(code) {
+            Some(name) => assert_eq!(
+                scanned.err().map(|e| e.symbol),
+                Some(name),
+                "tokenizer saw a host name scan missed: {code:?}"
+            ),
+            // A clean token stream with no host name must not be rejected.
+            // A stream that contains a lex error is not compared here: bare
+            // `Engine::lex` does not resume backtick text after `${ ... }`,
+            // while `Engine::compile` does.
+            None if lex_is_clean(code) => assert!(
+                scanned.is_ok(),
+                "tokenizer saw no host name but scan rejected {code:?}: {scanned:?}"
+            ),
+            None => {}
+        }
+    }
+
+    fn lex_is_clean(code: &str) -> bool {
+        let engine = scripting_engine();
+        let inputs = [code];
+        let (tokens, _) = engine.lex(&inputs);
+        for (token, _) in tokens {
+            if matches!(token, Token::EOF) {
+                return true;
+            }
+            if matches!(token, Token::LexError(_)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// First forbidden name in a token stream that has no [`Token::LexError`].
+    /// `None` when the lexer reports an error (the parser may still accept
+    /// backtick interpolation, which `Engine::lex` does not resume on its own).
+    fn forbidden_token_in_clean_lex(code: &str) -> Option<String> {
+        let engine = scripting_engine();
+        let inputs = [code];
+        let (tokens, _) = engine.lex(&inputs);
+        let mut hit = None;
+        for (token, _) in tokens {
+            if matches!(token, Token::EOF) {
+                break;
+            }
+            if matches!(token, Token::LexError(_)) {
+                return None;
+            }
+            if hit.is_none() {
+                if let Some(name) = token_name(&token) {
+                    if is_forbidden(name) {
+                        hit = Some(name.to_string());
+                    }
+                }
+            }
+        }
+        hit
+    }
+
+    fn sleep_invocations(code: &str) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let mut engine = scripting_engine();
+        engine.register_fn("sleep", move |_: i64| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let _ = engine.eval::<rhai::Dynamic>(code);
+        hits.load(Ordering::SeqCst)
+    }
+
+    fn token_line(code: &str, want: &str) -> usize {
+        let engine = scripting_engine();
+        let inputs = [code];
+        let (tokens, _) = engine.lex(&inputs);
+        for (token, pos) in tokens {
+            if matches!(token, Token::EOF) {
+                break;
+            }
+            if token_name(&token) == Some(want) {
+                return pos.line().unwrap_or(1);
+            }
+        }
+        panic!("tokenizer did not yield {want} in {code:?}");
     }
 }
