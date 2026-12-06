@@ -193,6 +193,11 @@ const UNTERMINATED_STRING: &str = "<unterminated string>";
 const UNPARSEABLE_STRING: &str = "<unparseable string>";
 const UNPARSEABLE_CHAR: &str = "<unparseable character>";
 const UNPARSEABLE: &str = "<unparseable>";
+const LONE_CR: &str = "<lone carriage return>";
+const POSITION_OVERFLOW: &str = "<position overflow>";
+
+/// Rhai stores a position in two `u16`s. Past this, the recorded span stops moving.
+const MAX_POSITION: usize = 65535;
 
 impl std::fmt::Display for Impure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -211,9 +216,12 @@ impl std::fmt::Display for Impure {
 fn lexical_failure_reason(symbol: &str) -> Option<&str> {
     let inner = symbol.strip_prefix('<')?.strip_suffix('>')?;
     match inner {
-        "unterminated string" | "unparseable string" | "unparseable character" | "unparseable" => {
-            Some(inner)
-        }
+        "unterminated string"
+        | "unparseable string"
+        | "unparseable character"
+        | "unparseable"
+        | "lone carriage return"
+        | "position overflow" => Some(inner),
         _ => None,
     }
 }
@@ -245,6 +253,9 @@ pub fn identifiers(code: &str) -> Vec<(&str, usize)> {
 }
 
 fn judged(code: &str) -> (Vec<(&str, usize)>, Option<Impure>) {
+    if let Some(fail) = position_guard(code) {
+        return (Vec::new(), Some(fail));
+    }
     let engine = scripting_engine();
     let ast = match engine.compile(code) {
         Ok(ast) => ast,
@@ -255,21 +266,61 @@ fn judged(code: &str) -> (Vec<(&str, usize)>, Option<Impure>) {
         idents: Vec::new(),
         fail: None,
     };
-    for stmt in ast.statements() {
-        found.stmt(stmt);
-    }
+    // `AST::walk` visits every statement and expression, including the
+    // statement blocks stored on script-function bodies. That is the body
+    // itself; nothing is sliced back out of the source.
+    ast.walk(&mut |path| {
+        if let Some(node) = path.last() {
+            found.note(*node);
+        }
+        true
+    });
     for def in ast.iter_fn_def() {
-        // `ScriptFuncPayload` is not re-exported, so the body is re-parsed from
-        // the source span the definition records. That span is the `{ ... }`
-        // block, which compiles as statements rather than another `fn`.
         let at = def.body.start_position();
         found.consider(def.name.as_str(), at);
         for param in &def.params {
             found.consider(param.as_str(), at);
         }
-        found.reparse_span(def.body.start_position(), def.body.end_position());
     }
     (found.idents, found.fail)
+}
+
+/// Refuse inputs that make Rhai's `u16` positions stop tracking the source:
+/// a carriage return that is not part of `\r\n`, or a line/column past 65,535.
+fn position_guard(code: &str) -> Option<Impure> {
+    let mut line = 1usize;
+    let mut col = 0usize;
+    let mut chars = code.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                continue;
+            }
+            return Some(Impure {
+                symbol: LONE_CR.to_string(),
+                line,
+            });
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 0;
+            if line > MAX_POSITION {
+                return Some(Impure {
+                    symbol: POSITION_OVERFLOW.to_string(),
+                    line: MAX_POSITION,
+                });
+            }
+            continue;
+        }
+        col += 1;
+        if col > MAX_POSITION {
+            return Some(Impure {
+                symbol: POSITION_OVERFLOW.to_string(),
+                line,
+            });
+        }
+    }
+    None
 }
 
 struct Finder<'a> {
@@ -292,64 +343,32 @@ impl<'a> Finder<'a> {
         }
     }
 
-    fn block(&mut self, block: &rhai::StmtBlock) {
-        for stmt in block.statements() {
-            self.stmt(stmt);
+    fn note(&mut self, node: rhai::ASTNode) {
+        match node {
+            rhai::ASTNode::Stmt(stmt) => self.note_stmt(stmt),
+            rhai::ASTNode::Expr(expr) => self.note_expr(expr),
+            _ => {}
         }
     }
 
-    fn flow(&mut self, flow: &rhai::FlowControl) {
-        self.expr(&flow.expr);
-        self.block(&flow.body);
-        self.block(&flow.branch);
-    }
-
-    fn call(&mut self, call: &rhai::FnCallExpr, pos: rhai::Position) {
-        self.consider(call.name.as_str(), pos);
-        for arg in &call.args {
-            self.expr(arg);
-        }
-    }
-
-    fn stmt(&mut self, stmt: &rhai::Stmt) {
+    fn note_stmt(&mut self, stmt: &rhai::Stmt) {
         use rhai::Stmt::*;
         match stmt {
-            Noop(_) => {}
-            If(flow, _) | While(flow, _) | TryCatch(flow, _) => self.flow(flow),
-            Do(flow, _, _) => self.flow(flow),
-            Switch(sw, _) => {
-                self.expr(&sw.0);
-                for case in &sw.1.expressions {
-                    self.expr(&case.lhs);
-                    self.expr(&case.rhs);
-                }
-            }
             For(info, _) => {
                 self.consider(info.0.as_str(), info.0.pos);
                 if let Some(counter) = &info.1 {
                     self.consider(counter.as_str(), counter.pos);
                 }
-                self.flow(&info.2);
             }
-            Var(info, _, _) => {
-                self.consider(info.0.as_str(), info.0.pos);
-                self.expr(&info.1);
-            }
-            Assignment(info) => {
-                self.expr(&info.1.lhs);
-                self.expr(&info.1.rhs);
-            }
-            FnCall(call, pos) => self.call(call, *pos),
-            Block(block) => self.block(block),
-            Expr(expr) => self.expr(expr),
-            BreakLoop(expr, _, _) | Return(expr, _, _) => {
-                if let Some(expr) = expr {
-                    self.expr(expr);
+            Var(info, _, _) => self.consider(info.0.as_str(), info.0.pos),
+            FnCall(call, pos) => self.consider(call.name.as_str(), *pos),
+            TryCatch(flow, _) => {
+                if let rhai::Expr::Variable(info, _, pos) = &flow.expr {
+                    self.consider(info.1.as_str(), *pos);
                 }
             }
             Import(info, pos) => {
                 self.consider("import", *pos);
-                self.expr(&info.0);
                 self.consider(info.1.as_str(), info.1.pos);
             }
             Export(info, _) => {
@@ -361,116 +380,33 @@ impl<'a> Finder<'a> {
                     self.consider(ident.as_str(), ident.pos);
                 }
             }
-            // A statement shape this walker does not know. Refuse it so a
-            // host call inside cannot hide.
-            _ => self.unknown(rhai::Position::NONE),
+            _ => {}
         }
     }
 
-    fn expr(&mut self, expr: &rhai::Expr) {
+    fn note_expr(&mut self, expr: &rhai::Expr) {
         use rhai::Expr::*;
         match expr {
-            DynamicConstant(_, _)
-            | BoolConstant(_, _)
-            | IntegerConstant(_, _)
-            | FloatConstant(_, _)
-            | CharConstant(_, _)
-            | StringConstant(_, _)
-            | Unit(_)
-            | ThisPtr(_) => {}
-            InterpolatedString(parts, _) | Array(parts, _) => {
-                for part in parts {
-                    self.expr(part);
-                }
-            }
-            Map(map, _) => {
-                for (ident, value) in map.0.iter() {
-                    self.consider(ident.as_str(), ident.pos);
-                    self.expr(value);
-                }
-                for key in map.1.keys() {
-                    self.consider(key.as_str(), rhai::Position::NONE);
-                }
-            }
             Variable(info, _, pos) => self.consider(info.1.as_str(), *pos),
             Property(info, pos) => self.consider(info.2.as_str(), *pos),
-            MethodCall(call, pos) | FnCall(call, pos) => self.call(call, *pos),
-            Stmt(block) => self.block(block),
-            Dot(bin, _, _) | Index(bin, _, _) => {
-                self.expr(&bin.lhs);
-                self.expr(&bin.rhs);
-            }
-            And(list, _) | Or(list, _) | Coalesce(list, _) => {
-                for item in list.iter() {
-                    self.expr(item);
+            MethodCall(call, pos) | FnCall(call, pos) => self.consider(call.name.as_str(), *pos),
+            Map(map, _) => {
+                for (ident, _) in map.0.iter() {
+                    // `#{ "timestamp": 1 }` and `#{ timestamp: 1 }` both become
+                    // an `Ident`. Only the bare key is a name; a quote in the
+                    // source means the key is a string.
+                    if !quoted_at(self.code, ident.pos) {
+                        self.consider(ident.as_str(), ident.pos);
+                    }
                 }
             }
-            Custom(custom, pos) => {
-                for item in &custom.inputs {
-                    self.expr(item);
-                }
-                for token in &custom.tokens {
-                    self.consider(token.as_str(), *pos);
-                }
-            }
-            _ => self.unknown(rhai::Position::NONE),
+            _ => {}
         }
     }
+}
 
-    fn reparse_span(&mut self, start: rhai::Position, end: rhai::Position) {
-        let Some(from) = byte_at(self.code, start) else {
-            self.unknown(start);
-            return;
-        };
-        let Some(to) = byte_at(self.code, end) else {
-            self.unknown(start);
-            return;
-        };
-        let Some(ch) = self.code[to..].chars().next() else {
-            self.unknown(start);
-            return;
-        };
-        let until = to + ch.len_utf8();
-        let Some(slice) = self.code.get(from..until) else {
-            self.unknown(start);
-            return;
-        };
-        // The recorded span is the function body. If it is the whole script,
-        // re-parsing it would find the same `fn` and recurse.
-        if slice.len() == self.code.len() {
-            self.unknown(start);
-            return;
-        }
-        let base = start.line().unwrap_or(1);
-        let (idents, fail) = judged(slice);
-        for (name, line) in idents {
-            let abs = base + line - 1;
-            self.idents.push((name, abs));
-            if self.fail.is_none() && is_forbidden(name) {
-                self.fail = Some(Impure {
-                    symbol: name.to_string(),
-                    line: abs,
-                });
-            }
-        }
-        if self.fail.is_none() {
-            if let Some(err) = fail {
-                self.fail = Some(Impure {
-                    symbol: err.symbol,
-                    line: base + err.line - 1,
-                });
-            }
-        }
-    }
-
-    fn unknown(&mut self, pos: rhai::Position) {
-        if self.fail.is_none() {
-            self.fail = Some(Impure {
-                symbol: UNPARSEABLE.to_string(),
-                line: pos.line().unwrap_or(1),
-            });
-        }
-    }
+fn quoted_at(code: &str, pos: rhai::Position) -> bool {
+    byte_at(code, pos).is_some_and(|i| code.as_bytes().get(i) == Some(&b'"'))
 }
 
 fn scripting_engine() -> Engine {
@@ -544,19 +480,18 @@ fn span_at<'a>(code: &'a str, line: usize, char_pos: Option<usize>, name: &str) 
     code.get(byte..end).filter(|slice| *slice == name)
 }
 
-/// Byte index of `pos` in `code`. Rhai counts a break at `\n` and at `\r`
-/// (`\r\n` is one break). Character positions count Unicode scalars and are
-/// 1-based; `None` means the first character on the line.
+/// Byte index of `pos` in `code`. Rhai breaks a line on `\n` only (`\r\n`
+/// breaks once, at the `\n`). A lone `\r` is rejected before this runs.
+/// Character positions count Unicode scalars and are 1-based; `None` means
+/// the first character on the line.
 fn byte_at(code: &str, pos: rhai::Position) -> Option<usize> {
     let line = pos.line().unwrap_or(1);
     let mut chars = code.char_indices().peekable();
     let mut cur = 1usize;
     while cur < line {
         match chars.next()? {
-            (_, '\r') => {
-                if chars.peek().is_some_and(|(_, c)| *c == '\n') {
-                    chars.next();
-                }
+            (_, '\r') if chars.peek().is_some_and(|(_, c)| *c == '\n') => {
+                chars.next();
                 cur += 1;
             }
             (_, '\n') => cur += 1,
@@ -908,14 +843,13 @@ mod raw_string_scan {
         }
     }
 
-    /// Rhai ends a `//` comment at `\r` as well as `\n`.
+    /// Rhai ends a `//` comment at `\r` as well as `\n`. A lone `\r` is
+    /// refused up front, and the call still runs in Rhai.
     #[test]
     fn carriage_return_ends_a_line_comment() {
         let code = "// comment\rsleep(30)";
         assert_eq!(sleep_invocations(code), 1);
-        let e = scan(code).unwrap_err();
-        assert_eq!(e.symbol, "sleep");
-        assert_eq!(e.line, token_line(code, "sleep"));
+        assert_eq!(scan(code).unwrap_err().symbol, "<lone carriage return>");
     }
 
     /// A continued normal string (`\` + newline) must not shift the next call's line.
@@ -957,7 +891,6 @@ mod raw_string_scan {
             "`a ${ sleep(1) }`",
             "switch 1 { 1 => sleep(1), _ => 0 }",
             "fn hide() { sleep(1) }",
-            "`a ${ sleep(1) }`",
         ];
         for code in explicit {
             assert_tokenizer_agreement(code);
@@ -996,9 +929,45 @@ mod raw_string_scan {
             }
         }
     }
+
+    /// Function bodies are read from the AST, not from a source span.
+    /// These three inputs make a span re-parse point at the wrong text while
+    /// Rhai still calls `sleep`.
+    #[test]
+    fn fn_body_is_not_reread_from_a_source_span() {
+        let lone_cr = "/*\r\r0123456{ 1        }*/\n\nfn f() { sleep(1) }\nf()";
+        assert_eq!(sleep_invocations(lone_cr), 1);
+        assert_eq!(scan(lone_cr).unwrap_err().symbol, "<lone carriage return>");
+
+        let spaces = format!("{}fn f(){{ sleep(1) }} f()", " ".repeat(70_000));
+        assert_eq!(sleep_invocations(&spaces), 1);
+        assert_eq!(scan(&spaces).unwrap_err().symbol, "<position overflow>");
+
+        let newlines = format!("{}fn f(){{ sleep(1) }} f()", "\n".repeat(70_000));
+        assert_eq!(sleep_invocations(&newlines), 1);
+        assert_eq!(scan(&newlines).unwrap_err().symbol, "<position overflow>");
+    }
+
+    #[test]
+    fn closures_this_and_quoted_map_keys_are_pure() {
+        assert_eq!(scan("let arr = [1, 2, 3]; arr.map(|x| x * 2)"), Ok(()));
+        assert_eq!(scan("fn f() { this }"), Ok(()));
+        assert_eq!(scan(r#"#{"timestamp": 1}"#), Ok(()));
+        // A bare key is still a name.
+        assert_eq!(scan("#{ timestamp: 1 }").unwrap_err().symbol, "timestamp");
+    }
+
     fn assert_tokenizer_agreement(code: &str) {
         let engine = scripting_engine();
         let compiled = engine.compile(code).is_ok();
+        if let Some(guard) = position_guard(code) {
+            assert_eq!(
+                scan(code).err().map(|e| e.symbol),
+                Some(guard.symbol),
+                "{code:?}"
+            );
+            return;
+        }
         let scanned = scan(code);
         if !compiled {
             assert!(
