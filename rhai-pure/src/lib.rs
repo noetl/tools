@@ -139,6 +139,20 @@ pub fn pure_engine() -> Engine {
     let mut engine = Engine::new();
     register_pure(&mut engine, |_, _| {});
     engine.disable_symbol("eval");
+    // Rhai's standard library registers `sleep` and `timestamp`. They are
+    // searched after the global namespace, so these failing overloads win
+    // and a function-name string cannot reach the real ones either.
+    // `http_*` is not in Rhai's library; only the worker registers it.
+    fn deny_host() -> Result<(), Box<rhai::EvalAltResult>> {
+        Err(rhai::EvalAltResult::ErrorRuntime(
+            "not available in a compiled playbook".into(),
+            rhai::Position::NONE,
+        )
+        .into())
+    }
+    engine.register_fn("sleep", |_: i64| deny_host());
+    engine.register_fn("sleep", |_: f64| deny_host());
+    engine.register_fn("timestamp", deny_host);
     engine
 }
 
@@ -195,6 +209,7 @@ const UNPARSEABLE_CHAR: &str = "<unparseable character>";
 const UNPARSEABLE: &str = "<unparseable>";
 const LONE_CR: &str = "<lone carriage return>";
 const POSITION_OVERFLOW: &str = "<position overflow>";
+const NON_LITERAL_FN: &str = "<non-literal function pointer>";
 
 /// Rhai stores a position in two `u16`s. Past this, the recorded span stops moving.
 const MAX_POSITION: usize = 65535;
@@ -221,7 +236,8 @@ fn lexical_failure_reason(symbol: &str) -> Option<&str> {
         | "unparseable character"
         | "unparseable"
         | "lone carriage return"
-        | "position overflow" => Some(inner),
+        | "position overflow"
+        | "non-literal function pointer" => Some(inner),
         _ => None,
     }
 }
@@ -384,7 +400,7 @@ impl<'a> Finder<'a> {
                 self.walk_block(&info.2.branch);
             }
             Var(info, _, _) => self.consider(info.0.as_str(), info.0.pos),
-            FnCall(call, pos) => self.consider_call(call, *pos, false),
+            FnCall(call, pos) => self.consider_call(call, *pos, false, false),
             TryCatch(flow, _) => self.walk_expr(&flow.expr),
             BreakLoop(expr, _, _) | Return(expr, _, _) => {
                 if let Some(expr) = expr {
@@ -432,8 +448,10 @@ impl<'a> Finder<'a> {
             | Coalesce(_, _) => {}
             Variable(info, _, pos) => self.consider(info.1.as_str(), *pos),
             Property(info, pos) => self.consider(info.2.as_str(), *pos),
-            MethodCall(call, pos) => self.consider_call(call, *pos, false),
-            FnCall(call, pos) => self.consider_call(call, *pos, self.generated_curry(path, call)),
+            MethodCall(call, pos) => self.consider_call(call, *pos, true, false),
+            FnCall(call, pos) => {
+                self.consider_call(call, *pos, false, self.generated_curry(path, call))
+            }
             Map(map, _) => {
                 for (ident, _) in map.0.iter() {
                     // `#{ "timestamp": 1 }` and `#{ timestamp: 1 }` both become
@@ -453,9 +471,70 @@ impl<'a> Finder<'a> {
         }
     }
 
-    fn consider_call(&mut self, call: &rhai::FnCallExpr, pos: rhai::Position, skip_name: bool) {
+    fn consider_call(
+        &mut self,
+        call: &rhai::FnCallExpr,
+        pos: rhai::Position,
+        method: bool,
+        skip_name: bool,
+    ) {
         if !skip_name {
             self.consider(call.name.as_str(), pos);
+        }
+        // A callback parameter accepts a function name as a string (`"sleep"`,
+        // `"sl" + "eep"`, or a variable). Only a literal closure is a known
+        // function body the rest of this walk can see.
+        self.require_literal_closures(call.name.as_str(), call.args.as_ref(), method, pos);
+    }
+
+    fn require_literal_closures(
+        &mut self,
+        name: &str,
+        args: &[rhai::Expr],
+        method: bool,
+        pos: rhai::Position,
+    ) {
+        let native_arity = if method { args.len() + 1 } else { args.len() };
+        let Some(overloads) = fnptr_overloads().get(name) else {
+            return;
+        };
+        let same_arity: Vec<_> = overloads
+            .iter()
+            .filter(|overload| overload.arity == native_arity)
+            .collect();
+        if same_arity.is_empty() {
+            return;
+        }
+        for (arg_index, arg) in args.iter().enumerate() {
+            let native_index = if method { arg_index + 1 } else { arg_index };
+            let callback_overloads = same_arity
+                .iter()
+                .filter(|overload| is_callback_slot(overloads, overload, native_index))
+                .count();
+            if callback_overloads == 0 || is_literal_closure(arg) {
+                continue;
+            }
+            // Every overload uses the slot as a callback, so the argument has
+            // to be a closure. `map`, `filter`, and `sort` are in this group.
+            if callback_overloads == same_arity.len() {
+                self.non_literal_fnptr(pos);
+                continue;
+            }
+            // A value overload shares the slot (`index_of(4)`, `drain(0..2)`).
+            // The deprecated string overload still calls `FnPtr::new` first,
+            // so a string, a concatenation, or a variable is a function name.
+            if STRING_NAME_ALIASES.contains(&name) && !is_non_name_value(arg) {
+                self.non_literal_fnptr(pos);
+            }
+        }
+    }
+
+    fn non_literal_fnptr(&mut self, pos: rhai::Position) {
+        if self.fail.is_none() {
+            self.fail = Some(Impure {
+                symbol: NON_LITERAL_FN.to_string(),
+                line: pos.line().unwrap_or(1),
+            });
         }
     }
 
@@ -505,6 +584,146 @@ impl<'a> Finder<'a> {
 
 fn quoted_at(code: &str, pos: rhai::Position) -> bool {
     byte_at(code, pos).is_some_and(|i| code.as_bytes().get(i) == Some(&b'"'))
+}
+
+/// One registered function. `fnptr` and `name_string` are native parameter
+/// indexes. A string parameter is a function name when another overload of
+/// the same arity takes `FnPtr` there (`array.map("sleep")`).
+struct Overload {
+    arity: usize,
+    fnptr: Vec<usize>,
+    name_string: Vec<usize>,
+}
+
+/// Built from the standard library on `Engine::new`, so a new callback
+/// method cannot appear without being checked.
+fn fnptr_overloads() -> &'static std::collections::HashMap<String, Vec<Overload>> {
+    static CACHE: std::sync::OnceLock<std::collections::HashMap<String, Vec<Overload>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let engine = scripting_engine();
+        let fnptr = std::any::TypeId::of::<rhai::FnPtr>();
+        let text = std::any::TypeId::of::<rhai::ImmutableString>();
+        let text_ref = std::any::TypeId::of::<&str>();
+        let text_owned = std::any::TypeId::of::<String>();
+        let mut map = std::collections::HashMap::<String, Vec<Overload>>::new();
+        for (name, overload) in engine.collect_fn_metadata(
+            None,
+            |info| {
+                let meta = info.metadata;
+                let mut fnptr_at = Vec::new();
+                let mut name_string = Vec::new();
+                for (index, ty) in meta.param_types.iter().enumerate() {
+                    if *ty == fnptr {
+                        fnptr_at.push(index);
+                    } else if *ty == text || *ty == text_ref || *ty == text_owned {
+                        name_string.push(index);
+                    }
+                }
+                Some((
+                    meta.name.to_string(),
+                    Overload {
+                        arity: meta.param_types.len(),
+                        fnptr: fnptr_at,
+                        name_string,
+                    },
+                ))
+            },
+            true,
+        ) {
+            map.entry(name).or_default().push(overload);
+        }
+        map.retain(|_, overloads| overloads.iter().any(|overload| !overload.fnptr.is_empty()));
+        map
+    })
+}
+
+fn is_callback_slot(overloads: &[Overload], overload: &Overload, index: usize) -> bool {
+    if overload.fnptr.contains(&index) {
+        return true;
+    }
+    overload.name_string.contains(&index)
+        && overloads
+            .iter()
+            .any(|other| other.arity == overload.arity && other.fnptr.contains(&index))
+}
+
+/// Rhai 1.26.1 still registers these under the old "pass a function name"
+/// API. A string parameter at the same index as an `FnPtr` parameter calls
+/// that function (`array.index_of("sleep")`). `debug` and `to_debug` also
+/// have both types, but there the string is the value being printed.
+const STRING_NAME_ALIASES: &[&str] = &[
+    "all",
+    "dedup",
+    "drain",
+    "filter",
+    "index_of",
+    "map",
+    "reduce",
+    "reduce_rev",
+    "retain",
+    "some",
+    "sort",
+];
+
+/// A value that cannot be the name of a function: a number, bool, character,
+/// unit, array, map, or range. A string, a variable, or a call can.
+fn is_non_name_value(expr: &rhai::Expr) -> bool {
+    match expr {
+        rhai::Expr::IntegerConstant(..)
+        | rhai::Expr::FloatConstant(..)
+        | rhai::Expr::BoolConstant(..)
+        | rhai::Expr::CharConstant(..)
+        | rhai::Expr::Unit(..)
+        | rhai::Expr::Array(..)
+        | rhai::Expr::Map(..) => true,
+        rhai::Expr::FnCall(call, _) => matches!(
+            call.op_token,
+            Some(rhai::Token::ExclusiveRange | rhai::Token::InclusiveRange)
+        ),
+        _ => false,
+    }
+}
+
+fn is_literal_closure(expr: &rhai::Expr) -> bool {
+    match expr {
+        // A string name such as `"sleep"` is also compiled to an `FnPtr`, but
+        // that pointer names a native function. A closure the script wrote is
+        // anonymous (`anon$...`) and its body is in the AST.
+        rhai::Expr::DynamicConstant(value, _) => is_anonymous_fnptr(value),
+        rhai::Expr::Stmt(block) => is_generated_closure_block(block),
+        _ => false,
+    }
+}
+
+fn is_anonymous_fnptr(value: &rhai::Dynamic) -> bool {
+    value
+        .clone()
+        .try_cast::<rhai::FnPtr>()
+        .is_some_and(|ptr| ptr.is_anonymous())
+}
+
+/// `Share` of captured variables plus `curry` of the anonymous function.
+fn is_generated_closure_block(block: &rhai::StmtBlock) -> bool {
+    let stmts = block.statements();
+    if stmts.len() != 2 || !matches!(stmts[0], rhai::Stmt::Share(_)) {
+        return false;
+    }
+    match &stmts[1] {
+        rhai::Stmt::Expr(expr) => match expr.as_ref() {
+            rhai::Expr::FnCall(call, _) => {
+                call.name.as_str() == "curry"
+                    && call.op_token.is_none()
+                    && matches!(
+                        call.args.first(),
+                        Some(rhai::Expr::DynamicConstant(value, _)) if is_anonymous_fnptr(value)
+                    )
+            }
+            rhai::Expr::DynamicConstant(value, _) => is_anonymous_fnptr(value),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn scripting_engine() -> Engine {
@@ -735,6 +954,20 @@ mod tests {
             assert!(r.is_err(), "{f} is callable");
         }
         assert!(pure_engine().eval::<Dynamic>(r#"eval("1")"#).is_err());
+        // Rhai's own standard library ships `sleep` and `timestamp`. The pure
+        // engine shadows them so a compiled playbook cannot run either, including
+        // through a function-name string. `http_*` is not in that library.
+        let started = std::time::Instant::now();
+        assert!(pure_engine().eval::<Dynamic>("sleep(1)").is_err());
+        assert!(pure_engine().eval::<Dynamic>("timestamp()").is_err());
+        assert!(pure_engine()
+            .eval::<Dynamic>(r#"[30].map("sleep")"#)
+            .is_err());
+        assert!(pure_engine().eval::<Dynamic>(r#"http_get("x")"#).is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "pure engine slept"
+        );
     }
 
     #[test]
@@ -1078,6 +1311,159 @@ mod raw_string_scan {
         assert_eq!(scan(throw_sleep).unwrap_err().symbol, "sleep");
     }
 
+    #[test]
+    fn string_function_pointers_are_impure() {
+        for code in [
+            r#"[30].map("sleep")"#,
+            r#"[30].map("sl" + "eep")"#,
+            r#"[30].filter("sleep")"#,
+            r#"let n = "sleep"; [30].map(n)"#,
+        ] {
+            assert_eq!(
+                scan(code).unwrap_err().symbol,
+                "<non-literal function pointer>",
+                "{code}"
+            );
+            assert_eq!(sleep_invocations(code), 1, "{code}");
+        }
+        // The closure body is visible, so the host call is the reason.
+        assert_eq!(scan("[30].map(|x| sleep(x))").unwrap_err().symbol, "sleep");
+        assert_eq!(scan(r#"Fn("sleep")"#).unwrap_err().symbol, "Fn");
+        assert_eq!(
+            scan(r#"let f = Fn("sl" + "eep"); f.call(1)"#)
+                .unwrap_err()
+                .symbol,
+            "Fn"
+        );
+        assert_eq!(
+            scan("let f = |x| x; curry(f, 1)").unwrap_err().symbol,
+            "curry"
+        );
+        // A real closure is a visible body, not a name.
+        assert_eq!(scan("[30].map(|x| x + 1)"), Ok(()));
+        assert_eq!(scan("let y = 1; [30].map(|x| x + y)"), Ok(()));
+
+        // The deprecated name overload shares a slot with a value overload,
+        // and it calls the named function before falling back to a comparison.
+        for code in [
+            r#"[1].index_of("sleep")"#,
+            r#"[1].index_of("sl" + "eep")"#,
+            r#"let n = "sleep"; [1].index_of(n)"#,
+            r#"[1].drain("sleep")"#,
+            r#"let n = "sleep"; [1].drain(n)"#,
+            r#"[1].retain("sleep")"#,
+            r#"[1].retain("sl" + "eep")"#,
+        ] {
+            assert_eq!(
+                scan(code).unwrap_err().symbol,
+                "<non-literal function pointer>",
+                "{code}"
+            );
+            assert_eq!(sleep_invocations(code), 1, "{code}");
+        }
+        // The value overloads stay pure.
+        assert_eq!(scan("[1, 2, 3].index_of(2)"), Ok(()));
+        assert_eq!(scan("[1, 2, 3].index_of(2, 1)"), Ok(()));
+        assert_eq!(scan("[1, 2, 3].drain(0..2)"), Ok(()));
+        assert_eq!(scan("[1, 2, 3].drain(0..=1)"), Ok(()));
+        assert_eq!(scan("[1, 2, 3].drain(0, 2)"), Ok(()));
+        assert_eq!(scan("[1, 2, 3].retain(1..3)"), Ok(()));
+        assert_eq!(scan(r#"debug("hello")"#), Ok(()));
+        assert_eq!(scan(r#"to_debug("hello")"#), Ok(()));
+    }
+
+    #[test]
+    fn every_registered_fnptr_parameter_is_in_the_scanner_set() {
+        let fnptr = std::any::TypeId::of::<rhai::FnPtr>();
+        let registered = scripting_engine().collect_fn_metadata(
+            None,
+            |info| {
+                let takes_fnptr = info.metadata.param_types.contains(&fnptr);
+                takes_fnptr.then(|| info.metadata.name.to_string())
+            },
+            true,
+        );
+        let checked = fnptr_overloads();
+        assert!(!registered.is_empty());
+        for name in &registered {
+            assert!(
+                checked.contains_key(name.as_str()),
+                "{name} takes FnPtr but the scanner does not check it"
+            );
+        }
+        for required in [
+            "map",
+            "filter",
+            "reduce",
+            "reduce_rev",
+            "some",
+            "all",
+            "find",
+            "find_map",
+            "retain",
+            "drain",
+            "sort",
+            "dedup",
+            "index_of",
+            "zip",
+            "for_each",
+        ] {
+            assert!(
+                registered.iter().any(|name| name == required),
+                "{required} is not registered with an FnPtr parameter"
+            );
+        }
+
+        // A string parameter sitting at the same index as an `FnPtr` parameter
+        // is either a function name (the deprecated API) or a printed value
+        // (`debug`, `to_debug`). A new one has to be classified before the
+        // scanner will build.
+        let text = std::any::TypeId::of::<rhai::ImmutableString>();
+        let mut shared: Vec<String> = Vec::new();
+        let metas = scripting_engine().collect_fn_metadata(
+            None,
+            |info| {
+                Some((
+                    info.metadata.name.to_string(),
+                    info.metadata.param_types.clone(),
+                ))
+            },
+            true,
+        );
+        let mut names: Vec<&str> = metas.iter().map(|(name, _)| name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            let overs: Vec<_> = metas.iter().filter(|(n, _)| n == name).collect();
+            let mut indexes = Vec::new();
+            for (_, types) in &overs {
+                for (index, ty) in types.iter().enumerate() {
+                    if *ty == fnptr {
+                        indexes.push((types.len(), index));
+                    }
+                }
+            }
+            indexes.sort_unstable();
+            indexes.dedup();
+            let shares = indexes.iter().any(|(arity, index)| {
+                overs.iter().any(|(_, types)| {
+                    types.len() == *arity && types.get(*index).copied() == Some(text)
+                })
+            });
+            if shares {
+                shared.push(name.to_string());
+            }
+        }
+        shared.sort();
+        let mut expected: Vec<&str> = STRING_NAME_ALIASES
+            .iter()
+            .copied()
+            .chain(["debug", "to_debug"])
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(shared, expected);
+    }
+
     /// `internals` is not covered by semver. The pin and the lock must stay
     /// on the release whose `AST::walk` was audited.
     #[test]
@@ -1087,6 +1473,13 @@ mod raw_string_scan {
             manifest.contains("version = \"=1.26.1\""),
             "re-audit AST::walk before changing the rhai pin"
         );
+    }
+
+    /// The lockfile is not part of the published crate. This only compiles
+    /// inside the noetl/tools workspace (`build.rs` sets `noetl_workspace`).
+    #[cfg(noetl_workspace)]
+    #[test]
+    fn resolved_rhai_in_the_workspace_lock_is_audited() {
         let lock = include_str!("../../Cargo.lock");
         let mut saw_rhai = false;
         let mut version = None;
