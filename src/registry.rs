@@ -113,8 +113,19 @@ pub enum AuthType {
 /// `false`.
 ///
 /// Pure / re-runnable kinds (`false`):
-/// - `noop` — does nothing.
-/// - `rhai` — a sandboxed expression/transform evaluator with no host I/O.
+/// - `noop` — does nothing. This is the **only** kind classified as not
+///   side-effecting.
+///
+/// `rhai` is deliberately **not** exempt
+/// ([noetl/tools#116](https://github.com/noetl/tools/issues/116)): the worker's
+/// Rhai tool (`src/tools/rhai.rs`) registers host functions with external
+/// effects — `http_get`, `http_post`, `http_delete`, `http_get_auth` (plus the
+/// `_auth` POST/DELETE variants) and `sleep` / `sleep_ms` — so a script can issue
+/// a non-idempotent POST/DELETE. `noetl-rhai-pure`'s `pure_engine` (no host I/O)
+/// is not what the worker executes, so a static `rhai` exemption would be unsafe.
+/// If a cheaper path for pure transforms is wanted later, it must be a
+/// per-invocation refinement (e.g. keyed on running an engine without the HTTP
+/// functions), not a static kind exemption.
 ///
 /// Every other registered kind is `true`. A *per-invocation* refinement (e.g. an
 /// `http` `GET` is pure while a `POST` is not) is deliberately **not** done here:
@@ -122,7 +133,7 @@ pub enum AuthType {
 /// correctness, and a per-invocation predicate is a future optimization (OQ4)
 /// rather than a correctness requirement.
 pub fn kind_is_side_effecting(kind: &str) -> bool {
-    !matches!(kind, "noop" | "rhai")
+    !matches!(kind, "noop")
 }
 
 /// Tool trait for implementing executable tools.
@@ -581,16 +592,24 @@ mod tests {
     }
 
     #[test]
-    fn kind_is_side_effecting_classifies_pure_kinds_false() {
-        // The only two pure / re-runnable kinds.
+    fn kind_is_side_effecting_classifies_only_noop_false() {
+        // `noop` is the only pure / re-runnable kind.
         assert!(!kind_is_side_effecting("noop"));
-        assert!(!kind_is_side_effecting("rhai"));
+    }
+
+    #[test]
+    fn kind_is_side_effecting_rhai_is_side_effecting() {
+        // noetl/tools#116: the worker's Rhai engine exposes http_post /
+        // http_delete etc., so `rhai` must not be statically exempt.
+        assert!(kind_is_side_effecting("rhai"));
+        assert!(!kind_is_side_effecting("noop"));
     }
 
     #[test]
     fn kind_is_side_effecting_defaults_true_for_everything_else() {
         // Conservative default: an over-classification is safe (adopt-only barrier).
         for kind in [
+            "rhai",
             "http",
             "postgres",
             "snowflake",
