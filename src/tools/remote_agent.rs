@@ -32,6 +32,7 @@ use serde_json::{json, Value};
 
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::redact;
 use crate::registry::AuthConfig;
 use crate::tools::mcp::request_headers;
 
@@ -90,7 +91,7 @@ pub struct RemoteAgent {
 impl std::fmt::Debug for RemoteAgent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteAgent")
-            .field("endpoint", &self.spec.endpoint)
+            .field("endpoint", &redact::redact_url(&self.spec.endpoint))
             .field("protocol", &self.spec.protocol)
             .field("agent", &self.spec.agent)
             .finish()
@@ -120,7 +121,7 @@ impl RemoteOutcome {
         json!({
             "status": self.status,
             "protocol": spec.protocol,
-            "endpoint": spec.endpoint,
+            "endpoint": redact::redact_url(&spec.endpoint),
             "agent": spec.agent,
             "task_id": self.task_id,
             "result": self.result,
@@ -140,7 +141,8 @@ impl RemoteAgent {
         }
         let parsed = reqwest::Url::parse(&endpoint).map_err(|e| {
             ToolError::Configuration(format!(
-                "remote agent endpoint '{endpoint}' is not a URL: {e}"
+                "remote agent endpoint '{}' is not a URL: {e}",
+                redact::redact_url(&endpoint)
             ))
         })?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -173,7 +175,12 @@ impl RemoteAgent {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30).min(timeout))
             .build()
-            .map_err(|e| ToolError::Http(format!("failed to build HTTP client: {e}")))?;
+            .map_err(|e| {
+                ToolError::Http(format!(
+                    "failed to build HTTP client: {}",
+                    redact::reqwest_error(&e)
+                ))
+            })?;
         Ok(Self {
             spec: RemoteAgentSpec { endpoint, ..spec },
             headers,
@@ -254,7 +261,12 @@ impl RemoteAgent {
             .json(&json!({ "agent": agent, "input": input }))
             .send()
             .await
-            .map_err(|e| ToolError::Http(format!("remote agent send failed: {e}")))?;
+            .map_err(|e| {
+                ToolError::Http(format!(
+                    "remote agent send failed: {}",
+                    redact::reqwest_error(&e)
+                ))
+            })?;
         let status = resp.status();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
@@ -293,7 +305,12 @@ impl RemoteAgent {
                 .headers(self.headers.clone())
                 .send()
                 .await
-                .map_err(|e| ToolError::Http(format!("remote agent poll failed: {e}")))?
+                .map_err(|e| {
+                    ToolError::Http(format!(
+                        "remote agent poll failed: {}",
+                        redact::reqwest_error(&e)
+                    ))
+                })?
                 .json()
                 .await
                 .unwrap_or(Value::Null);
@@ -417,10 +434,18 @@ impl RemoteAgent {
             .json(&json!({ "jsonrpc": "2.0", "id": nonce(), "method": method, "params": params }))
             .send()
             .await
-            .map_err(|e| ToolError::Http(format!("a2a {method} failed: {e}")))?;
+            .map_err(|e| {
+                ToolError::Http(format!(
+                    "a2a {method} failed: {}",
+                    redact::reqwest_error(&e)
+                ))
+            })?;
         let status = resp.status();
         let body: Value = resp.json().await.map_err(|e| {
-            ToolError::ExecutionFailed(format!("a2a {method}: reply is not JSON ({status}): {e}"))
+            ToolError::ExecutionFailed(format!(
+                "a2a {method}: reply is not JSON ({status}): {}",
+                redact::reqwest_error(&e)
+            ))
         })?;
         if let Some(err) = body.get("error") {
             let msg = err

@@ -49,6 +49,7 @@ use std::collections::HashMap;
 use crate::auth::AuthResolver;
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::redact;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
@@ -1816,15 +1817,17 @@ impl TransferTool {
             }
         }
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ToolError::Http(format!("HTTP request failed: {}", e)))?;
+        let response = request.send().await.map_err(|e| {
+            let e = redact::reqwest_error(&e);
+            ToolError::Http(format!("HTTP request failed: {e}"))
+        })?;
 
-        let json_data: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| ToolError::Http(format!("Failed to parse JSON response: {}", e)))?;
+        let json_data: serde_json::Value = response.json().await.map_err(|e| {
+            ToolError::Http(format!(
+                "Failed to parse JSON response: {}",
+                redact::reqwest_error(&e)
+            ))
+        })?;
 
         // Extract data using data_path if provided
         let data = if let Some(ref path) = config.source.data_path {
@@ -2068,7 +2071,12 @@ impl TransferTool {
                 Some(path) => duckdb::Connection::open(path),
                 None => duckdb::Connection::open_in_memory(),
             }
-            .map_err(|e| ToolError::Database(format!("Failed to open DuckDB target: {e}")))?;
+            .map_err(|e| {
+                ToolError::Database(format!(
+                    "Failed to open DuckDB target: {}",
+                    redact::redact_url(&e.to_string())
+                ))
+            })?;
             let counts = write_duckdb(&mut conn, config, statement.as_deref(), &params)?;
             Ok(TransferResultData::new(
                 config,

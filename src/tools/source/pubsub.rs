@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use crate::auth::GcpAuth;
 use crate::error::ToolError;
+use crate::redact;
 
 use super::{
     decode_payload, normalize_headers, AckDisposition, AckReport, PollOptions, PollOutcome,
@@ -148,7 +149,7 @@ impl SourceClient for PubSubSource {
             Err(e) => {
                 return Err(ToolError::ExecutionFailed(format!(
                     "subscription[pubsub] pull failed: {}",
-                    e
+                    redact::reqwest_error(&e)
                 )));
             }
         };
@@ -163,7 +164,10 @@ impl SourceClient for PubSubSource {
         }
 
         let body: serde_json::Value = resp.json().await.map_err(|e| {
-            ToolError::ExecutionFailed(format!("subscription[pubsub] decode: {}", e))
+            ToolError::ExecutionFailed(format!(
+                "subscription[pubsub] decode: {}",
+                redact::reqwest_error(&e)
+            ))
         })?;
 
         let received = body
@@ -248,7 +252,7 @@ impl SourceClient for PubSubSource {
             let aresp = areq.send().await.map_err(|e| {
                 ToolError::ExecutionFailed(format!(
                     "subscription[pubsub] acknowledge failed: {}",
-                    e
+                    redact::reqwest_error(&e)
                 ))
             })?;
             if !aresp.status().is_success() {
@@ -312,7 +316,11 @@ impl SourceClient for PubSubSource {
             req = req.header("Authorization", auth);
         }
         let resp = req.send().await.map_err(|e| {
-            ToolError::ExecutionFailed(format!("subscription[pubsub] {} failed: {}", verb, e))
+            ToolError::ExecutionFailed(format!(
+                "subscription[pubsub] {} failed: {}",
+                verb,
+                redact::reqwest_error(&e)
+            ))
         })?;
         if !resp.status().is_success() {
             let status = resp.status();

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::auth::GcpAuth;
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::redact;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
@@ -282,10 +283,10 @@ fn http_get_sync(client: &reqwest::Client, url: &str) -> Result<String, String> 
                 .get(url)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| redact::reqwest_error(&e))?
                 .text()
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| redact::reqwest_error(&e))
         })
     })
 }
@@ -298,10 +299,10 @@ fn http_get_auth_sync(client: &reqwest::Client, url: &str, token: &str) -> Resul
                 .bearer_auth(token)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| redact::reqwest_error(&e))?
                 .text()
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| redact::reqwest_error(&e))
         })
     })
 }
@@ -320,10 +321,10 @@ fn http_post_sync(
             }
             req.send()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| redact::reqwest_error(&e))?
                 .text()
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| redact::reqwest_error(&e))
         })
     })
 }
@@ -341,10 +342,10 @@ fn http_delete_sync(
             }
             req.send()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| redact::reqwest_error(&e))?
                 .text()
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| redact::reqwest_error(&e))
         })
     })
 }
@@ -427,6 +428,31 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
     use noetl_rhai_pure::json_to_dynamic;
+
+    /// F5: the http_* helpers' error text (logged at ERROR by the rhai host
+    /// functions) must not carry URL secrets or the bearer token.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_helper_errors_do_not_leak_url_secrets() {
+        // Bounded so a host that drops (instead of refusing) port 9 can't hang.
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let url = "http://user:URLSECRET@127.0.0.1:9/x?token=URLSECRET";
+        let bearer = "BEARERSECRET";
+        let errs = [
+            http_get_sync(&client, url).unwrap_err(),
+            http_get_auth_sync(&client, url, bearer).unwrap_err(),
+            http_post_sync(&client, url, "{}", Some(bearer)).unwrap_err(),
+            http_delete_sync(&client, url, Some(bearer)).unwrap_err(),
+        ];
+        for e in errs {
+            assert!(!e.contains("URLSECRET"), "{e}");
+            assert!(!e.contains("BEARERSECRET"), "{e}");
+            assert!(e.contains("127.0.0.1:9/x?REDACTED"), "{e}");
+        }
+    }
 
     /// Every host function the tool registers is classified, so a new one can't
     /// slip into compiled playbooks: pure ones must be in noetl-rhai-pure (which

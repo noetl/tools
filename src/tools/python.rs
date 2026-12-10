@@ -12,6 +12,7 @@ use tokio::time::timeout;
 use crate::auth::GcpAuth;
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::redact;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::{ToolResult, ToolStatus};
 use crate::template::TemplateEngine;
@@ -367,19 +368,24 @@ impl PythonConfig {
 /// The object key is returned URL-unencoded; the caller is
 /// responsible for percent-encoding it into the GCS JSON API path.
 fn parse_gcs_uri(uri: &str) -> Result<(String, String), ToolError> {
+    // Error text names the uri without userinfo/query/fragment (F5).
+    let shown = || redact::redact_url(uri);
     let rest = uri.strip_prefix("gs://").ok_or_else(|| {
         ToolError::Configuration(format!(
-            "gcs script uri must start with `gs://`, got `{uri}`"
+            "gcs script uri must start with `gs://`, got `{}`",
+            shown()
         ))
     })?;
     let (bucket, object) = rest.split_once('/').ok_or_else(|| {
         ToolError::Configuration(format!(
-            "gcs script uri `{uri}` has no object path after the bucket"
+            "gcs script uri `{}` has no object path after the bucket",
+            shown()
         ))
     })?;
     if bucket.is_empty() || object.is_empty() {
         return Err(ToolError::Configuration(format!(
-            "gcs script uri `{uri}` has an empty bucket or object"
+            "gcs script uri `{}` has an empty bucket or object",
+            shown()
         )));
     }
     Ok((bucket.to_string(), object.to_string()))
@@ -455,6 +461,8 @@ impl PythonTool {
     /// `GOOGLE_APPLICATION_CREDENTIALS` / `gcloud`.
     async fn load_from_gcs(&self, uri: &str) -> Result<String, ToolError> {
         let (bucket, object) = parse_gcs_uri(uri)?;
+        // Error text names the uri without userinfo/query/fragment (F5).
+        let uri = redact::redact_url(uri);
         let token = self.gcp_auth.get_token(GCS_READ_SCOPES).await?;
         let url = format!(
             "https://storage.googleapis.com/storage/v1/b/{bucket}/o/{}?alt=media",
@@ -467,7 +475,12 @@ impl PythonTool {
             .timeout(Duration::from_secs(DEFAULT_LOADER_TIMEOUT_SECS))
             .send()
             .await
-            .map_err(|e| ToolError::Http(format!("gcs fetch `{uri}` failed: {e}")))?;
+            .map_err(|e| {
+                ToolError::Http(format!(
+                    "gcs fetch `{uri}` failed: {}",
+                    redact::reqwest_error(&e)
+                ))
+            })?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -476,9 +489,12 @@ impl PythonTool {
                 body.chars().take(300).collect::<String>()
             )));
         }
-        resp.text()
-            .await
-            .map_err(|e| ToolError::Http(format!("gcs fetch `{uri}` body read failed: {e}")))
+        resp.text().await.map_err(|e| {
+            ToolError::Http(format!(
+                "gcs fetch `{uri}` body read failed: {}",
+                redact::reqwest_error(&e)
+            ))
+        })
     }
 
     /// HTTP GET (or other method) a script body from `endpoint`.
@@ -491,24 +507,34 @@ impl PythonTool {
         let req_method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| {
             ToolError::Configuration(format!("python http script: invalid method `{method}`"))
         })?;
+        // Error text names the endpoint without its userinfo/query (F5).
+        let shown = redact::redact_url(endpoint);
         let resp = self
             .http_client
             .request(req_method, endpoint)
             .timeout(Duration::from_secs(timeout_secs))
             .send()
             .await
-            .map_err(|e| ToolError::Http(format!("http fetch `{endpoint}` failed: {e}")))?;
+            .map_err(|e| {
+                ToolError::Http(format!(
+                    "http fetch `{shown}` failed: {}",
+                    redact::reqwest_error(&e)
+                ))
+            })?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             return Err(ToolError::Http(format!(
-                "http fetch `{endpoint}` returned HTTP {status}: {}",
+                "http fetch `{shown}` returned HTTP {status}: {}",
                 body.chars().take(300).collect::<String>()
             )));
         }
-        resp.text()
-            .await
-            .map_err(|e| ToolError::Http(format!("http fetch `{endpoint}` body read failed: {e}")))
+        resp.text().await.map_err(|e| {
+            ToolError::Http(format!(
+                "http fetch `{shown}` body read failed: {}",
+                redact::reqwest_error(&e)
+            ))
+        })
     }
 
     /// Execute Python code.
@@ -834,6 +860,30 @@ impl Tool for PythonTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F5: a `?token=` suffix on a `gs://` uri ends up percent-encoded in
+    /// the GCS object path (`%3Ftoken%3D...`); the reqwest error must not
+    /// carry it. Same URL shape as `load_from_gcs`, aimed at a closed port.
+    #[tokio::test]
+    async fn gcs_fetch_error_redacts_percent_encoded_query() {
+        let uri = "gs://bucket/dir/obj.py?token=URLSECRET";
+        let (bucket, object) = parse_gcs_uri(uri).unwrap();
+        let url = format!(
+            "http://127.0.0.1:9/storage/v1/b/{bucket}/o/{}?alt=media",
+            encode_gcs_object(&object)
+        );
+        assert!(url.contains("%3Ftoken%3DURLSECRET"), "precondition: {url}");
+        let err = reqwest::Client::new()
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect_err("port 9 must refuse the connection");
+        let msg = redact::reqwest_error(&err);
+        assert!(!msg.contains("URLSECRET"), "{msg}");
+        assert!(msg.contains("/o/dir%2Fobj.py%3FREDACTED"), "{msg}");
+        assert_eq!(redact::redact_url(uri), "gs://bucket/dir/obj.py?REDACTED");
+    }
 
     #[test]
     fn test_python_config_deserialization() {
