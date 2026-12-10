@@ -8,6 +8,8 @@
 //! NOETL_PG_TLS_TEST_HOST / _PORT / _USER / _PASSWORD / _DB / _CA
 //! NOETL_PG_TLS_TEST_WRONG_HOST   another name for the same server that the
 //!                                certificate does NOT cover (e.g. 127.0.0.1)
+//! NOETL_PG_TLS_TEST_PLAIN_DB     optional: a database on the same server that
+//!                                accepts only plaintext (`hostnossl`)
 //! ```
 //!
 //! `tests/fixtures/pg-tls/run-live.sh` sets all of this up with a container
@@ -27,6 +29,7 @@ struct Env {
     db: String,
     ca: String,
     wrong_host: String,
+    plain_db: Option<String>,
 }
 
 fn env() -> Option<Env> {
@@ -43,6 +46,7 @@ fn env() -> Option<Env> {
         db: get("DB")?,
         ca: get("CA")?,
         wrong_host: get("WRONG_HOST")?,
+        plain_db: get("PLAIN_DB"),
     };
     Some(e)
 }
@@ -73,6 +77,10 @@ fn enc(s: &str) -> String {
 impl Env {
     /// URL form, TLS parameters appended as a query string.
     fn url(&self, host: &str, params: &str) -> String {
+        self.url_db(host, &self.db, params)
+    }
+
+    fn url_db(&self, host: &str, db: &str, params: &str) -> String {
         let sep = if params.is_empty() { "" } else { "?" };
         format!(
             "postgresql://{}:{}@{}:{}/{}{sep}{params}",
@@ -80,7 +88,7 @@ impl Env {
             enc(&self.password),
             host,
             self.port,
-            enc(&self.db)
+            enc(db)
         )
     }
 
@@ -157,6 +165,30 @@ async fn plaintext_is_rejected_by_a_hostssl_only_server() {
         if !e.password.is_empty() {
             assert!(!err.contains(&e.password), "error leaks the password");
         }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a TLS-only PostgreSQL (tests/fixtures/pg-tls/run-live.sh)"]
+async fn disable_and_default_connect_in_plaintext() {
+    let e = env_or_skip!();
+    let Some(plain) = e.plain_db.clone() else {
+        eprintln!("skipping: NOETL_PG_TLS_TEST_PLAIN_DB is not set");
+        return;
+    };
+    // `sslmode=disable` and no sslmode at all (the unchanged default) both
+    // connect without TLS to a database that only accepts plaintext.
+    for params in ["sslmode=disable", ""] {
+        let conn = e.url_db(&e.host, &plain, params);
+        assert!(!ssl_in_use(&conn).await.unwrap(), "{params:?} used TLS");
+    }
+    // ...and `require` really does use TLS: the plaintext-only entry refuses it.
+    let err = ssl_in_use(&e.url_db(&e.host, &plain, "sslmode=require"))
+        .await
+        .unwrap_err();
+    eprintln!("expected failure (require on plaintext-only db): {err}");
+    if !e.password.is_empty() {
+        assert!(!err.contains(&e.password), "error leaks the password");
     }
 }
 

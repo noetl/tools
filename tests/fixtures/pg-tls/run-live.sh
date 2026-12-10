@@ -2,7 +2,8 @@
 # Run tests/postgres_tls_live.rs against a throwaway TLS-only postgres:16.
 #
 # Generates a fresh test CA + server certificate for "localhost" (gen-certs.sh),
-# starts a container with ssl=on and a pg_hba.conf that accepts only `hostssl`,
+# starts a container with ssl=on and a pg_hba.conf that accepts only `hostssl`
+# for the test database (plus `hostnossl` for the built-in "postgres" one),
 # exports NOETL_PG_TLS_TEST_* and runs
 #   cargo test --test postgres_tls_live -- --include-ignored
 # The container and the generated keys are removed on exit.
@@ -33,10 +34,13 @@ cleanup() {
 trap cleanup EXIT
 
 "$here/gen-certs.sh" "$work" >/dev/null 2>&1
-hba='# TLS only: no host or hostnossl lines.
-local   all  all                trust
-hostssl all  all  0.0.0.0/0     scram-sha-256
-hostssl all  all  ::/0          scram-sha-256'
+# TLS only for the test database; the built-in "postgres" database accepts
+# only plaintext (hostnossl), so `sslmode=disable` can be checked positively.
+hba='local     all       all                trust
+hostssl   noetl     all  0.0.0.0/0     scram-sha-256
+hostssl   noetl     all  ::/0          scram-sha-256
+hostnossl postgres  all  0.0.0.0/0     scram-sha-256
+hostnossl postgres  all  ::/0          scram-sha-256'
 
 # The files travel as environment variables rather than a bind mount, so this
 # works with any engine (a VM-backed one may not share the temp dir).  A root
@@ -89,6 +93,7 @@ export NOETL_PG_TLS_TEST_PORT="$port"
 export NOETL_PG_TLS_TEST_USER=noetl
 export NOETL_PG_TLS_TEST_PASSWORD="$password"
 export NOETL_PG_TLS_TEST_DB=noetl
+export NOETL_PG_TLS_TEST_PLAIN_DB=postgres
 export NOETL_PG_TLS_TEST_CA="$work/ca.pem"
 
 cd "$repo"
