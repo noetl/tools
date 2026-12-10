@@ -382,7 +382,7 @@ impl PostgresTool {
             sslkey: config.sslkey.clone(),
         };
         if let Some(ref conn_str) = config.connection_string {
-            return Ok(append_ssl_params(conn_str, &tls));
+            return append_ssl_params(conn_str, &tls);
         }
 
         let host = config.host.as_deref().unwrap_or("localhost");
@@ -402,7 +402,7 @@ impl PostgresTool {
 
         // Components are percent-encoded, so `@ / : ? #` in a password survive.
         let conn_str = component_url(user, &password, host, port.into(), database);
-        Ok(append_ssl_params(&conn_str, &tls))
+        append_ssl_params(&conn_str, &tls)
     }
 
     /// Execute a query and return results.

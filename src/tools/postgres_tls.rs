@@ -388,9 +388,22 @@ pub(crate) fn split_ssl_params(conn: &str) -> Result<(String, PgTlsOptions), Too
 
 /// Append TLS parameters to a connection string so they override any already
 /// in it (see [`split_ssl_params`]: the later occurrence wins).
-pub(crate) fn append_ssl_params(conn: &str, opts: &PgTlsOptions) -> String {
-    let mut out = conn.to_string();
+///
+/// A key=value string ending in an unpaired backslash is rejected: the
+/// backslash would escape the separating space and swallow the appended
+/// parameters into the last value, silently dropping e.g. `sslmode=require`.
+pub(crate) fn append_ssl_params(conn: &str, opts: &PgTlsOptions) -> Result<String, ToolError> {
     let url = url_prefix_len(conn);
+    let trailing_backslashes = conn.chars().rev().take_while(|&c| c == '\\').count();
+    if url.is_none()
+        && trailing_backslashes % 2 == 1
+        && opts.pairs().iter().any(|(_, v)| v.is_some())
+    {
+        return Err(ToolError::Configuration(
+            "key=value connection string ends with a backslash; quote the last value".to_string(),
+        ));
+    }
+    let mut out = conn.to_string();
     let mut has_query = url.and_then(|p| url_query_start(conn, p)).is_some();
     for (key, value) in opts.pairs() {
         let Some(value) = value else { continue };
@@ -406,7 +419,7 @@ pub(crate) fn append_ssl_params(conn: &str, opts: &PgTlsOptions) -> String {
             out.push_str(&format!("{key}='{escaped}'"));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Where trusted roots come from.
@@ -531,7 +544,9 @@ impl ResolvedTls {
 
     /// The rustls client config behind [`Self::connector`].  Offers ALPN
     /// `postgresql` as libpq 17 does: required by PostgreSQL 17 servers for
-    /// `sslnegotiation=direct`, ignored by older servers.
+    /// `sslnegotiation=direct`, ignored by older servers.  A TLS-terminating
+    /// proxy that enforces other ALPN protocols may refuse the handshake, as it
+    /// would for libpq 17.
     fn client_config(&self) -> Result<ClientConfig, ToolError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = ClientConfig::builder_with_provider(provider.clone())
@@ -956,7 +971,7 @@ mod tests {
         }
         // An explicit override after the empty key still wins.
         let over = opts(Some("require"), None);
-        let t = PgTarget::parse(&append_ssl_params("postgresql://u@h/db?sslmode=", &over));
+        let t = PgTarget::parse(&append_ssl_params("postgresql://u@h/db?sslmode=", &over).unwrap());
         assert_eq!(t.unwrap().tls.mode, SslMode::Require);
     }
 
@@ -1068,7 +1083,7 @@ mod tests {
             "postgresql://u@h/db",
             "host=h sslmode=disable",
         ] {
-            let t = PgTarget::parse(&append_ssl_params(conn, &over)).unwrap();
+            let t = PgTarget::parse(&append_ssl_params(conn, &over).unwrap()).unwrap();
             assert_eq!(t.tls.mode, SslMode::VerifyFull, "{conn}");
             assert_eq!(t.tls.roots, RootSource::File("/x/ca.pem".into()));
             assert_eq!(
@@ -1078,7 +1093,7 @@ mod tests {
         }
         // Empty overrides leave the string alone.
         assert_eq!(
-            append_ssl_params("host=h", &PgTlsOptions::default()),
+            append_ssl_params("host=h", &PgTlsOptions::default()).unwrap(),
             "host=h"
         );
     }
@@ -1116,7 +1131,8 @@ mod tests {
             &[tokio_postgres::config::Host::Tcp("db.local".into())]
         );
         // TLS overrides then still parse.
-        let t = PgTarget::parse(&append_ssl_params(&url, &opts(Some("require"), None))).unwrap();
+        let t = PgTarget::parse(&append_ssl_params(&url, &opts(Some("require"), None)).unwrap())
+            .unwrap();
         assert_eq!(t.config.get_password(), Some(&b"p@ss/w:rd?#"[..]));
         assert_eq!(t.tls.mode, SslMode::Require);
     }
@@ -1159,6 +1175,22 @@ mod tests {
             component_url("u", "", "[[::1]]", 5432, "db"),
             "postgresql://u@%5B%3A%3A1%5D:5432/db"
         );
+    }
+
+    #[test]
+    fn trailing_backslash_cannot_swallow_appended_tls_params() {
+        let req = opts(Some("require"), None);
+        let e = append_ssl_params("host=h user=u password=abc\\", &req)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ends with a backslash"), "{e}");
+        assert!(!e.contains("abc"), "{e}");
+        // An escaped (paired) backslash is fine and keeps the mode.
+        let out = append_ssl_params("host=h password='abc\\\\'", &req).unwrap();
+        let (_, o) = split_ssl_params(&out).unwrap();
+        assert_eq!(o.sslmode.as_deref(), Some("require"));
+        // Nothing to append: the string is left alone for tokio-postgres.
+        assert!(append_ssl_params("host=h password=abc\\", &PgTlsOptions::default()).is_ok());
     }
 
     #[test]

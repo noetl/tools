@@ -372,7 +372,7 @@ fn pg_connection_string(
         .map(String::as_str)
         .or_else(|| s("connection_string"))
     {
-        return Ok(append_ssl_params(conn, &tls));
+        return append_ssl_params(conn, &tls);
     }
     let host = s("host").ok_or_else(|| {
         ToolError::Configuration(
@@ -390,7 +390,7 @@ fn pg_connection_string(
         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
         .unwrap_or(5432);
     let conn = component_url(user, s("password").unwrap_or(""), host, port, database);
-    Ok(append_ssl_params(&conn, &tls))
+    append_ssl_params(&conn, &tls)
 }
 
 /// Accept `"id"`, `"id, tenant"` or `["id", "tenant"]` for a column list.
