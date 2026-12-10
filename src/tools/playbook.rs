@@ -472,7 +472,7 @@ impl Tool for PlaybookTool {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.timeout.unwrap_or(30)))
             .build()
-            .map_err(|e| ToolError::Http(e.to_string()))?;
+            .map_err(ToolError::from)?;
 
         let execute_url = format!("{}/api/execute", ctx.server_url.trim_end_matches('/'));
         let response = client
@@ -480,7 +480,7 @@ impl Tool for PlaybookTool {
             .json(&body)
             .send()
             .await
-            .map_err(|e| ToolError::Http(e.to_string()))?;
+            .map_err(ToolError::from)?;
 
         let response_status = response.status();
         if !response_status.is_success() {
@@ -494,7 +494,7 @@ impl Tool for PlaybookTool {
         let start_result: ExecuteResponse = response
             .json()
             .await
-            .map_err(|e| ToolError::Json(e.to_string()))?;
+            .map_err(|e| ToolError::Json(crate::redact::reqwest_error(&e)))?;
         let child_execution_id = start_result.execution_id.clone();
 
         // noetl/ai-meta#136 — opt-in blocking-with-result mode.  Honoured
@@ -665,15 +665,15 @@ impl Tool for PlaybookTool {
                     Ok(res) if res.status().is_success() => res
                         .json()
                         .await
-                        .map_err(|e| ToolError::Json(e.to_string()))?,
+                        .map_err(|e| ToolError::Json(crate::redact::reqwest_error(&e)))?,
                     Ok(res) => {
                         return Err(ToolError::Http(format!(
                             "GET {} returned {}",
-                            detail_url,
+                            crate::redact::redact_url(&detail_url),
                             res.status()
                         )));
                     }
-                    Err(e) => return Err(ToolError::Http(e.to_string())),
+                    Err(e) => return Err(ToolError::from(e)),
                 };
                 // Only on the wait path; flag off is byte-identical to today.
                 if !Self::execution_wait_enabled()

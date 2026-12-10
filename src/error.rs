@@ -118,7 +118,8 @@ impl From<serde_json::Error> for ToolError {
 
 impl From<reqwest::Error> for ToolError {
     fn from(e: reqwest::Error) -> Self {
-        ToolError::Http(e.to_string())
+        // Never `e.to_string()`: it embeds the full request URL (F5).
+        ToolError::Http(crate::redact::reqwest_error(&e))
     }
 }
 

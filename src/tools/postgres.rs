@@ -643,7 +643,8 @@ impl Tool for PostgresTool {
         let connection_string = self.build_connection_string(&pg_config, ctx)?;
 
         tracing::debug!(
-            query = %pg_config.query,
+            // Length only: the rendered query may embed secrets (F5).
+            query_len = pg_config.query.len(),
             params_count = pg_config.params.len(),
             schema = ?pg_config.schema,
             "Executing PostgreSQL query"

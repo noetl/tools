@@ -369,7 +369,7 @@ impl Tool for HttpTool {
         };
 
         tracing::debug!(
-            url = %http_config.url,
+            url = %crate::redact::redact_url(&http_config.url),
             method = ?http_config.method,
             has_auth = auth.is_some(),
             "Executing HTTP request"

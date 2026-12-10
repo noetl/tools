@@ -298,7 +298,8 @@ impl ShellTool {
             };
 
             tracing::debug!(
-                command = %command,
+                // Length only: the rendered command may embed secrets (F5).
+                command_len = command.len(),
                 index,
                 total,
                 shell = %shell,

@@ -334,7 +334,11 @@ impl NatsConnParams {
     pub(crate) async fn connect(&self) -> Result<async_nats::Client, ToolError> {
         let opts = self.build_connect_options();
         opts.connect(&self.url).await.map_err(|e| {
-            ToolError::ExecutionFailed(format!("NATS connect to '{}' failed: {}", self.url, e))
+            ToolError::ExecutionFailed(format!(
+                "NATS connect to '{}' failed: {}",
+                crate::redact::redact_url(&self.url),
+                e
+            ))
         })
     }
 
@@ -375,7 +379,7 @@ impl Tool for NatsTool {
         tracing::debug!(
             operation = op,
             execution_id,
-            url = %conn_params.url,
+            url = %crate::redact::redact_url(&conn_params.url),
             "NATS tool dispatch"
         );
 
@@ -1149,6 +1153,45 @@ mod tests {
     // `clamp_timeout_bounds`, `defaults_within_caps`).
 
     // --- Auth resolution ---
+
+    /// F5: a failed connect must not echo URL-embedded credentials.
+    #[tokio::test]
+    async fn test_connect_error_redacts_url_userinfo() {
+        // Scheme-less `user:pass@host:port` is accepted by async-nats, and
+        // `Url::parse` would read `user` as the scheme: both must redact.
+        for (url, shown) in [
+            (
+                "nats://user:URLSECRET@127.0.0.1:9",
+                "nats://REDACTED@127.0.0.1:9",
+            ),
+            ("user:URLSECRET@127.0.0.1:9", "REDACTED@127.0.0.1:9"),
+            // Everything from the first `//` before the token's last `@` is
+            // userinfo (a password may contain `,`): a list collapses,
+            // failing closed. A space-separated entry is its own token.
+            (
+                "nats://127.0.0.1:9,user:URLSECRET@127.0.0.1:9",
+                "nats://REDACTED@127.0.0.1:9",
+            ),
+            (
+                "nats://127.0.0.1:9, user:URLSECRET@127.0.0.1:9",
+                "nats://127.0.0.1:9, REDACTED@127.0.0.1:9",
+            ),
+        ] {
+            let params = NatsConnParams {
+                url: url.to_string(),
+                user: None,
+                password: None,
+                token: None,
+            };
+            let err = tokio::time::timeout(std::time::Duration::from_secs(20), params.connect())
+                .await
+                .expect("connect to a closed port must fail promptly")
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("URLSECRET"), "{err}");
+            assert!(err.contains(&format!("'{shown}'")), "{err}");
+        }
+    }
 
     #[test]
     fn test_resolve_connection_explicit_url() {

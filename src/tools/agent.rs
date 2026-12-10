@@ -65,6 +65,7 @@ use tracing::Instrument;
 use crate::auth::{AuthCredentials, AuthResolver};
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::redact;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
@@ -430,7 +431,12 @@ impl AgentSession {
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .build()
-            .map_err(|e| ToolError::Http(format!("failed to build HTTP client: {}", e)))?;
+            .map_err(|e| {
+                ToolError::Http(format!(
+                    "failed to build HTTP client: {}",
+                    crate::redact::reqwest_error(&e)
+                ))
+            })?;
 
         let messages = vec![serde_json::json!({
             "role": "user",
@@ -660,7 +666,7 @@ impl AgentSession {
             (None, RemoteProtocol::Noetl) => serde_json::json!({ "prompt": self.config.prompt }),
             (None, RemoteProtocol::A2a) => serde_json::json!(self.config.prompt),
         };
-        let span = tracing::info_span!("tool.dispatch.agent", framework = "remote", endpoint = %agent.spec().endpoint);
+        let span = tracing::info_span!("tool.dispatch.agent", framework = "remote", endpoint = %redact::redact_url(&agent.spec().endpoint));
         let outcome = agent.call(input).instrument(span).await?;
         if !outcome.ok() {
             return Err(ToolError::ExecutionFailed(format!(
@@ -732,12 +738,19 @@ impl AgentSession {
                 .json(&self.request_body())
                 .send()
                 .await
-                .map_err(|e| ToolError::Http(format!("agent request failed: {}", e)))?;
+                .map_err(|e| {
+                    ToolError::Http(format!(
+                        "agent request failed: {}",
+                        redact::reqwest_error(&e)
+                    ))
+                })?;
             let status = response.status();
-            let text = response
-                .text()
-                .await
-                .map_err(|e| ToolError::Http(format!("agent response unreadable: {}", e)))?;
+            let text = response.text().await.map_err(|e| {
+                ToolError::Http(format!(
+                    "agent response unreadable: {}",
+                    redact::reqwest_error(&e)
+                ))
+            })?;
             Ok::<_, ToolError>((status, text))
         }
         .instrument(span)

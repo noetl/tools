@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::redact;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
@@ -341,10 +342,18 @@ impl SnowflakeTool {
             .json(&login_body)
             .send()
             .await
-            .map_err(|e| ToolError::Http(format!("Snowflake login request failed: {}", e)))?;
+            .map_err(|e| {
+                ToolError::Http(format!(
+                    "Snowflake login request failed: {}",
+                    redact::reqwest_error(&e)
+                ))
+            })?;
 
         let login_response: LoginResponse = response.json().await.map_err(|e| {
-            ToolError::Http(format!("Failed to parse Snowflake login response: {}", e))
+            ToolError::Http(format!(
+                "Failed to parse Snowflake login response: {}",
+                redact::reqwest_error(&e)
+            ))
         })?;
 
         if login_response.success != Some(true) {
@@ -468,7 +477,12 @@ impl SnowflakeTool {
             .json(&body)
             .send()
             .await
-            .map_err(|e| ToolError::Http(format!("Snowflake statement failed: {}", e)))?;
+            .map_err(|e| {
+                ToolError::Http(format!(
+                    "Snowflake statement failed: {}",
+                    redact::reqwest_error(&e)
+                ))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -479,10 +493,12 @@ impl SnowflakeTool {
             )));
         }
 
-        response
-            .json()
-            .await
-            .map_err(|e| ToolError::Http(format!("Failed to parse Snowflake response: {}", e)))
+        response.json().await.map_err(|e| {
+            ToolError::Http(format!(
+                "Failed to parse Snowflake response: {}",
+                redact::reqwest_error(&e)
+            ))
+        })
     }
 
     /// Parse Snowflake response into rows and columns.

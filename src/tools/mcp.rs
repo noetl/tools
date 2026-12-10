@@ -65,6 +65,7 @@ use std::time::Duration;
 use crate::auth::{AuthCredentials, AuthResolver};
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::redact;
 use crate::registry::AuthConfig;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
@@ -271,10 +272,13 @@ impl Tool for McpTool {
         let log_level = "debug";
         let _ = log_level; // level selection reserved for tracing macro expansions below
 
+        // Logs and the error payload show the endpoint without userinfo or
+        // query values (F5); the request itself uses `endpoint`.
+        let shown_endpoint = redact::redact_url(&endpoint);
         tracing::debug!(
             method = %method,
             server = %server,
-            endpoint = %endpoint,
+            endpoint = %shown_endpoint,
             execution_id = ctx.execution_id,
             "MCP tool dispatch"
         );
@@ -325,7 +329,7 @@ impl Tool for McpTool {
                 tracing::warn!(
                     method = %method,
                     server = %server,
-                    endpoint = %endpoint,
+                    endpoint = %shown_endpoint,
                     duration_ms,
                     error = %e,
                     execution_id = ctx.execution_id,
@@ -343,7 +347,7 @@ impl Tool for McpTool {
                 let mut payload = serde_json::json!({
                     "status": "error",
                     "server": server,
-                    "endpoint": endpoint,
+                    "endpoint": shown_endpoint,
                     "method": method,
                     "error": e.to_string(),
                     "text": e.to_string(),
@@ -375,22 +379,22 @@ async fn execute_mcp(
     // health check: simple GET, no JSON-RPC handshake
     if method == "health" {
         let health_url = resolve_health_url(endpoint);
-        tracing::debug!(url = %health_url, "MCP health probe");
+        tracing::debug!(url = %redact::redact_url(&health_url), "MCP health probe");
         let client = build_client(timeout)?;
         let response = client
             .get(&health_url)
             .headers(extra.clone())
             .send()
             .await
-            .map_err(|e| McpError::Http(e.to_string()))?;
+            .map_err(|e| McpError::Http(redact::reqwest_error(&e)))?;
         response
             .error_for_status_ref()
-            .map_err(|e| McpError::Http(e.to_string()))?;
+            .map_err(|e| McpError::Http(redact::reqwest_error(&e)))?;
         let text = response.text().await.unwrap_or_default();
         return Ok(serde_json::json!({
             "status": "ok",
             "server": server,
-            "endpoint": endpoint,
+            "endpoint": redact::redact_url(endpoint),
             "method": method,
             "healthy": true,
             "text": text,
@@ -471,7 +475,7 @@ async fn execute_mcp(
     Ok(serde_json::json!({
         "status": "ok",
         "server": server,
-        "endpoint": endpoint,
+        "endpoint": redact::redact_url(endpoint),
         "method": method,
         "tool": tool_name,
         "arguments": arguments,
@@ -540,7 +544,12 @@ fn build_client(timeout: Duration) -> Result<reqwest::Client, McpError> {
     reqwest::Client::builder()
         .timeout(timeout)
         .build()
-        .map_err(|e| McpError::Http(format!("Failed to build HTTP client: {e}")))
+        .map_err(|e| {
+            McpError::Http(format!(
+                "Failed to build HTTP client: {}",
+                redact::reqwest_error(&e)
+            ))
+        })
 }
 
 /// POST a JSON-RPC payload; parse and validate the response envelope.
@@ -570,11 +579,11 @@ async fn post_jsonrpc(
         .json(payload)
         .send()
         .await
-        .map_err(|e| McpError::Http(e.to_string()))?;
+        .map_err(|e| McpError::Http(redact::reqwest_error(&e)))?;
 
     response
         .error_for_status_ref()
-        .map_err(|e| McpError::Http(e.to_string()))?;
+        .map_err(|e| McpError::Http(redact::reqwest_error(&e)))?;
 
     // Capture session id before consuming the body.
     let returned_session = response
@@ -979,7 +988,7 @@ impl std::fmt::Debug for McpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Header values (credentials) are deliberately absent.
         f.debug_struct("McpClient")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &redact::redact_url(&self.endpoint))
             .field("headers", &header_names(&self.headers))
             .field("initialized", &self.initialized)
             .finish()
@@ -1187,6 +1196,24 @@ impl From<McpError> for ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F5: `McpClient`'s Debug must not print the endpoint's userinfo or
+    /// query values.
+    #[test]
+    fn mcp_client_debug_redacts_endpoint() {
+        let client = McpClient::new(
+            "https://user:URLSECRET@mcp.example.com/mcp?token=URLSECRET",
+            HeaderMap::new(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let shown = format!("{client:?}");
+        assert!(!shown.contains("URLSECRET"), "{shown}");
+        assert!(
+            shown.contains("https://REDACTED@mcp.example.com/mcp?REDACTED"),
+            "{shown}"
+        );
+    }
 
     // --- parse_mcp_envelope ---
 
