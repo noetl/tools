@@ -26,8 +26,8 @@
 //! |---------------|------------------------------|-------------------------------------|
 //! | *(not given)* | **never** (plaintext)        | -                                   |
 //! | `disable`     | never                        | -                                   |
-//! | `allow`       | treated as `prefer`          | none                                |
-//! | `prefer`      | if the server offers it      | none                                |
+//! | `allow`       | treated as `prefer`          | none (`sslrootcert` file ignored)   |
+//! | `prefer`      | if the server offers it      | none (`sslrootcert` file ignored)   |
 //! | `require`     | always                       | none (`verify-ca` if `sslrootcert` is a file) |
 //! | `verify-ca`   | always                       | chain to an `sslrootcert` file root, any hostname |
 //! | `verify-full` | always                       | chain + hostname (SAN)              |
@@ -41,6 +41,15 @@
 //! expressed with tokio-postgres, so it is treated as `prefer`, which connects
 //! in every case `allow` does.  As in tokio-postgres, `prefer` falls back to
 //! plaintext only when the server declines TLS, not after a failed handshake.
+//! `prefer` / `allow` never verify the server, even with an `sslrootcert`
+//! file (libpq would verify against it when the file exists); use `require`
+//! or stricter to have it checked.
+//!
+//! *Host name*: TLS needs a `host` name (for SNI and `verify-full`).
+//! For a `hostaddr`-only target the TLS handshake fails (there is no server
+//! name), so with any mode that ends up negotiating TLS give `host` as well
+//! (`hostaddr` then only picks the address to connect to).  Plaintext modes
+//! are unaffected.
 //!
 //! Rejected as configuration errors (as libpq does, or stricter):
 //!
@@ -89,7 +98,7 @@ pub(crate) type PgTls = MakeRustlsConnect;
 
 /// libpq `sslmode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SslMode {
+pub(crate) enum SslMode {
     Disable,
     Allow,
     Prefer,
@@ -100,7 +109,7 @@ pub enum SslMode {
 
 impl SslMode {
     /// Parse a libpq `sslmode` value (case-insensitive).
-    pub fn parse(value: &str) -> Result<Self, ToolError> {
+    pub(crate) fn parse(value: &str) -> Result<Self, ToolError> {
         match value.trim().to_ascii_lowercase().as_str() {
             "disable" => Ok(Self::Disable),
             "allow" => Ok(Self::Allow),
@@ -134,7 +143,7 @@ impl SslMode {
 /// values mean "not given", except that a blank `sslmode` taken from a
 /// connection string is rejected by [`ResolvedTls::resolve`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PgTlsOptions {
+pub(crate) struct PgTlsOptions {
     pub sslmode: Option<String>,
     pub sslrootcert: Option<String>,
     pub sslcert: Option<String>,
@@ -182,7 +191,8 @@ pub(crate) fn encode_component(s: &str) -> String {
 /// Build `postgresql://user[:password]@host:port/database` from components,
 /// percent-encoding each one.  An empty password is omitted.  `host` may be a
 /// comma-separated list (`h1,h2`): each host is encoded on its own and gets
-/// `port`, giving `h1:port,h2:port`.
+/// `port`, giving `h1:port,h2:port`.  A bracketed IPv6 host (`[::1]`) loses
+/// its brackets first, so it is encoded exactly like the bare `::1`.
 pub(crate) fn component_url(
     user: &str,
     password: &str,
@@ -197,7 +207,14 @@ pub(crate) fn component_url(
     };
     let hosts: Vec<String> = host
         .split(',')
-        .map(|h| format!("{}:{port}", encode_component(h.trim())))
+        .map(|h| {
+            let h = h.trim();
+            let h = h
+                .strip_prefix('[')
+                .and_then(|r| r.strip_suffix(']'))
+                .unwrap_or(h);
+            format!("{}:{port}", encode_component(h))
+        })
         .collect();
     format!(
         "postgresql://{creds}@{}/{}",
@@ -244,8 +261,7 @@ struct DsnWord {
 
 /// Tokenise a key=value DSN with tokio-postgres' rules (whitespace-separated,
 /// optional spaces around `=`, single-quoted values, backslash escapes).
-/// `None` when malformed: the string is then passed through untouched and
-/// tokio-postgres reports the error.
+/// `None` when malformed (rejected by [`split_ssl_params`]).
 fn dsn_words(s: &str) -> Option<Vec<DsnWord>> {
     let b: Vec<(usize, char)> = s.char_indices().collect();
     let at = |i: usize| b.get(i).map(|&(_, c)| c);
@@ -353,8 +369,12 @@ pub(crate) fn split_ssl_params(conn: &str) -> Result<(String, PgTlsOptions), Too
         }
         return Ok((out, opts));
     }
+    // No passthrough: TLS keys in an unparsable string must not be ignored,
+    // and the error must not echo the string (it may hold a password).
     let Some(words) = dsn_words(conn) else {
-        return Ok((conn.to_string(), opts));
+        return Err(ToolError::Configuration(
+            "malformed key=value connection string".to_string(),
+        ));
     };
     let mut kept = Vec::new();
     for w in &words {
@@ -506,6 +526,13 @@ impl ResolvedTls {
 
     /// Build the rustls connector (reads root / client-certificate files).
     pub(crate) fn connector(&self) -> Result<PgTls, ToolError> {
+        Ok(MakeRustlsConnect::new(self.client_config()?))
+    }
+
+    /// The rustls client config behind [`Self::connector`].  Offers ALPN
+    /// `postgresql` as libpq 17 does: required by PostgreSQL 17 servers for
+    /// `sslnegotiation=direct`, ignored by older servers.
+    fn client_config(&self) -> Result<ClientConfig, ToolError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -513,7 +540,7 @@ impl ResolvedTls {
         let builder = builder
             .dangerous()
             .with_custom_certificate_verifier(self.server_verifier(provider)?);
-        let config = match (&self.client_cert, self.mode) {
+        let mut config = match (&self.client_cert, self.mode) {
             (_, SslMode::Disable) | (None, _) => builder.with_no_client_auth(),
             (Some((cert, key)), _) => {
                 let certs = CertificateDer::pem_file_iter(cert)
@@ -531,7 +558,8 @@ impl ResolvedTls {
                 })?
             }
         };
-        Ok(MakeRustlsConnect::new(config))
+        config.alpn_protocols = vec![b"postgresql".to_vec()];
+        Ok(config)
     }
 }
 
@@ -1113,6 +1141,59 @@ mod tests {
             &[Host::Tcp("::1".into()), Host::Tcp("h2".into())]
         );
         assert_eq!(cfg.get_ports(), &[5432, 5432]);
+    }
+
+    #[test]
+    fn bracketed_ipv6_hosts_match_bare_ones() {
+        use tokio_postgres::config::Host;
+        let bare = component_url("u", "p", "::1, h2", 5432, "db");
+        assert_eq!(component_url("u", "p", "[::1], h2", 5432, "db"), bare);
+        let t = PgTarget::parse(&bare).unwrap();
+        assert_eq!(
+            t.config.get_hosts(),
+            &[Host::Tcp("::1".into()), Host::Tcp("h2".into())]
+        );
+        assert_eq!(t.config.get_ports(), &[5432, 5432]);
+        // Only one surrounding pair is stripped.
+        assert_eq!(
+            component_url("u", "", "[[::1]]", 5432, "db"),
+            "postgresql://u@%5B%3A%3A1%5D:5432/db"
+        );
+    }
+
+    #[test]
+    fn malformed_dsn_is_rejected_without_echoing_it() {
+        for conn in [
+            "host=h password=hunter2 dbname",
+            "host=h password='hunter2",
+            "host=h password=",
+        ] {
+            let e = split_ssl_params(conn).unwrap_err().to_string();
+            assert!(e.contains("malformed key=value connection string"), "{e}");
+            assert!(!e.contains("hunter2") && !e.contains("host=h"), "{e}");
+            assert!(PgTarget::parse(conn).is_err());
+        }
+    }
+
+    #[test]
+    fn client_config_offers_postgresql_alpn() {
+        for (mode, root) in [
+            ("disable", None),
+            ("prefer", None),
+            ("require", None),
+            ("verify-full", Some("system".to_string())),
+            ("verify-ca", Some(fixture("ca.pem"))),
+        ] {
+            let config = ResolvedTls::resolve(&opts(Some(mode), root.as_deref()))
+                .unwrap()
+                .client_config()
+                .unwrap();
+            assert_eq!(
+                config.alpn_protocols,
+                vec![b"postgresql".to_vec()],
+                "{mode}"
+            );
+        }
     }
 
     #[test]

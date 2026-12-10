@@ -220,6 +220,9 @@ struct PoolEntry {
 /// pools idle for longer than a TTL.  Times are passed in so tests can drive
 /// the clock.
 ///
+/// Expiry is lazy: idle pools are dropped when the cache is accessed (a pool
+/// lookup or [`PoolCache::len`]), not by a background sweep.
+///
 /// Evicted (and cleared) pools are only removed and dropped, never
 /// `close()`d: a task that already took a clone (e.g. waiting in
 /// `pool.get()`) finishes normally, and the pool's connections are released
@@ -285,6 +288,12 @@ impl PoolCache {
     fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// Number of pools still live at `now` (expired ones are evicted first).
+    fn len(&mut self, now: Instant) -> usize {
+        self.evict_idle(now);
+        self.entries.len()
+    }
 }
 
 /// PostgreSQL query execution tool.
@@ -309,7 +318,9 @@ impl PostgresTool {
 
     /// A tool whose pool cache keeps at most `max_pools` pools (least recently
     /// used evicted first; a value of 0 is treated as 1) and drops pools not
-    /// used for longer than `idle_ttl`.  Expiry is checked on each pool lookup.
+    /// used for longer than `idle_ttl`.  Expiry happens on access (each pool
+    /// lookup and [`Self::pool_count`]), not via a background sweep, so an
+    /// idle pool lingers until the tool is next used.
     /// Evicted pools are dropped from the cache, not closed: queries already
     /// holding one finish, and its connections go away with its last user.
     pub fn with_pool_cache(max_pools: usize, idle_ttl: Option<Duration>) -> Self {
@@ -328,9 +339,9 @@ impl PostgresTool {
         self.cache().clear();
     }
 
-    /// Number of cached pools.
+    /// Number of cached pools, after evicting any past their idle TTL.
     pub fn pool_count(&self) -> usize {
-        self.cache().entries.len()
+        self.cache().len(Instant::now())
     }
 
     fn cache(&self) -> MutexGuard<'_, PoolCache> {
@@ -1175,6 +1186,21 @@ mod tests {
         assert!(!p1.is_closed(), "expired pools are dropped, not closed");
         assert!(cache.get(&[2; 32], t0 + Duration::from_secs(40)).is_none());
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn pool_cache_len_evicts_expired_pools() {
+        let mut cache = PoolCache {
+            idle_ttl: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        cache.insert([1; 32], dummy_pool(), t0);
+        cache.insert([2; 32], dummy_pool(), t0 + Duration::from_secs(5));
+        assert_eq!(cache.len(t0 + Duration::from_secs(10)), 2);
+        assert_eq!(cache.len(t0 + Duration::from_secs(11)), 1);
+        assert!(!cache.entries.contains_key(&[1; 32]));
+        assert_eq!(cache.len(t0 + Duration::from_secs(16)), 0);
     }
 
     /// A pool dropped from the cache is not closed: `get()` still tries to
