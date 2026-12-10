@@ -2,21 +2,26 @@
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use deadpool_postgres::{Config, Pool, Runtime};
+use deadpool_postgres::{Manager, ManagerConfig, Pool, Runtime};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio_postgres::types::{FromSql, ToSql, Type};
-use tokio_postgres::NoTls;
 
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
+use crate::tools::postgres_tls::{append_ssl_params, component_url, PgTarget, PgTlsOptions};
 
 /// PostgreSQL tool configuration.
+///
+/// TLS: `sslmode` / `sslrootcert` / `sslcert` / `sslkey` follow libpq (see
+/// `postgres_tls`).  They may also be given as `connection_string` parameters;
+/// the fields here win.  With no `sslmode` anywhere the connection stays
+/// plaintext, as it always has.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresConfig {
     /// SQL to execute. Canonical v10 playbooks use `command:`; `query:`
@@ -55,6 +60,23 @@ pub struct PostgresConfig {
     /// Schema to set search_path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
+
+    /// libpq `sslmode`: disable | allow | prefer | require | verify-ca |
+    /// verify-full.  Unset = plaintext (the historical behaviour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sslmode: Option<String>,
+
+    /// PEM file of trusted roots (or `system`: bundled webpki + OS store).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sslrootcert: Option<String>,
+
+    /// PEM client certificate (with `sslkey`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sslcert: Option<String>,
+
+    /// PEM client private key (PKCS#1, PKCS#8 or SEC1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sslkey: Option<String>,
 
     /// Whether to return results as JSON objects (default: true).
     #[serde(default = "default_as_objects")]
@@ -182,47 +204,169 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
     statements
 }
 
+/// Pool-map key: SHA-256 of the normalized connection parameters, password
+/// and TLS options included ([`PgTarget::pool_key`]).  The map never holds a
+/// connection string or password.
+type PoolKey = [u8; 32];
+
+struct PoolEntry {
+    pool: Pool,
+    last_used: Instant,
+    /// Access counter value at the last use (LRU order).
+    seq: u64,
+}
+
+/// Connection pools by [`PoolKey`], optionally bounded (LRU) and expiring
+/// pools idle for longer than a TTL.  Times are passed in so tests can drive
+/// the clock.
+///
+/// Expiry is lazy: idle pools are dropped when the cache is accessed (a pool
+/// lookup or [`PoolCache::len`]), not by a background sweep.
+///
+/// Evicted (and cleared) pools are only removed and dropped, never
+/// `close()`d: a task that already took a clone (e.g. waiting in
+/// `pool.get()`) finishes normally, and the pool's connections are released
+/// when its last clone is dropped.
+#[derive(Default)]
+struct PoolCache {
+    entries: HashMap<PoolKey, PoolEntry>,
+    max_pools: Option<usize>,
+    idle_ttl: Option<Duration>,
+    seq: u64,
+}
+
+impl PoolCache {
+    fn evict_idle(&mut self, now: Instant) {
+        if let Some(ttl) = self.idle_ttl {
+            self.entries
+                .retain(|_, e| now.saturating_duration_since(e.last_used) <= ttl);
+        }
+    }
+
+    fn get(&mut self, key: &PoolKey, now: Instant) -> Option<Pool> {
+        self.evict_idle(now);
+        self.seq += 1;
+        let e = self.entries.get_mut(key)?;
+        e.last_used = now;
+        e.seq = self.seq;
+        Some(e.pool.clone())
+    }
+
+    /// Insert `pool` unless another task got there first (then `pool`, which
+    /// nobody else holds, is closed and the existing one returned).  Evicts
+    /// LRU pools past the cap.
+    fn insert(&mut self, key: PoolKey, pool: Pool, now: Instant) -> Pool {
+        if let Some(existing) = self.get(&key, now) {
+            pool.close();
+            return existing;
+        }
+        if let Some(max) = self.max_pools {
+            while self.entries.len() >= max.max(1) {
+                let Some(lru) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.seq)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                self.entries.remove(&lru);
+            }
+        }
+        self.seq += 1;
+        self.entries.insert(
+            key,
+            PoolEntry {
+                pool: pool.clone(),
+                last_used: now,
+                seq: self.seq,
+            },
+        );
+        pool
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Number of pools still live at `now` (expired ones are evicted first).
+    fn len(&mut self, now: Instant) -> usize {
+        self.evict_idle(now);
+        self.entries.len()
+    }
+}
+
 /// PostgreSQL query execution tool.
+///
+/// `Clone` is cheap and clones share the pool cache, so one tool can be handed
+/// to many tasks (it is `Send + Sync`).
+#[derive(Clone)]
 pub struct PostgresTool {
-    /// Connection pools keyed by connection string.
-    pools: Arc<RwLock<HashMap<String, Pool>>>,
-    template_engine: TemplateEngine,
+    pools: Arc<Mutex<PoolCache>>,
+    template_engine: Arc<TemplateEngine>,
 }
 
 impl PostgresTool {
-    /// Create a new PostgreSQL tool.
+    /// Create a new PostgreSQL tool.  The pool cache is unbounded and pools
+    /// never expire.
     pub fn new() -> Self {
         Self {
-            pools: Arc::new(RwLock::new(HashMap::new())),
-            template_engine: TemplateEngine::new(),
+            pools: Arc::default(),
+            template_engine: Arc::new(TemplateEngine::new()),
         }
+    }
+
+    /// A tool whose pool cache keeps at most `max_pools` pools (least recently
+    /// used evicted first; a value of 0 is treated as 1) and drops pools not
+    /// used for longer than `idle_ttl`.  Expiry happens on access (each pool
+    /// lookup and [`Self::pool_count`]), not via a background sweep, so an
+    /// idle pool lingers until the tool is next used.
+    /// Evicted pools are dropped from the cache, not closed: queries already
+    /// holding one finish, and its connections go away with its last user.
+    pub fn with_pool_cache(max_pools: usize, idle_ttl: Option<Duration>) -> Self {
+        let tool = Self::new();
+        {
+            let mut cache = tool.cache();
+            cache.max_pools = Some(max_pools);
+            cache.idle_ttl = idle_ttl;
+        }
+        tool
+    }
+
+    /// Forget every cached pool (dropped, not closed: queries in flight
+    /// finish; new queries create fresh pools, re-reading certificate files).
+    pub fn clear_pools(&self) {
+        self.cache().clear();
+    }
+
+    /// Number of cached pools, after evicting any past their idle TTL.
+    pub fn pool_count(&self) -> usize {
+        self.cache().len(Instant::now())
+    }
+
+    fn cache(&self) -> MutexGuard<'_, PoolCache> {
+        // No code path panics while holding the lock, but a poisoned cache is
+        // still usable.
+        self.pools.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Get or create a connection pool for the given connection string.
     async fn get_pool(&self, connection_string: &str) -> Result<Pool, ToolError> {
-        // Check if pool exists
-        {
-            let pools = self.pools.read().await;
-            if let Some(pool) = pools.get(connection_string) {
-                return Ok(pool.clone());
-            }
+        let target = PgTarget::parse(connection_string)?;
+        let key = target.pool_key();
+        if let Some(pool) = self.cache().get(&key, Instant::now()) {
+            return Ok(pool);
         }
 
-        // Create new pool
-        let mut config = Config::new();
-        config.url = Some(connection_string.to_string());
-
-        let pool = config
-            .create_pool(Some(Runtime::Tokio1), NoTls)
+        // Built outside the lock: the TLS connector may read certificate files.
+        let tls = target.tls.connector()?;
+        let manager = Manager::from_config(target.config, tls, ManagerConfig::default());
+        let pool = Pool::builder(manager)
+            .runtime(Runtime::Tokio1)
+            .build()
             .map_err(|e| ToolError::Database(format!("Failed to create pool: {}", e)))?;
 
-        // Store pool
-        {
-            let mut pools = self.pools.write().await;
-            pools.insert(connection_string.to_string(), pool.clone());
-        }
-
-        Ok(pool)
+        Ok(self.cache().insert(key, pool, Instant::now()))
     }
 
     /// Build connection string from config.
@@ -231,8 +375,14 @@ impl PostgresTool {
         config: &PostgresConfig,
         ctx: &ExecutionContext,
     ) -> Result<String, ToolError> {
+        let tls = PgTlsOptions {
+            sslmode: config.sslmode.clone(),
+            sslrootcert: config.sslrootcert.clone(),
+            sslcert: config.sslcert.clone(),
+            sslkey: config.sslkey.clone(),
+        };
         if let Some(ref conn_str) = config.connection_string {
-            return Ok(conn_str.clone());
+            return append_ssl_params(conn_str, &tls);
         }
 
         let host = config.host.as_deref().unwrap_or("localhost");
@@ -250,16 +400,9 @@ impl PostgresTool {
             String::new()
         };
 
-        let conn_str = if password.is_empty() {
-            format!("postgresql://{}@{}:{}/{}", user, host, port, database)
-        } else {
-            format!(
-                "postgresql://{}:{}@{}:{}/{}",
-                user, password, host, port, database
-            )
-        };
-
-        Ok(conn_str)
+        // Components are percent-encoded, so `@ / : ? #` in a password survive.
+        let conn_str = component_url(user, &password, host, port.into(), database);
+        append_ssl_params(&conn_str, &tls)
     }
 
     /// Execute a query and return results.
@@ -274,10 +417,14 @@ impl PostgresTool {
         let start = std::time::Instant::now();
 
         let pool = self.get_pool(connection_string).await?;
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| ToolError::Database(format!("Failed to get connection: {e}")))?;
+        let client = pool.get().await.map_err(|e| match e {
+            // Surface the cause (e.g. the TLS certificate error) from the
+            // source chain; none of it carries the connection string.
+            deadpool_postgres::PoolError::Backend(pg) => {
+                ToolError::Database(format_pg_error("Failed to get connection", &pg))
+            }
+            other => ToolError::Database(format!("Failed to get connection: {other}")),
+        })?;
 
         // Set search_path if schema specified
         if let Some(schema) = schema {
@@ -928,6 +1075,10 @@ mod tests {
             user: Some("testuser".to_string()),
             password: Some("testpass".to_string()),
             schema: None,
+            sslmode: None,
+            sslrootcert: None,
+            sslcert: None,
+            sslkey: None,
             as_objects: true,
         };
 
@@ -935,6 +1086,185 @@ mod tests {
         assert!(conn_str.contains("localhost"));
         assert!(conn_str.contains("testdb"));
         assert!(conn_str.contains("testuser"));
+    }
+
+    #[test]
+    fn test_build_connection_string_encodes_credentials_and_tls() {
+        let tool = PostgresTool::new();
+        let ctx = ExecutionContext::default();
+        let mut config: PostgresConfig = serde_json::from_value(serde_json::json!({
+            "query": "SELECT 1",
+            "host": "db.internal",
+            "user": "svc",
+            "password": "p@ss/w:rd?#",
+            "database": "app",
+            "sslmode": "verify-full",
+            "sslrootcert": "/etc/ca.pem"
+        }))
+        .unwrap();
+        let conn_str = tool.build_connection_string(&config, &ctx).unwrap();
+        let target = PgTarget::parse(&conn_str).unwrap();
+        assert_eq!(target.config.get_password(), Some(&b"p@ss/w:rd?#"[..]));
+        assert_eq!(target.config.get_user(), Some("svc"));
+        assert_eq!(target.config.get_dbname(), Some("app"));
+        assert_eq!(target.config.get_ports(), &[5432]);
+        assert_eq!(
+            target.config.get_ssl_mode(),
+            tokio_postgres::config::SslMode::Require
+        );
+
+        // Explicit fields override the connection string's own sslmode.
+        config.connection_string =
+            Some("postgresql://u:p@h/db?sslmode=disable&application_name=x".to_string());
+        let target =
+            PgTarget::parse(&tool.build_connection_string(&config, &ctx).unwrap()).unwrap();
+        assert_eq!(
+            target.config.get_ssl_mode(),
+            tokio_postgres::config::SslMode::Require
+        );
+        assert_eq!(target.config.get_application_name(), Some("x"));
+
+        // No sslmode anywhere: plaintext, as before.
+        config.sslmode = None;
+        config.sslrootcert = None;
+        config.connection_string = Some("postgresql://u:p@h/db".to_string());
+        let target =
+            PgTarget::parse(&tool.build_connection_string(&config, &ctx).unwrap()).unwrap();
+        assert_eq!(
+            target.config.get_ssl_mode(),
+            tokio_postgres::config::SslMode::Disable
+        );
+    }
+
+    fn dummy_pool() -> Pool {
+        let cfg: tokio_postgres::Config = "host=127.0.0.1 port=1 user=u".parse().unwrap();
+        let manager = Manager::from_config(cfg, tokio_postgres::NoTls, ManagerConfig::default());
+        Pool::builder(manager).build().unwrap()
+    }
+
+    #[test]
+    fn pool_cache_evicts_least_recently_used() {
+        let mut cache = PoolCache {
+            max_pools: Some(2),
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let p1 = cache.insert([1; 32], dummy_pool(), t);
+        let p2 = cache.insert([2; 32], dummy_pool(), t);
+        // Touch 1, so 2 is the least recently used.
+        assert!(cache.get(&[1; 32], t).is_some());
+        cache.insert([3; 32], dummy_pool(), t);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.entries.contains_key(&[1; 32]));
+        assert!(!cache.entries.contains_key(&[2; 32]));
+        // Evicted, not closed: a task still holding it keeps working.
+        assert!(!p2.is_closed());
+        assert_eq!(p2.status().max_size, p1.status().max_size);
+        assert!(!p1.is_closed());
+
+        // A racing insert for a cached key returns the cached pool.
+        let dup = dummy_pool();
+        let got = cache.insert([1; 32], dup.clone(), t);
+        assert!(dup.is_closed());
+        assert!(!got.is_closed());
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn pool_cache_expires_idle_pools() {
+        let mut cache = PoolCache {
+            idle_ttl: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let p1 = cache.insert([1; 32], dummy_pool(), t0);
+        cache.insert([2; 32], dummy_pool(), t0 + Duration::from_secs(8));
+        assert!(cache.get(&[2; 32], t0 + Duration::from_secs(10)).is_some());
+        assert!(cache.entries.contains_key(&[1; 32]), "exactly at the TTL");
+        assert!(cache.get(&[2; 32], t0 + Duration::from_secs(15)).is_some());
+        assert!(!cache.entries.contains_key(&[1; 32]));
+        assert!(!p1.is_closed(), "expired pools are dropped, not closed");
+        assert!(cache.get(&[2; 32], t0 + Duration::from_secs(40)).is_none());
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn pool_cache_len_evicts_expired_pools() {
+        let mut cache = PoolCache {
+            idle_ttl: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        cache.insert([1; 32], dummy_pool(), t0);
+        cache.insert([2; 32], dummy_pool(), t0 + Duration::from_secs(5));
+        assert_eq!(cache.len(t0 + Duration::from_secs(10)), 2);
+        assert_eq!(cache.len(t0 + Duration::from_secs(11)), 1);
+        assert!(!cache.entries.contains_key(&[1; 32]));
+        assert_eq!(cache.len(t0 + Duration::from_secs(16)), 0);
+    }
+
+    /// A pool dropped from the cache is not closed: `get()` still tries to
+    /// connect (and fails only because nothing listens on port 1).
+    async fn assert_still_usable(pool: &Pool) {
+        assert!(!pool.is_closed());
+        let got = tokio::time::timeout(Duration::from_secs(30), pool.get())
+            .await
+            .expect("pool.get() timed out");
+        assert!(
+            matches!(got, Err(deadpool_postgres::PoolError::Backend(_))),
+            "{:?}",
+            got.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_cache_keys_by_digest_and_clears() {
+        fn assert_send_sync<T: Send + Sync + Clone + 'static>() {}
+        assert_send_sync::<PostgresTool>();
+
+        let tool = PostgresTool::new();
+        // Pools are lazy: no server needed.
+        let a = "postgresql://u:secret-a@127.0.0.1:1/db";
+        tool.get_pool(a).await.unwrap();
+        tool.get_pool(a).await.unwrap();
+        assert_eq!(tool.pool_count(), 1);
+        tool.get_pool("postgresql://u:secret-b@127.0.0.1:1/db")
+            .await
+            .unwrap();
+        tool.get_pool("postgresql://u:secret-a@127.0.0.1:1/db?sslmode=require")
+            .await
+            .unwrap();
+        assert_eq!(tool.pool_count(), 3);
+
+        // Clones share the cache.
+        let clone = tool.clone();
+        clone.get_pool(a).await.unwrap();
+        assert_eq!(clone.pool_count(), 3);
+
+        let held = tool.get_pool(a).await.unwrap();
+        tool.clear_pools();
+        assert_eq!(clone.pool_count(), 0);
+        assert_still_usable(&held).await;
+
+        let bounded = PostgresTool::with_pool_cache(1, Some(Duration::from_secs(60)));
+        let first = bounded.get_pool(a).await.unwrap();
+        bounded
+            .get_pool("postgresql://u:secret-b@127.0.0.1:1/db")
+            .await
+            .unwrap();
+        assert_eq!(bounded.pool_count(), 1);
+        assert_still_usable(&first).await;
+
+        // Invalid sslmode is a configuration error that names no secret.
+        let err = tool
+            .get_pool("postgresql://u:secret-a@127.0.0.1:1/db?sslmode=strict")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sslmode") && !err.contains("secret-a"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

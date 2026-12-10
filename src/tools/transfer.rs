@@ -353,17 +353,26 @@ fn snowflake_timestamp_to_rfc3339(s: &str) -> Option<String> {
 /// `connection` string, an injected `connection_string`, or the discrete
 /// host/port/user/password/database fields the credential resolver injects
 /// (`apply_postgres` in the worker).  Mirrors `PostgresTool`'s own
-/// connection-string shape.
+/// connection-string shape: components are percent-encoded, and `sslmode` /
+/// `sslrootcert` / `sslcert` / `sslkey` fields override the string's own
+/// (see `postgres_tls`).
 fn pg_connection_string(
     connection: Option<&String>,
     extra: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, ToolError> {
-    if let Some(conn) = connection {
-        return Ok(conn.clone());
-    }
+    use crate::tools::postgres_tls::{append_ssl_params, component_url, PgTlsOptions};
     let s = |k: &str| extra.get(k).and_then(|v| v.as_str());
-    if let Some(conn) = s("connection_string") {
-        return Ok(conn.to_string());
+    let tls = PgTlsOptions {
+        sslmode: s("sslmode").map(str::to_string),
+        sslrootcert: s("sslrootcert").map(str::to_string),
+        sslcert: s("sslcert").map(str::to_string),
+        sslkey: s("sslkey").map(str::to_string),
+    };
+    if let Some(conn) = connection
+        .map(String::as_str)
+        .or_else(|| s("connection_string"))
+    {
+        return append_ssl_params(conn, &tls);
     }
     let host = s("host").ok_or_else(|| {
         ToolError::Configuration(
@@ -380,13 +389,8 @@ fn pg_connection_string(
         .get("port")
         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
         .unwrap_or(5432);
-    let conn = match s("password") {
-        Some(pw) if !pw.is_empty() => {
-            format!("postgresql://{}:{}@{}:{}/{}", user, pw, host, port, database)
-        }
-        _ => format!("postgresql://{}@{}:{}/{}", user, host, port, database),
-    };
-    Ok(conn)
+    let conn = component_url(user, s("password").unwrap_or(""), host, port, database);
+    append_ssl_params(&conn, &tls)
 }
 
 /// Accept `"id"`, `"id, tenant"` or `["id", "tenant"]` for a column list.
@@ -1231,8 +1235,11 @@ fn result_columns(data: &serde_json::Value) -> Vec<String> {
 /// Column names of a Postgres query, from preparing (not running) it.  Empty
 /// when the query can't be described (connection error, multi-statement).
 async fn describe_pg_query(conn_str: &str, query: &str) -> Vec<String> {
-    let Ok((client, connection)) = tokio_postgres::connect(conn_str, tokio_postgres::NoTls).await
-    else {
+    use crate::tools::postgres_tls::PgTarget;
+    let Ok(target) = PgTarget::parse(conn_str) else {
+        return Vec::new();
+    };
+    let Ok((client, connection)) = target.connect().await else {
         return Vec::new();
     };
     let conn_task = tokio::spawn(connection);
@@ -1285,9 +1292,17 @@ async fn write_postgres(
     rows: &[Vec<serde_json::Value>],
     cells: CellKind,
 ) -> Result<(usize, usize), ToolError> {
-    let (mut client, connection) = tokio_postgres::connect(conn_str, tokio_postgres::NoTls)
-        .await
-        .map_err(|e| pg_error("Failed to connect to the Postgres target", &e))?;
+    use crate::tools::postgres_tls::{PgConnectError, PgTarget};
+    let (mut client, connection) =
+        PgTarget::parse(conn_str)?
+            .connect()
+            .await
+            .map_err(|e| match e {
+                PgConnectError::Config(e) => e,
+                PgConnectError::Postgres(e) => {
+                    pg_error("Failed to connect to the Postgres target", &e)
+                }
+            })?;
     let conn_task = tokio::spawn(async move {
         if let Err(e) = connection.await {
             tracing::warn!(error = %e, "transfer: Postgres target connection error");
@@ -2345,6 +2360,32 @@ mod tests {
 
         let conn = pg_connection_string(None, &extra).unwrap();
         assert_eq!(conn, "postgresql://noetl:secret@localhost:54321/demo");
+    }
+
+    #[test]
+    fn pg_connection_string_encodes_credentials_and_carries_tls() {
+        use crate::tools::postgres_tls::PgTarget;
+        let mut extra = serde_json::Map::new();
+        extra.insert("host".to_string(), serde_json::json!("localhost"));
+        extra.insert("user".to_string(), serde_json::json!("noetl"));
+        extra.insert("password".to_string(), serde_json::json!("p@ss/w:rd?#"));
+        extra.insert("database".to_string(), serde_json::json!("demo"));
+        extra.insert("sslmode".to_string(), serde_json::json!("verify-full"));
+        let target = PgTarget::parse(&pg_connection_string(None, &extra).unwrap()).unwrap();
+        assert_eq!(target.config.get_password(), Some(&b"p@ss/w:rd?#"[..]));
+        assert_eq!(target.config.get_dbname(), Some("demo"));
+        assert_eq!(
+            target.config.get_ssl_mode(),
+            tokio_postgres::config::SslMode::Require
+        );
+
+        // The alias's sslmode overrides a literal connection's own.
+        let conn = "postgresql://u:p@h:5432/d?sslmode=disable".to_string();
+        let target = PgTarget::parse(&pg_connection_string(Some(&conn), &extra).unwrap()).unwrap();
+        assert_eq!(
+            target.config.get_ssl_mode(),
+            tokio_postgres::config::SslMode::Require
+        );
     }
 
     #[test]
