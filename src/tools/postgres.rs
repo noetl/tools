@@ -535,28 +535,32 @@ impl PostgresTool {
             // description and so reports `affected_rows`.)
             //
             // `leading_select` is the old text sniff.  It only keeps two
-            // things stable for existing callers: the error prefix of a
-            // failed prepare ("Query failed" for SELECT/WITH, "Execute
-            // failed" otherwise), and the exact SELECT/WITH result shape.
+            // things stable for existing callers: the error prefix
+            // ("Query failed" for SELECT/WITH, "Execute failed" otherwise,
+            // whether prepare or execution fails), and the exact result
+            // shape of a SELECT/WITH that returns rows.  (A WITH ... DELETE
+            // without RETURNING or `SELECT ... INTO` has no row description
+            // and now reports `affected_rows`.)
             // Every other statement that returns rows also carries
             // `affected_rows` (= `row_count`, which is what Postgres reports
             // for RETURNING), so callers that read `affected_rows` after an
             // `INSERT ... RETURNING` keep working.
             let leading_select = is_leading_select(query);
-            let statement = client.prepare(query).await.map_err(|e| {
-                let label = if leading_select {
-                    "Query failed"
-                } else {
-                    "Execute failed"
-                };
-                ToolError::Database(format_pg_error(label, &e))
-            })?;
+            let label = if leading_select {
+                "Query failed"
+            } else {
+                "Execute failed"
+            };
+            let statement = client
+                .prepare(query)
+                .await
+                .map_err(|e| ToolError::Database(format_pg_error(label, &e)))?;
 
             let result = if !statement.columns().is_empty() {
                 let rows = client
                     .query(&statement, &param_refs)
                     .await
-                    .map_err(|e| ToolError::Database(format_pg_error("Query failed", &e)))?;
+                    .map_err(|e| ToolError::Database(format_pg_error(label, &e)))?;
                 let columns: Vec<String> = statement
                     .columns()
                     .iter()
@@ -565,7 +569,7 @@ impl PostgresTool {
                 let values: Vec<Vec<serde_json::Value>> = rows
                     .iter()
                     .map(|row| {
-                        (0..row.columns().len())
+                        (0..columns.len())
                             .map(|i| pg_value_to_json(row, i))
                             .collect()
                     })
@@ -580,7 +584,7 @@ impl PostgresTool {
                 let affected = client
                     .execute(&statement, &param_refs)
                     .await
-                    .map_err(|e| ToolError::Database(format_pg_error("Execute failed", &e)))?;
+                    .map_err(|e| ToolError::Database(format_pg_error(label, &e)))?;
 
                 serde_json::json!({
                     "affected_rows": affected
@@ -661,7 +665,7 @@ impl Tool for PostgresTool {
 /// SELECT/WITH result shape (see `execute_query`).
 fn is_leading_select(query: &str) -> bool {
     let q = query.trim_start();
-    let head: String = q.chars().take(6).collect::<String>().to_uppercase();
+    let head = q.chars().take(6).collect::<String>().to_uppercase();
     head.starts_with("SELECT") || head.starts_with("WITH")
 }
 

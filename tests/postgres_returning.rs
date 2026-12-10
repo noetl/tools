@@ -115,14 +115,14 @@ async fn statements_that_produce_rows_return_them() {
         // Plain UPDATE: affected rows.
         let r = run(&tool, &url, &format!("UPDATE {table} SET status = 'x'"), &[]).await;
         assert_eq!(r, json!({"affected_rows": 3}));
-        // A leading comment, VALUES, SHOW, TABLE: rows, whatever the prefix.
-        let r = run(&tool, &url, "-- a comment first\nSELECT 1 AS one", &[]).await;
-        assert_eq!(r["rows"], json!([{"one": 1}]));
         // SELECT/WITH keep their exact historical shape (no `affected_rows`).
         let r = run(&tool, &url, "SELECT 1 AS one", &[]).await;
         assert_eq!(r, json!({"columns": ["one"], "rows": [{"one": 1}], "row_count": 1}));
         let r = run(&tool, &url, &format!("SELECT id FROM {table} WHERE false"), &[]).await;
         assert_eq!(r, json!({"columns": [], "rows": [], "row_count": 0}));
+        // A leading comment, VALUES, SHOW, TABLE: rows, whatever the prefix.
+        let r = run(&tool, &url, "-- a comment first\nSELECT 1 AS one", &[]).await;
+        assert_eq!(r["rows"], json!([{"one": 1}]));
         let r = run(&tool, &url, "VALUES (1, 'a'), (2, 'b')", &[]).await;
         assert_eq!(r["row_count"], json!(2));
         assert_eq!(r["columns"], json!(["column1", "column2"]));
@@ -146,6 +146,20 @@ async fn statements_that_produce_rows_return_them() {
         // "Query failed" for SELECT, also when the prepare step fails.
         let e = tool
             .execute_query("INSERT INTO noetl_no_such_table VALUES (1)", &[], &url, None, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Execute failed"), "{e}");
+        // ... and when execution (not prepare) fails: a duplicate key on
+        // INSERT ... RETURNING.
+        let e = tool
+            .execute_query(
+                &format!("INSERT INTO {table} (id, status) VALUES ('AB-4', 'x') RETURNING id"),
+                &[],
+                &url,
+                None,
+                true,
+            )
             .await
             .unwrap_err()
             .to_string();
