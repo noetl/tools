@@ -389,19 +389,30 @@ pub(crate) fn split_ssl_params(conn: &str) -> Result<(String, PgTlsOptions), Too
 /// Append TLS parameters to a connection string so they override any already
 /// in it (see [`split_ssl_params`]: the later occurrence wins).
 ///
-/// A key=value string ending in an unpaired backslash is rejected: the
-/// backslash would escape the separating space and swallow the appended
-/// parameters into the last value, silently dropping e.g. `sslmode=require`.
+/// Fails closed (a `Configuration` error that does not echo the string) when
+/// the appended parameters would not survive parsing: a key=value string that
+/// is malformed on its own (e.g. a dangling `password=` would take the
+/// appended `sslmode='require'` as its value) or that ends in an unpaired
+/// backslash (which would escape the separating space).  As a final guard the
+/// result is split again and every appended value must read back unchanged.
 pub(crate) fn append_ssl_params(conn: &str, opts: &PgTlsOptions) -> Result<String, ToolError> {
+    if opts.pairs().iter().all(|(_, v)| v.is_none()) {
+        return Ok(conn.to_string());
+    }
     let url = url_prefix_len(conn);
-    let trailing_backslashes = conn.chars().rev().take_while(|&c| c == '\\').count();
-    if url.is_none()
-        && trailing_backslashes % 2 == 1
-        && opts.pairs().iter().any(|(_, v)| v.is_some())
-    {
-        return Err(ToolError::Configuration(
-            "key=value connection string ends with a backslash; quote the last value".to_string(),
-        ));
+    if url.is_none() {
+        let trailing_backslashes = conn.chars().rev().take_while(|&c| c == '\\').count();
+        if trailing_backslashes % 2 == 1 {
+            return Err(ToolError::Configuration(
+                "key=value connection string ends with a backslash; quote the last value"
+                    .to_string(),
+            ));
+        }
+        if dsn_words(conn).is_none() {
+            return Err(ToolError::Configuration(
+                "malformed key=value connection string".to_string(),
+            ));
+        }
     }
     let mut out = conn.to_string();
     let mut has_query = url.and_then(|p| url_query_start(conn, p)).is_some();
@@ -417,6 +428,14 @@ pub(crate) fn append_ssl_params(conn: &str, opts: &PgTlsOptions) -> Result<Strin
                 out.push(' ');
             }
             out.push_str(&format!("{key}='{escaped}'"));
+        }
+    }
+    let (_, back) = split_ssl_params(&out)?;
+    for ((key, want), (_, got)) in opts.pairs().iter().zip(back.pairs().iter()) {
+        if want.is_some() && want != got {
+            return Err(ToolError::Configuration(format!(
+                "connection string would drop the {key} parameter"
+            )));
         }
     }
     Ok(out)
@@ -1191,6 +1210,35 @@ mod tests {
         assert_eq!(o.sslmode.as_deref(), Some("require"));
         // Nothing to append: the string is left alone for tokio-postgres.
         assert!(append_ssl_params("host=h password=abc\\", &PgTlsOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn dangling_values_cannot_swallow_appended_tls_params() {
+        let req = opts(Some("require"), None);
+        for conn in [
+            "host=h password=",
+            "host=h application_name = ",
+            "host=h dbname",
+            "host=h password='abc",
+        ] {
+            let e = append_ssl_params(conn, &req).unwrap_err().to_string();
+            assert!(
+                e.contains("malformed key=value connection string"),
+                "{conn}: {e}"
+            );
+            assert!(!e.contains("host=h") && !e.contains("abc"), "{e}");
+        }
+        // Well-formed inputs keep every appended value.
+        let all = PgTlsOptions {
+            sslmode: Some("verify-full".into()),
+            sslrootcert: Some("/a b/ca'.pem".into()),
+            sslcert: Some("/c\\d.pem".into()),
+            sslkey: Some("/k&e=y#.pem".into()),
+        };
+        for conn in ["", "host=h password='x y'", "postgresql://u:p@h/db?x=1"] {
+            let out = append_ssl_params(conn, &all).unwrap();
+            assert_eq!(split_ssl_params(&out).unwrap().1, all, "{conn}");
+        }
     }
 
     #[test]
