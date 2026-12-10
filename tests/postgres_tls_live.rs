@@ -194,6 +194,55 @@ async fn disable_and_default_connect_in_plaintext() {
 
 #[tokio::test]
 #[ignore = "needs a TLS-only PostgreSQL (tests/fixtures/pg-tls/run-live.sh)"]
+async fn a_reused_pooled_connection_starts_with_a_clean_session() {
+    let e = env_or_skip!();
+    let conn = e.url(&e.host, "sslmode=require");
+    let tool = PostgresTool::new();
+    let row = |r: &noetl_tools::ToolResult| r.data.clone().unwrap()["rows"][0].clone();
+    let first = tool
+        .execute_query(
+            "SELECT pg_backend_pid() AS pid, current_setting('search_path') AS sp",
+            &[],
+            &conn,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let pid = row(&first)["pid"].clone();
+    let default_sp = row(&first)["sp"].clone();
+    // Leave session state behind: a setting (as `schema:` does), a temp
+    // table and an open transaction.
+    let _ = tool
+        .execute_query(
+            "SET search_path TO pg_catalog; CREATE TEMP TABLE leak(x int); BEGIN",
+            &[],
+            &conn,
+            None,
+            false,
+        )
+        .await;
+    let next = tool
+        .execute_query(
+            "SELECT pg_backend_pid() AS pid, current_setting('search_path') AS sp, \
+             to_regclass('pg_temp.leak') IS NULL AS no_temp, \
+             now() = statement_timestamp() AS no_open_tx",
+            &[],
+            &conn,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let r = row(&next);
+    assert_eq!(r["pid"], pid, "the pooled connection was not reused");
+    assert_eq!(r["sp"], default_sp, "search_path leaked");
+    assert_eq!(r["no_temp"], json!(true), "temp table leaked");
+    assert_eq!(r["no_open_tx"], json!(true), "transaction leaked");
+}
+
+#[tokio::test]
+#[ignore = "needs a TLS-only PostgreSQL (tests/fixtures/pg-tls/run-live.sh)"]
 async fn tool_config_fields_and_key_value_dsn() {
     let e = env_or_skip!();
     let ctx = ExecutionContext::default();

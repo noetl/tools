@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use deadpool_postgres::{Manager, ManagerConfig, Pool, Runtime};
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -296,6 +296,27 @@ impl PoolCache {
     }
 }
 
+/// Runs on a pooled connection before it is handed out again, so no session
+/// state leaks from one query (or step, or run) to the next: an open or
+/// aborted transaction is rolled back, then everything deadpool's `Clean`
+/// method resets (settings such as `search_path` from `schema:`, role,
+/// prepared cursors, LISTEN, advisory locks, temp tables, sequences).  If it
+/// fails the connection is discarded and a fresh one is opened.
+const RECYCLE_SQL: &str = "ROLLBACK; \
+    CLOSE ALL; \
+    SET SESSION AUTHORIZATION DEFAULT; \
+    RESET ALL; \
+    UNLISTEN *; \
+    SELECT pg_advisory_unlock_all(); \
+    DISCARD TEMP; \
+    DISCARD SEQUENCES;";
+
+fn pool_manager_config() -> ManagerConfig {
+    ManagerConfig {
+        recycling_method: RecyclingMethod::Custom(RECYCLE_SQL.to_string()),
+    }
+}
+
 /// PostgreSQL query execution tool.
 ///
 /// `Clone` is cheap and clones share the pool cache, so one tool can be handed
@@ -360,7 +381,7 @@ impl PostgresTool {
 
         // Built outside the lock: the TLS connector may read certificate files.
         let tls = target.tls.connector()?;
-        let manager = Manager::from_config(target.config, tls, ManagerConfig::default());
+        let manager = Manager::from_config(target.config, tls, pool_manager_config());
         let pool = Pool::builder(manager)
             .runtime(Runtime::Tokio1)
             .build()
