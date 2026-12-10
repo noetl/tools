@@ -296,25 +296,32 @@ impl PoolCache {
     }
 }
 
-/// Runs on a pooled connection before it is handed out again, so no session
-/// state leaks from one query (or step, or run) to the next: an open or
-/// aborted transaction is rolled back, then everything deadpool's `Clean`
-/// method resets (settings such as `search_path` from `schema:`, role,
-/// prepared cursors, LISTEN, advisory locks, temp tables, sequences).  If it
-/// fails the connection is discarded and a fresh one is opened.
-const RECYCLE_SQL: &str = "ROLLBACK; \
-    CLOSE ALL; \
-    SET SESSION AUTHORIZATION DEFAULT; \
-    RESET ALL; \
-    UNLISTEN *; \
-    SELECT pg_advisory_unlock_all(); \
-    DISCARD TEMP; \
-    DISCARD SEQUENCES;";
-
+/// Pools recycle with deadpool's `Clean` method: before a pooled connection
+/// is handed out again it runs `CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT;
+/// RESET ALL; UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP;
+/// DISCARD SEQUENCES`, so settings (e.g. `search_path` from `schema:`), role,
+/// open cursors, LISTEN, advisory locks and temp tables never leak from one
+/// query (or step, or run) to the next.  A connection that may still be inside
+/// a transaction (the query failed, or it contains `BEGIN` / `START
+/// TRANSACTION`) is not returned to the pool at all; see `execute_query`.
 fn pool_manager_config() -> ManagerConfig {
     ManagerConfig {
-        recycling_method: RecyclingMethod::Custom(RECYCLE_SQL.to_string()),
+        recycling_method: RecyclingMethod::Clean,
     }
+}
+
+/// Whether `query` may leave the session inside a transaction block.
+fn may_open_transaction(query: &str) -> bool {
+    split_sql_statements(query).iter().any(|stmt| {
+        let mut words = stmt.split_whitespace();
+        match words.next().map(str::to_ascii_uppercase).as_deref() {
+            Some("BEGIN") => true,
+            Some("START") => words
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("TRANSACTION")),
+            _ => false,
+        }
+    })
 }
 
 /// PostgreSQL query execution tool.
@@ -447,111 +454,122 @@ impl PostgresTool {
             other => ToolError::Database(format!("Failed to get connection: {other}")),
         })?;
 
-        // Set search_path if schema specified
-        if let Some(schema) = schema {
-            client
-                .execute(&format!("SET search_path TO {}", schema), &[])
-                .await
-                .map_err(|e| ToolError::Database(format!("Failed to set schema: {}", e)))?;
-        }
-
-        // Convert params
-        let pg_params: Vec<Box<dyn ToSql + Sync + Send>> =
-            params.iter().map(|v| json_to_pg_param(v)).collect();
-
-        let param_refs: Vec<&(dyn ToSql + Sync)> = pg_params
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-
-        // Multi-statement support (canonical v10: `CREATE …; INSERT …; SELECT …`
-        // in a single `command:`). The extended protocol used by query()/execute()
-        // rejects multiple statements ("cannot insert multiple commands into a
-        // prepared statement"), so run every statement except the final one via
-        // the simple protocol (batch_execute) and let the existing single-statement
-        // path handle the last one (which may be a SELECT that returns rows).
-        // Bound parameters can't ride the simple protocol, so this only fires when
-        // there are none — multi-statement fixtures inline their values.
-        let statements = if params.is_empty() {
-            split_sql_statements(query)
-        } else {
-            vec![query.to_string()]
-        };
-        let effective_query: String = if statements.len() > 1 {
-            let (last, leading) = statements.split_last().unwrap();
-            let leading_sql = format!("{};", leading.join(";\n"));
-            client
-                .batch_execute(&leading_sql)
-                .await
-                .map_err(|e| ToolError::Database(format_pg_error("Batch execute failed", &e)))?;
-            last.clone()
-        } else {
-            query.to_string()
-        };
-        let query = effective_query.as_str();
-
-        // Check if it's a SELECT query
-        let is_select = query.trim().to_uppercase().starts_with("SELECT")
-            || query.trim().to_uppercase().starts_with("WITH");
-
-        let result = if is_select {
-            // Execute query with results
-            let rows = client
-                .query(query, &param_refs)
-                .await
-                .map_err(|e| ToolError::Database(format_pg_error("Query failed", &e)))?;
-
-            if rows.is_empty() {
-                serde_json::json!({
-                    "columns": [],
-                    "rows": [],
-                    "row_count": 0
-                })
-            } else {
-                // Get column names
-                let columns: Vec<String> = rows[0]
-                    .columns()
-                    .iter()
-                    .map(|c| c.name().to_string())
-                    .collect();
-
-                // Convert rows to JSON
-                let json_rows: Vec<serde_json::Value> = rows
-                    .iter()
-                    .map(|row| {
-                        if as_objects {
-                            let mut obj = serde_json::Map::new();
-                            for (i, col) in row.columns().iter().enumerate() {
-                                let value = pg_value_to_json(row, i);
-                                obj.insert(col.name().to_string(), value);
-                            }
-                            serde_json::Value::Object(obj)
-                        } else {
-                            let values: Vec<serde_json::Value> = (0..row.columns().len())
-                                .map(|i| pg_value_to_json(row, i))
-                                .collect();
-                            serde_json::Value::Array(values)
-                        }
-                    })
-                    .collect();
-
-                serde_json::json!({
-                    "columns": columns,
-                    "rows": json_rows,
-                    "row_count": json_rows.len()
-                })
+        let outcome = async {
+            // Set search_path if schema specified
+            if let Some(schema) = schema {
+                client
+                    .execute(&format!("SET search_path TO {}", schema), &[])
+                    .await
+                    .map_err(|e| ToolError::Database(format!("Failed to set schema: {}", e)))?;
             }
-        } else {
-            // Execute without results
-            let affected = client
-                .execute(query, &param_refs)
-                .await
-                .map_err(|e| ToolError::Database(format_pg_error("Execute failed", &e)))?;
 
-            serde_json::json!({
-                "affected_rows": affected
-            })
-        };
+            // Convert params
+            let pg_params: Vec<Box<dyn ToSql + Sync + Send>> =
+                params.iter().map(|v| json_to_pg_param(v)).collect();
+
+            let param_refs: Vec<&(dyn ToSql + Sync)> = pg_params
+                .iter()
+                .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+
+            // Multi-statement support (canonical v10: `CREATE …; INSERT …; SELECT …`
+            // in a single `command:`). The extended protocol used by query()/execute()
+            // rejects multiple statements ("cannot insert multiple commands into a
+            // prepared statement"), so run every statement except the final one via
+            // the simple protocol (batch_execute) and let the existing single-statement
+            // path handle the last one (which may be a SELECT that returns rows).
+            // Bound parameters can't ride the simple protocol, so this only fires when
+            // there are none — multi-statement fixtures inline their values.
+            let statements = if params.is_empty() {
+                split_sql_statements(query)
+            } else {
+                vec![query.to_string()]
+            };
+            let effective_query: String = if statements.len() > 1 {
+                let (last, leading) = statements.split_last().unwrap();
+                let leading_sql = format!("{};", leading.join(";\n"));
+                client.batch_execute(&leading_sql).await.map_err(|e| {
+                    ToolError::Database(format_pg_error("Batch execute failed", &e))
+                })?;
+                last.clone()
+            } else {
+                query.to_string()
+            };
+            let query = effective_query.as_str();
+
+            // Check if it's a SELECT query
+            let is_select = query.trim().to_uppercase().starts_with("SELECT")
+                || query.trim().to_uppercase().starts_with("WITH");
+
+            let result = if is_select {
+                // Execute query with results
+                let rows = client
+                    .query(query, &param_refs)
+                    .await
+                    .map_err(|e| ToolError::Database(format_pg_error("Query failed", &e)))?;
+
+                if rows.is_empty() {
+                    serde_json::json!({
+                        "columns": [],
+                        "rows": [],
+                        "row_count": 0
+                    })
+                } else {
+                    // Get column names
+                    let columns: Vec<String> = rows[0]
+                        .columns()
+                        .iter()
+                        .map(|c| c.name().to_string())
+                        .collect();
+
+                    // Convert rows to JSON
+                    let json_rows: Vec<serde_json::Value> = rows
+                        .iter()
+                        .map(|row| {
+                            if as_objects {
+                                let mut obj = serde_json::Map::new();
+                                for (i, col) in row.columns().iter().enumerate() {
+                                    let value = pg_value_to_json(row, i);
+                                    obj.insert(col.name().to_string(), value);
+                                }
+                                serde_json::Value::Object(obj)
+                            } else {
+                                let values: Vec<serde_json::Value> = (0..row.columns().len())
+                                    .map(|i| pg_value_to_json(row, i))
+                                    .collect();
+                                serde_json::Value::Array(values)
+                            }
+                        })
+                        .collect();
+
+                    serde_json::json!({
+                        "columns": columns,
+                        "rows": json_rows,
+                        "row_count": json_rows.len()
+                    })
+                }
+            } else {
+                // Execute without results
+                let affected = client
+                    .execute(query, &param_refs)
+                    .await
+                    .map_err(|e| ToolError::Database(format_pg_error("Execute failed", &e)))?;
+
+                serde_json::json!({
+                    "affected_rows": affected
+                })
+            };
+            Ok::<_, ToolError>(result)
+        }
+        .await;
+
+        // A failed query may have left the session in an (aborted)
+        // transaction, and an explicit BEGIN may still be open: never hand
+        // such a connection to the next user; drop it (closing it) instead.
+        if outcome.is_err() || may_open_transaction(query) {
+            drop(deadpool_postgres::Object::take(client));
+        }
+        let result = outcome?;
 
         let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -1207,6 +1225,26 @@ mod tests {
         assert!(!p1.is_closed(), "expired pools are dropped, not closed");
         assert!(cache.get(&[2; 32], t0 + Duration::from_secs(40)).is_none());
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn transaction_openers_are_detected() {
+        for q in [
+            "BEGIN",
+            "begin; insert into t values (1)",
+            "SELECT 1; START TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "  Begin Work",
+        ] {
+            assert!(may_open_transaction(q), "{q}");
+        }
+        for q in [
+            "SELECT 'BEGIN'",
+            "INSERT INTO beginnings VALUES (1)",
+            "START_REPLICATION",
+            "DO $$ BEGIN PERFORM 1; END $$",
+        ] {
+            assert!(!may_open_transaction(q), "{q}");
+        }
     }
 
     #[test]

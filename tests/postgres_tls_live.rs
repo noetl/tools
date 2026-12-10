@@ -192,42 +192,40 @@ async fn disable_and_default_connect_in_plaintext() {
     }
 }
 
+const PID_SP: &str = "SELECT pg_backend_pid() AS pid, current_setting('search_path') AS sp";
+
+fn first_row(r: &noetl_tools::ToolResult) -> serde_json::Value {
+    r.data.clone().unwrap()["rows"][0].clone()
+}
+
 #[tokio::test]
 #[ignore = "needs a TLS-only PostgreSQL (tests/fixtures/pg-tls/run-live.sh)"]
 async fn a_reused_pooled_connection_starts_with_a_clean_session() {
     let e = env_or_skip!();
     let conn = e.url(&e.host, "sslmode=require");
     let tool = PostgresTool::new();
-    let row = |r: &noetl_tools::ToolResult| r.data.clone().unwrap()["rows"][0].clone();
     let first = tool
-        .execute_query(
-            "SELECT pg_backend_pid() AS pid, current_setting('search_path') AS sp",
-            &[],
-            &conn,
-            None,
-            true,
-        )
+        .execute_query(PID_SP, &[], &conn, None, true)
         .await
         .unwrap();
-    let pid = row(&first)["pid"].clone();
-    let default_sp = row(&first)["sp"].clone();
-    // Leave session state behind: a setting (as `schema:` does), a temp
-    // table and an open transaction (whose table the same session would
-    // still see if the transaction were not rolled back).
-    let _ = tool
-        .execute_query(
-            "SET search_path TO pg_catalog; CREATE TEMP TABLE leak(x int); BEGIN; CREATE TABLE public.leak_tx(x int)",
-            &[],
-            &conn,
-            None,
-            false,
-        )
-        .await;
+    let (pid, default_sp) = (
+        first_row(&first)["pid"].clone(),
+        first_row(&first)["sp"].clone(),
+    );
+    // Leave session state behind: a setting (as `schema:` does) and a temp table.
+    tool.execute_query(
+        "SET search_path TO pg_catalog; CREATE TEMP TABLE leak(x int)",
+        &[],
+        &conn,
+        None,
+        false,
+    )
+    .await
+    .expect("setup must leave state behind");
     let next = tool
         .execute_query(
             "SELECT pg_backend_pid() AS pid, current_setting('search_path') AS sp, \
-             to_regclass('pg_temp.leak') IS NULL AS no_temp, \
-             to_regclass('public.leak_tx') IS NULL AS no_open_tx",
+             to_regclass('pg_temp.leak') IS NULL AS no_temp",
             &[],
             &conn,
             None,
@@ -235,11 +233,63 @@ async fn a_reused_pooled_connection_starts_with_a_clean_session() {
         )
         .await
         .unwrap();
-    let r = row(&next);
+    let r = first_row(&next);
     assert_eq!(r["pid"], pid, "the pooled connection was not reused");
     assert_eq!(r["sp"], default_sp, "search_path leaked");
     assert_eq!(r["no_temp"], json!(true), "temp table leaked");
-    assert_eq!(r["no_open_tx"], json!(true), "transaction leaked");
+}
+
+#[tokio::test]
+#[ignore = "needs a TLS-only PostgreSQL (tests/fixtures/pg-tls/run-live.sh)"]
+async fn open_or_aborted_transactions_never_reach_the_next_query() {
+    let e = env_or_skip!();
+    let conn = e.url(&e.host, "sslmode=require");
+    let tool = PostgresTool::new();
+    // An open transaction holding an uncommitted table: the same session
+    // would still see the table, a fresh one must not.
+    tool.execute_query(
+        "BEGIN; CREATE TABLE public.leak_tx(x int)",
+        &[],
+        &conn,
+        None,
+        false,
+    )
+    .await
+    .expect("setup must leave a transaction open");
+    let r = tool
+        .execute_query(
+            "SELECT to_regclass('public.leak_tx') IS NULL AS no_open_tx",
+            &[],
+            &conn,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first_row(&r)["no_open_tx"],
+        json!(true),
+        "transaction leaked"
+    );
+
+    // An aborted transaction: the next query must still work.
+    assert!(tool
+        .execute_query("BEGIN; SELECT 1/0", &[], &conn, None, false)
+        .await
+        .is_err());
+    assert!(tool
+        .execute_query(PID_SP, &[], &conn, None, true)
+        .await
+        .is_ok());
+    // A failing statement outside an explicit transaction is discarded too.
+    assert!(tool
+        .execute_query("SELECT 1/0", &[], &conn, None, true)
+        .await
+        .is_err());
+    assert!(tool
+        .execute_query(PID_SP, &[], &conn, None, true)
+        .await
+        .is_ok());
 }
 
 #[tokio::test]
