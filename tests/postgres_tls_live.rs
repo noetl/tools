@@ -212,10 +212,11 @@ async fn a_reused_pooled_connection_starts_with_a_clean_session() {
     let pid = row(&first)["pid"].clone();
     let default_sp = row(&first)["sp"].clone();
     // Leave session state behind: a setting (as `schema:` does), a temp
-    // table and an open transaction.
+    // table and an open transaction (whose table the same session would
+    // still see if the transaction were not rolled back).
     let _ = tool
         .execute_query(
-            "SET search_path TO pg_catalog; CREATE TEMP TABLE leak(x int); BEGIN",
+            "SET search_path TO pg_catalog; CREATE TEMP TABLE leak(x int); BEGIN; CREATE TABLE public.leak_tx(x int)",
             &[],
             &conn,
             None,
@@ -226,7 +227,7 @@ async fn a_reused_pooled_connection_starts_with_a_clean_session() {
         .execute_query(
             "SELECT pg_backend_pid() AS pid, current_setting('search_path') AS sp, \
              to_regclass('pg_temp.leak') IS NULL AS no_temp, \
-             now() = statement_timestamp() AS no_open_tx",
+             to_regclass('public.leak_tx') IS NULL AS no_open_tx",
             &[],
             &conn,
             None,
