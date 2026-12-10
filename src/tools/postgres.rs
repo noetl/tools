@@ -311,17 +311,40 @@ fn pool_manager_config() -> ManagerConfig {
 }
 
 /// Whether `query` may leave the session inside a transaction block.
+///
+/// Deliberately fail-safe: any `BEGIN` or `START TRANSACTION` word anywhere in
+/// the text counts, whatever comments, quoting or `DO` blocks surround it, so
+/// it never misses one.  A false positive only costs a reconnect (the
+/// connection is dropped instead of being returned to the pool), as does any
+/// `BEGIN … COMMIT` command.
 fn may_open_transaction(query: &str) -> bool {
-    split_sql_statements(query).iter().any(|stmt| {
-        let mut words = stmt.split_whitespace();
-        match words.next().map(str::to_ascii_uppercase).as_deref() {
-            Some("BEGIN") => true,
-            Some("START") => words
-                .next()
-                .is_some_and(|w| w.eq_ignore_ascii_case("TRANSACTION")),
-            _ => false,
-        }
+    let words: Vec<String> = query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        w == "BEGIN" || (w == "START" && words.get(i + 1).is_some_and(|n| n == "TRANSACTION"))
     })
+}
+
+/// A pooled connection that goes back to the pool only when `reuse` was set
+/// (the query finished and cannot have left a transaction open).  Otherwise,
+/// including when the caller cancels the query future, it is taken out of
+/// the pool and dropped, which closes it.
+struct PooledConn {
+    client: Option<deadpool_postgres::Object>,
+    reuse: bool,
+}
+
+impl Drop for PooledConn {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            if !self.reuse {
+                drop(deadpool_postgres::Object::take(client));
+            }
+        }
+    }
 }
 
 /// PostgreSQL query execution tool.
@@ -453,6 +476,11 @@ impl PostgresTool {
             }
             other => ToolError::Database(format!("Failed to get connection: {other}")),
         })?;
+        let mut conn = PooledConn {
+            client: Some(client),
+            reuse: false,
+        };
+        let client = conn.client.as_ref().expect("set above");
 
         let outcome = async {
             // Set search_path if schema specified
@@ -565,10 +593,9 @@ impl PostgresTool {
 
         // A failed query may have left the session in an (aborted)
         // transaction, and an explicit BEGIN may still be open: never hand
-        // such a connection to the next user; drop it (closing it) instead.
-        if outcome.is_err() || may_open_transaction(query) {
-            drop(deadpool_postgres::Object::take(client));
-        }
+        // such a connection to the next user (`PooledConn` drops it instead).
+        conn.reuse = outcome.is_ok() && !may_open_transaction(query);
+        drop(conn);
         let result = outcome?;
 
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -1234,14 +1261,23 @@ mod tests {
             "begin; insert into t values (1)",
             "SELECT 1; START TRANSACTION ISOLATION LEVEL SERIALIZABLE",
             "  Begin Work",
+            "-- load batch\nBEGIN; INSERT INTO t VALUES (1)",
+            "/* c */ BEGIN",
+            "/* a /* b */ */ begin",
+            "SELECT 1; -- c\nSTART TRANSACTION",
+            "SELECT 1 AS \"it's\"; BEGIN",
+            "SELECT E'a\\'b'; BEGIN",
+            // Fail-safe false positives (cost: a reconnect).
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "SELECT 'BEGIN'",
         ] {
             assert!(may_open_transaction(q), "{q}");
         }
         for q in [
-            "SELECT 'BEGIN'",
             "INSERT INTO beginnings VALUES (1)",
             "START_REPLICATION",
-            "DO $$ BEGIN PERFORM 1; END $$",
+            "SELECT begin_date FROM t",
+            "COMMIT",
         ] {
             assert!(!may_open_transaction(q), "{q}");
         }

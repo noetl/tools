@@ -272,6 +272,32 @@ async fn open_or_aborted_transactions_never_reach_the_next_query() {
         "transaction leaked"
     );
 
+    // The same with a comment before BEGIN.
+    tool.execute_query(
+        "-- load batch\nBEGIN; CREATE TABLE public.leak_tx2(x int)",
+        &[],
+        &conn,
+        None,
+        false,
+    )
+    .await
+    .expect("setup must leave a transaction open");
+    let r = tool
+        .execute_query(
+            "SELECT to_regclass('public.leak_tx2') IS NULL AS no_open_tx",
+            &[],
+            &conn,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first_row(&r)["no_open_tx"],
+        json!(true),
+        "commented transaction leaked"
+    );
+
     // An aborted transaction: the next query must still work.
     assert!(tool
         .execute_query("BEGIN; SELECT 1/0", &[], &conn, None, false)
