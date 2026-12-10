@@ -7,7 +7,8 @@
 #   cargo test --test postgres_tls_live -- --include-ignored
 # The container and the generated keys are removed on exit.
 #
-# Requires docker or podman (override with DOCKER=...), openssl and cargo.  Optional:
+# Requires a container engine (docker or podman; override with DOCKER=...),
+# openssl and cargo.  Optional:
 #   PG_TLS_PORT (default 55432)   host port to publish
 set -euo pipefail
 
@@ -42,6 +43,8 @@ hostssl all  all  ::/0          scram-sha-256'
 # wrapper writes them out owned by postgres (the server refuses a key it does
 # not own with mode 0600).  Absolute paths, because the entrypoint's temporary
 # init server runs with the same settings.
+# Passing the server key and password with -e makes them visible in `ps` and
+# `inspect`; that is deliberate: both are throwaway values made for this run.
 tls=/var/lib/postgresql/tls
 "$docker" run -d --name "$name" \
   -e POSTGRES_USER=noetl \

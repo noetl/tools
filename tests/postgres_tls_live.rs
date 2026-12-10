@@ -10,7 +10,8 @@
 //!                                certificate does NOT cover (e.g. 127.0.0.1)
 //! ```
 //!
-//! `tests/fixtures/pg-tls/run-live.sh` sets all of this up with docker and runs
+//! `tests/fixtures/pg-tls/run-live.sh` sets all of this up with a container
+//! engine (docker or podman) and runs
 //! `cargo test --test postgres_tls_live -- --include-ignored`.  Without the
 //! variables every test prints a note and passes.
 

@@ -174,10 +174,10 @@ tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chron
 tokio-postgres-rustls = { version = "0.14", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
+rustls-native-certs = "0.8"
 # Percent-encode credentials when a Postgres URL is built from components
 # (already in the graph via tokio-postgres).
 percent-encoding = "2"
-rustls-native-certs = "0.8"
 
 # Kubernetes (for script tool)
 kube = { version = "0.98", features = ["runtime", "client", "derive"] }

@@ -15,6 +15,10 @@
 //! Explicit config fields override the connection string.  The four keys are
 //! stripped from the string before it reaches tokio-postgres (whose own parser
 //! rejects `verify-ca` / `verify-full` and does not know `sslrootcert` & co.).
+//! In `transfer` the alias-injected fields count as explicit: they override a
+//! literal `connection` string's own TLS keys, even when that makes the
+//! connection less strict (e.g. an alias `sslmode=require` replaces the
+//! string's `verify-full`).
 //!
 //! # `sslmode` semantics
 //!
@@ -25,7 +29,7 @@
 //! | `allow`       | treated as `prefer`          | none                                |
 //! | `prefer`      | if the server offers it      | none                                |
 //! | `require`     | always                       | none (`verify-ca` if `sslrootcert` is a file) |
-//! | `verify-ca`   | always                       | chain to a trusted root, any hostname |
+//! | `verify-ca`   | always                       | chain to an `sslrootcert` file root, any hostname |
 //! | `verify-full` | always                       | chain + hostname (SAN)              |
 //!
 //! *Default*: when `sslmode` is given nowhere the connection stays plaintext,
@@ -38,16 +42,33 @@
 //! in every case `allow` does.  As in tokio-postgres, `prefer` falls back to
 //! plaintext only when the server declines TLS, not after a failed handshake.
 //!
-//! *Roots*: the PEM file named by `sslrootcert`; when it is absent or the
-//! literal `system`, the bundled webpki roots plus the OS native store.
+//! Rejected as configuration errors (as libpq does, or stricter):
+//!
+//! * an `sslmode` key present with an empty value;
+//! * `verify-ca` without an `sslrootcert` *file* (system roots would accept
+//!   any publicly trusted certificate for any host);
+//! * `sslrootcert=system` with any mode other than `verify-full`;
+//! * `sslrootcert` (a file), `sslcert` or `sslkey` with no `sslmode` at all,
+//!   which would otherwise silently connect in plaintext.
+//!
+//! *Roots*: the PEM file named by `sslrootcert`; for `verify-full` without it
+//! (or with the literal `system`), the bundled webpki roots plus the OS native
+//! store, loaded once per process.
 //! *Client certificate*: `sslcert` + `sslkey` (PEM; PKCS#1 RSA, PKCS#8 or SEC1
 //! EC keys), both or neither.
+//!
+//! *Rotation*: certificate and key files are read when a connector is built,
+//! i.e. when the `postgres` tool creates a pool (pools are keyed by file
+//! *path*), and per connection in `transfer`.  A rotated file is therefore
+//! picked up by the `postgres` tool only once its pool is recreated: after
+//! `PostgresTool::clear_pools`, LRU / idle-TTL eviction
+//! (`PostgresTool::with_pool_cache`) or a restart.
 //!
 //! The crypto provider is rustls' `ring`, passed explicitly, so nothing depends
 //! on (or panics over) a process-default provider.  Error messages carry file
 //! paths and TLS reasons, never passwords or connection strings.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -110,7 +131,8 @@ impl SslMode {
 }
 
 /// Raw TLS parameters as written by the user (unvalidated).  `None` and blank
-/// values mean "not given".
+/// values mean "not given", except that a blank `sslmode` taken from a
+/// connection string is rejected by [`ResolvedTls::resolve`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PgTlsOptions {
     pub sslmode: Option<String>,
@@ -158,7 +180,9 @@ pub(crate) fn encode_component(s: &str) -> String {
 }
 
 /// Build `postgresql://user[:password]@host:port/database` from components,
-/// percent-encoding each one.  An empty password is omitted.
+/// percent-encoding each one.  An empty password is omitted.  `host` may be a
+/// comma-separated list (`h1,h2`): each host is encoded on its own and gets
+/// `port`, giving `h1:port,h2:port`.
 pub(crate) fn component_url(
     user: &str,
     password: &str,
@@ -171,9 +195,13 @@ pub(crate) fn component_url(
     } else {
         format!("{}:{}", encode_component(user), encode_component(password))
     };
+    let hosts: Vec<String> = host
+        .split(',')
+        .map(|h| format!("{}:{port}", encode_component(h.trim())))
+        .collect();
     format!(
-        "postgresql://{creds}@{}:{port}/{}",
-        encode_component(host),
+        "postgresql://{creds}@{}/{}",
+        hosts.join(","),
         encode_component(database)
     )
 }
@@ -382,16 +410,45 @@ pub(crate) struct ResolvedTls {
 
 impl ResolvedTls {
     pub(crate) fn resolve(opts: &PgTlsOptions) -> Result<Self, ToolError> {
+        let config_err = |msg: String| Err(ToolError::Configuration(msg));
+        if opts.sslmode.as_deref().is_some_and(|m| m.trim().is_empty()) {
+            return config_err(
+                "Postgres sslmode is empty: give one of disable, allow, prefer, require, \
+                 verify-ca, verify-full, or leave the key out"
+                    .to_string(),
+            );
+        }
         let [(_, mode), (_, rootcert), (_, cert), (_, key)] = opts.pairs();
+        let system = rootcert.map(str::trim) == Some("system");
         let roots = match rootcert.map(str::trim) {
             None | Some("system") => RootSource::System,
             Some(path) => RootSource::File(path.to_string()),
         };
         let mode = match mode {
             Some(m) => SslMode::parse(m)?,
-            None if rootcert.map(str::trim) == Some("system") => SslMode::VerifyFull,
+            None if system => SslMode::VerifyFull,
+            None if rootcert.is_some() || cert.is_some() || key.is_some() => {
+                return config_err(
+                    "Postgres sslrootcert / sslcert / sslkey are set but sslmode is not: \
+                     set sslmode (e.g. verify-full) to use TLS, or remove them"
+                        .to_string(),
+                );
+            }
             None => SslMode::Disable,
         };
+        if mode == SslMode::VerifyCa && !matches!(roots, RootSource::File(_)) {
+            return config_err(
+                "Postgres sslmode=verify-ca requires sslrootcert=<file>; use verify-full \
+                 with sslrootcert=system"
+                    .to_string(),
+            );
+        }
+        if system && mode != SslMode::VerifyFull {
+            return config_err(format!(
+                "Postgres sslrootcert=system requires sslmode=verify-full, not {}",
+                mode.as_str()
+            ));
+        }
         let mode = match (mode, &roots) {
             // libpq: `require` with a root file behaves like `verify-ca`.
             (SslMode::Require, RootSource::File(_)) => SslMode::VerifyCa,
@@ -434,15 +491,16 @@ impl ResolvedTls {
                 Arc::new(NoServerVerification(provider))
             }
             SslMode::VerifyCa => Arc::new(ChainOnlyVerifier {
-                roots: Arc::new(load_roots(&self.roots)?),
+                roots: load_roots(&self.roots)?,
                 provider,
             }),
-            SslMode::VerifyFull => WebPkiServerVerifier::builder_with_provider(
-                Arc::new(load_roots(&self.roots)?),
-                provider,
-            )
-            .build()
-            .map_err(|e| ToolError::Configuration(format!("Postgres TLS setup failed: {e}")))?,
+            SslMode::VerifyFull => {
+                WebPkiServerVerifier::builder_with_provider(load_roots(&self.roots)?, provider)
+                    .build()
+                    .map_err(|e| {
+                        ToolError::Configuration(format!("Postgres TLS setup failed: {e}"))
+                    })?
+            }
         })
     }
 
@@ -477,7 +535,29 @@ impl ResolvedTls {
     }
 }
 
-fn load_roots(source: &RootSource) -> Result<RootCertStore, ToolError> {
+/// Bundled webpki roots + the OS native store, loaded once per process
+/// (reading the OS store can be slow).
+fn system_roots() -> Arc<RootCertStore> {
+    static SYSTEM_ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    SYSTEM_ROOTS
+        .get_or_init(|| {
+            let mut roots = RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let native = rustls_native_certs::load_native_certs();
+            if !native.errors.is_empty() {
+                tracing::debug!(
+                    errors = native.errors.len(),
+                    "postgres TLS: some native root certificates could not be loaded"
+                );
+            }
+            roots.add_parsable_certificates(native.certs);
+            Arc::new(roots)
+        })
+        .clone()
+}
+
+fn load_roots(source: &RootSource) -> Result<Arc<RootCertStore>, ToolError> {
     match source {
         RootSource::File(path) => {
             let certs = CertificateDer::pem_file_iter(path)
@@ -494,23 +574,28 @@ fn load_roots(source: &RootSource) -> Result<RootCertStore, ToolError> {
                     "Postgres sslrootcert {path:?} contains no usable certificate"
                 )));
             }
-            Ok(roots)
+            Ok(Arc::new(roots))
         }
-        RootSource::System => {
-            let mut roots = RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            let native = rustls_native_certs::load_native_certs();
-            if !native.errors.is_empty() {
-                tracing::debug!(
-                    errors = native.errors.len(),
-                    "postgres TLS: some native root certificates could not be loaded"
-                );
-            }
-            roots.add_parsable_certificates(native.certs);
-            Ok(roots)
-        }
+        RootSource::System => Ok(system_roots()),
     }
+}
+
+/// Random per-process salt for [`PgTarget::pool_key`].
+fn pool_key_salt() -> &'static [u8; 32] {
+    static SALT: OnceLock<[u8; 32]> = OnceLock::new();
+    SALT.get_or_init(|| {
+        let mut salt = [0u8; 32];
+        if getrandom::getrandom(&mut salt).is_err() {
+            // Fallback: std's RandomState keys come from OS randomness.
+            use std::hash::{BuildHasher, Hasher};
+            for (i, chunk) in salt.chunks_mut(8).enumerate() {
+                let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+                hasher.write_usize(i);
+                chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+            }
+        }
+        salt
+    })
 }
 
 /// A parsed connection target: tokio-postgres config (TLS keys stripped,
@@ -534,27 +619,101 @@ impl PgTarget {
         Ok(Self { config, tls })
     }
 
-    /// SHA-256 over every connection parameter (password and TLS options
-    /// included), so the pool map never stores a password as a key.
+    /// Salted SHA-256 over every connection parameter (password and TLS
+    /// options included), so the pool map never stores a password as a key.
+    /// The salt is random per process, so a leaked key cannot be brute-forced
+    /// offline.  Fields come from explicit getters (not `Debug` output, which
+    /// omits some of them); a new `Config` field must be added here.
     pub(crate) fn pool_key(&self) -> [u8; 32] {
+        use tokio_postgres::config::Host;
         fn field(h: &mut Sha256, bytes: &[u8]) {
             h.update((bytes.len() as u64).to_be_bytes());
             h.update(bytes);
         }
+        fn opt(h: &mut Sha256, v: Option<&[u8]>) {
+            match v {
+                Some(b) => {
+                    h.update([1]);
+                    field(h, b);
+                }
+                None => h.update([0]),
+            }
+        }
+        fn dur(h: &mut Sha256, d: Option<std::time::Duration>) {
+            opt(
+                h,
+                d.map(|d| d.as_nanos().to_be_bytes())
+                    .as_ref()
+                    .map(|b| &b[..]),
+            );
+        }
+        let c = &self.config;
         let mut h = Sha256::new();
-        h.update(b"noetl-tools/postgres-pool/v1");
-        // `Config`'s Debug covers every field but redacts the password, which
-        // is therefore hashed separately.
-        field(&mut h, format!("{:?}", self.config).as_bytes());
-        match self.config.get_password() {
-            Some(pw) => {
+        h.update(b"noetl-tools/postgres-pool/v2");
+        h.update(pool_key_salt());
+        opt(&mut h, c.get_user().map(str::as_bytes));
+        opt(&mut h, c.get_password());
+        opt(&mut h, c.get_dbname().map(str::as_bytes));
+        opt(&mut h, c.get_options().map(str::as_bytes));
+        opt(&mut h, c.get_application_name().map(str::as_bytes));
+        h.update((c.get_hosts().len() as u64).to_be_bytes());
+        for host in c.get_hosts() {
+            match host {
+                Host::Tcp(name) => {
+                    h.update([0]);
+                    field(&mut h, name.as_bytes());
+                }
+                #[cfg(unix)]
+                Host::Unix(path) => {
+                    h.update([1]);
+                    field(&mut h, path.as_os_str().as_encoded_bytes());
+                }
+            }
+        }
+        h.update((c.get_hostaddrs().len() as u64).to_be_bytes());
+        for addr in c.get_hostaddrs() {
+            field(&mut h, addr.to_string().as_bytes());
+        }
+        h.update((c.get_ports().len() as u64).to_be_bytes());
+        for port in c.get_ports() {
+            h.update(port.to_be_bytes());
+        }
+        dur(&mut h, c.get_connect_timeout().copied());
+        dur(&mut h, c.get_tcp_user_timeout().copied());
+        h.update([u8::from(c.get_keepalives())]);
+        dur(&mut h, Some(c.get_keepalives_idle()));
+        dur(&mut h, c.get_keepalives_interval());
+        opt(
+            &mut h,
+            c.get_keepalives_retries()
+                .map(u32::to_be_bytes)
+                .as_ref()
+                .map(|b| &b[..]),
+        );
+        // Small fieldless enums: their Debug names are stable identifiers.
+        for e in [
+            format!("{:?}", c.get_ssl_mode()),
+            format!("{:?}", c.get_ssl_negotiation()),
+            format!("{:?}", c.get_target_session_attrs()),
+            format!("{:?}", c.get_channel_binding()),
+            format!("{:?}", c.get_load_balance_hosts()),
+        ] {
+            field(&mut h, e.as_bytes());
+        }
+        let t = &self.tls;
+        field(&mut h, t.mode.as_str().as_bytes());
+        match &t.roots {
+            RootSource::System => opt(&mut h, None),
+            RootSource::File(path) => opt(&mut h, Some(path.as_bytes())),
+        }
+        match &t.client_cert {
+            Some((cert, key)) => {
                 h.update([1]);
-                field(&mut h, pw);
+                field(&mut h, cert.as_bytes());
+                field(&mut h, key.as_bytes());
             }
             None => h.update([0]),
         }
-        field(&mut h, self.tls.mode.as_str().as_bytes());
-        field(&mut h, format!("{:?}", self.tls).as_bytes());
         h.finalize().into()
     }
 
@@ -732,26 +891,106 @@ mod tests {
     #[test]
     fn default_is_plaintext_and_libpq_rules_apply() {
         let r = |m, root| ResolvedTls::resolve(&opts(m, root)).unwrap();
+        let err = |o: &PgTlsOptions| ResolvedTls::resolve(o).unwrap_err().to_string();
         assert_eq!(r(None, None).mode, SslMode::Disable);
-        assert_eq!(r(None, Some("/ca.pem")).mode, SslMode::Disable);
         assert_eq!(r(None, Some("system")).mode, SslMode::VerifyFull);
-        assert_eq!(r(Some(""), None).mode, SslMode::Disable);
         assert_eq!(r(Some("allow"), None).mode, SslMode::Prefer);
         assert_eq!(r(Some("require"), None).mode, SslMode::Require);
+        assert_eq!(r(Some("disable"), Some("/ca.pem")).mode, SslMode::Disable);
         // libpq: require + a root file = verify-ca.
         let t = r(Some("require"), Some("/ca.pem"));
         assert_eq!(t.mode, SslMode::VerifyCa);
         assert_eq!(t.roots, RootSource::File("/ca.pem".into()));
-        // `system` is not a file: require stays require.
-        assert_eq!(r(Some("require"), Some("system")).mode, SslMode::Require);
-        assert_eq!(r(Some("require"), Some("system")).roots, RootSource::System);
+        let t = r(Some("verify-full"), Some("system"));
+        assert_eq!((t.mode, t.roots), (SslMode::VerifyFull, RootSource::System));
+        assert_eq!(r(Some("verify-full"), None).roots, RootSource::System);
 
         let half = PgTlsOptions {
             sslcert: Some("/c.pem".into()),
+            sslmode: Some("require".into()),
             ..Default::default()
         };
-        assert!(ResolvedTls::resolve(&half).is_err());
+        assert!(err(&half).contains("together"));
         assert!(ResolvedTls::resolve(&opts(Some("bogus"), None)).is_err());
+    }
+
+    #[test]
+    fn empty_sslmode_is_rejected() {
+        for raw in [Some(""), Some("  ")] {
+            let e = ResolvedTls::resolve(&opts(raw, None))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("sslmode is empty"), "{e}");
+        }
+        for conn in ["postgresql://u@h/db?sslmode=", "host=h sslmode=''"] {
+            let e = PgTarget::parse(conn).unwrap_err().to_string();
+            assert!(e.contains("sslmode is empty"), "{conn}: {e}");
+        }
+        // An explicit override after the empty key still wins.
+        let over = opts(Some("require"), None);
+        let t = PgTarget::parse(&append_ssl_params("postgresql://u@h/db?sslmode=", &over));
+        assert_eq!(t.unwrap().tls.mode, SslMode::Require);
+    }
+
+    #[test]
+    fn verify_ca_requires_a_root_file() {
+        for root in [None, Some("system"), Some(" system ")] {
+            let e = ResolvedTls::resolve(&opts(Some("verify-ca"), root))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("sslmode=verify-ca requires sslrootcert=<file>")
+                    && e.contains("use verify-full with sslrootcert=system"),
+                "{root:?}: {e}"
+            );
+        }
+        let t = ResolvedTls::resolve(&opts(Some("verify-ca"), Some("/ca.pem"))).unwrap();
+        assert_eq!(t.roots, RootSource::File("/ca.pem".into()));
+    }
+
+    #[test]
+    fn system_roots_require_verify_full() {
+        for mode in ["disable", "allow", "prefer", "require"] {
+            let e = ResolvedTls::resolve(&opts(Some(mode), Some("system")))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("sslrootcert=system requires sslmode=verify-full"),
+                "{mode}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssl_files_without_sslmode_are_rejected() {
+        let files = [
+            opts(None, Some("/ca.pem")),
+            PgTlsOptions {
+                sslcert: Some("/c.pem".into()),
+                sslkey: Some("/c.key".into()),
+                ..Default::default()
+            },
+            PgTlsOptions {
+                sslkey: Some("/c.key".into()),
+                ..Default::default()
+            },
+        ];
+        for o in &files {
+            let e = ResolvedTls::resolve(o).unwrap_err().to_string();
+            assert!(e.contains("set sslmode"), "{o:?}: {e}");
+        }
+        let e = PgTarget::parse("postgresql://u@h/db?sslrootcert=/ca.pem")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("set sslmode"), "{e}");
+        // `system` implies verify-full, so a client certificate may join it.
+        let o = PgTlsOptions {
+            sslrootcert: Some("system".into()),
+            sslcert: Some("/c.pem".into()),
+            sslkey: Some("/c.key".into()),
+            ..Default::default()
+        };
+        assert_eq!(ResolvedTls::resolve(&o).unwrap().mode, SslMode::VerifyFull);
     }
 
     #[test]
@@ -822,7 +1061,10 @@ mod tests {
         let m = |c: &str| PgTarget::parse(c).unwrap().config.get_ssl_mode();
         assert_eq!(m("postgresql://u@h/db"), T::Disable);
         assert_eq!(m("postgresql://u@h/db?sslmode=prefer"), T::Prefer);
-        assert_eq!(m("host=h sslmode=verify-ca"), T::Require);
+        assert_eq!(
+            m("host=h sslmode=verify-ca sslrootcert=/ca.pem"),
+            T::Require
+        );
         let err = PgTarget::parse("postgresql://u:hunter2@h/db?sslmode=nope")
             .unwrap_err()
             .to_string();
@@ -852,6 +1094,28 @@ mod tests {
     }
 
     #[test]
+    fn host_lists_keep_their_commas() {
+        use tokio_postgres::config::Host;
+        let url = component_url("u", "p@ss", "h1.local,h2.local", 5433, "db");
+        assert_eq!(url, "postgresql://u:p%40ss@h1.local:5433,h2.local:5433/db");
+        let cfg: tokio_postgres::Config = url.parse().unwrap();
+        assert_eq!(
+            cfg.get_hosts(),
+            &[Host::Tcp("h1.local".into()), Host::Tcp("h2.local".into())]
+        );
+        assert_eq!(cfg.get_ports(), &[5433, 5433]);
+        // Each host is still encoded on its own (an IPv6 literal's colons).
+        let cfg: tokio_postgres::Config = component_url("u", "", "::1, h2", 5432, "db")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            cfg.get_hosts(),
+            &[Host::Tcp("::1".into()), Host::Tcp("h2".into())]
+        );
+        assert_eq!(cfg.get_ports(), &[5432, 5432]);
+    }
+
+    #[test]
     fn pool_key_separates_credentials_and_tls() {
         let k = |c: &str| PgTarget::parse(c).unwrap().pool_key();
         let base = k("postgresql://u:a@h/db");
@@ -864,8 +1128,18 @@ mod tests {
             k("postgresql://u:a@h/db?sslmode=verify-full&sslrootcert=/a.pem"),
             k("postgresql://u:a@h/db?sslmode=verify-full&sslrootcert=/b.pem")
         );
+        // Fields `Config`'s Debug output leaves out still separate pools.
+        let tls = k("postgresql://u:a@h/db?sslmode=require");
+        assert_ne!(
+            tls,
+            k("postgresql://u:a@h/db?sslmode=require&sslnegotiation=direct")
+        );
+        assert_ne!(base, k("postgresql://u:a@h/db?connect_timeout=5"));
+        assert_ne!(base, k("postgresql://u:a@h1,h/db"));
         // URL and DSN spellings of the same target share a pool.
         assert_eq!(base, k("host=h port=5432 user=u password=a dbname=db"));
+        // The key is salted: not the plain digest of anything fixed.
+        assert_ne!(pool_key_salt(), &[0u8; 32]);
     }
 
     fn fixture(name: &str) -> String {
@@ -878,12 +1152,21 @@ mod tests {
     /// Run the verifier `mode` + `sslrootcert` select against the fixture
     /// server certificate (issued by `ca.pem` for `localhost` only).
     fn verify(mode: &str, root: Option<&str>, host: &str) -> Result<(), rustls::Error> {
+        verify_cert("server.pem", mode, root, host)
+    }
+
+    fn verify_cert(
+        server: &str,
+        mode: &str,
+        root: Option<&str>,
+        host: &str,
+    ) -> Result<(), rustls::Error> {
         let root = root.map(fixture);
         let tls = ResolvedTls::resolve(&opts(Some(mode), root.as_deref())).unwrap();
         let verifier = tls
             .server_verifier(Arc::new(rustls::crypto::ring::default_provider()))
             .unwrap();
-        let cert = CertificateDer::from_pem_file(fixture("server.pem")).unwrap();
+        let cert = CertificateDer::from_pem_file(fixture(server)).unwrap();
         let name = ServerName::try_from(host.to_string()).unwrap();
         verifier
             .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
@@ -898,6 +1181,41 @@ mod tests {
         assert!(verify("verify-full", Some("other-ca.pem"), "localhost").is_err());
         // The public roots do not know the test CA.
         assert!(verify("verify-full", None, "localhost").is_err());
+    }
+
+    #[test]
+    fn verify_full_matches_ip_sans() {
+        // server-ip.pem: issued by ca.pem for IP:127.0.0.1 only.
+        let v =
+            |root: &str, host: &str| verify_cert("server-ip.pem", "verify-full", Some(root), host);
+        assert!(v("ca.pem", "127.0.0.1").is_ok());
+        assert!(v("ca.pem", "127.0.0.2").is_err());
+        assert!(v("ca.pem", "localhost").is_err());
+        assert!(v("other-ca.pem", "127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn verifying_modes_fail_on_a_missing_or_unusable_root_file() {
+        for mode in ["verify-ca", "verify-full", "require"] {
+            for (root, want) in [
+                ("/nonexistent/ca.pem".to_string(), "Failed to read"),
+                // A directory cannot be read as a file.
+                (fixture(""), "Failed to read"),
+                // Readable, but holds no certificate.
+                (fixture("README.md"), "no usable certificate"),
+            ] {
+                let e = ResolvedTls::resolve(&opts(Some(mode), Some(&root)))
+                    .unwrap()
+                    .connector()
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    e.contains("sslrootcert") && e.contains(want),
+                    "{mode} {root}: {e}"
+                );
+            }
+        }
     }
 
     #[test]

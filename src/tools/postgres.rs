@@ -217,8 +217,13 @@ struct PoolEntry {
 }
 
 /// Connection pools by [`PoolKey`], optionally bounded (LRU) and expiring
-/// pools idle for longer than a TTL.  Evicted pools are `close()`d.  Times
-/// are passed in so tests can drive the clock.
+/// pools idle for longer than a TTL.  Times are passed in so tests can drive
+/// the clock.
+///
+/// Evicted (and cleared) pools are only removed and dropped, never
+/// `close()`d: a task that already took a clone (e.g. waiting in
+/// `pool.get()`) finishes normally, and the pool's connections are released
+/// when its last clone is dropped.
 #[derive(Default)]
 struct PoolCache {
     entries: HashMap<PoolKey, PoolEntry>,
@@ -230,13 +235,8 @@ struct PoolCache {
 impl PoolCache {
     fn evict_idle(&mut self, now: Instant) {
         if let Some(ttl) = self.idle_ttl {
-            self.entries.retain(|_, e| {
-                let keep = now.saturating_duration_since(e.last_used) <= ttl;
-                if !keep {
-                    e.pool.close();
-                }
-                keep
-            });
+            self.entries
+                .retain(|_, e| now.saturating_duration_since(e.last_used) <= ttl);
         }
     }
 
@@ -249,8 +249,9 @@ impl PoolCache {
         Some(e.pool.clone())
     }
 
-    /// Insert `pool` unless another task got there first (then `pool` is
-    /// closed and the existing one returned).  Evicts LRU pools past the cap.
+    /// Insert `pool` unless another task got there first (then `pool`, which
+    /// nobody else holds, is closed and the existing one returned).  Evicts
+    /// LRU pools past the cap.
     fn insert(&mut self, key: PoolKey, pool: Pool, now: Instant) -> Pool {
         if let Some(existing) = self.get(&key, now) {
             pool.close();
@@ -266,9 +267,7 @@ impl PoolCache {
                 else {
                     break;
                 };
-                if let Some(e) = self.entries.remove(&lru) {
-                    e.pool.close();
-                }
+                self.entries.remove(&lru);
             }
         }
         self.seq += 1;
@@ -284,9 +283,7 @@ impl PoolCache {
     }
 
     fn clear(&mut self) {
-        for (_, e) in self.entries.drain() {
-            e.pool.close();
-        }
+        self.entries.clear();
     }
 }
 
@@ -312,8 +309,9 @@ impl PostgresTool {
 
     /// A tool whose pool cache keeps at most `max_pools` pools (least recently
     /// used evicted first; a value of 0 is treated as 1) and drops pools not
-    /// used for longer than `idle_ttl`.  Expiry is checked on each pool lookup;
-    /// evicted pools are closed (connections in use finish their work).
+    /// used for longer than `idle_ttl`.  Expiry is checked on each pool lookup.
+    /// Evicted pools are dropped from the cache, not closed: queries already
+    /// holding one finish, and its connections go away with its last user.
     pub fn with_pool_cache(max_pools: usize, idle_ttl: Option<Duration>) -> Self {
         let tool = Self::new();
         {
@@ -324,7 +322,8 @@ impl PostgresTool {
         tool
     }
 
-    /// Close and forget every cached pool.
+    /// Forget every cached pool (dropped, not closed: queries in flight
+    /// finish; new queries create fresh pools, re-reading certificate files).
     pub fn clear_pools(&self) {
         self.cache().clear();
     }
@@ -1147,7 +1146,9 @@ mod tests {
         assert_eq!(cache.entries.len(), 2);
         assert!(cache.entries.contains_key(&[1; 32]));
         assert!(!cache.entries.contains_key(&[2; 32]));
-        assert!(p2.is_closed());
+        // Evicted, not closed: a task still holding it keeps working.
+        assert!(!p2.is_closed());
+        assert_eq!(p2.status().max_size, p1.status().max_size);
         assert!(!p1.is_closed());
 
         // A racing insert for a cached key returns the cached pool.
@@ -1171,9 +1172,23 @@ mod tests {
         assert!(cache.entries.contains_key(&[1; 32]), "exactly at the TTL");
         assert!(cache.get(&[2; 32], t0 + Duration::from_secs(15)).is_some());
         assert!(!cache.entries.contains_key(&[1; 32]));
-        assert!(p1.is_closed());
+        assert!(!p1.is_closed(), "expired pools are dropped, not closed");
         assert!(cache.get(&[2; 32], t0 + Duration::from_secs(40)).is_none());
         assert!(cache.entries.is_empty());
+    }
+
+    /// A pool dropped from the cache is not closed: `get()` still tries to
+    /// connect (and fails only because nothing listens on port 1).
+    async fn assert_still_usable(pool: &Pool) {
+        assert!(!pool.is_closed());
+        let got = tokio::time::timeout(Duration::from_secs(30), pool.get())
+            .await
+            .expect("pool.get() timed out");
+        assert!(
+            matches!(got, Err(deadpool_postgres::PoolError::Backend(_))),
+            "{:?}",
+            got.err()
+        );
     }
 
     #[tokio::test]
@@ -1200,8 +1215,10 @@ mod tests {
         clone.get_pool(a).await.unwrap();
         assert_eq!(clone.pool_count(), 3);
 
+        let held = tool.get_pool(a).await.unwrap();
         tool.clear_pools();
         assert_eq!(clone.pool_count(), 0);
+        assert_still_usable(&held).await;
 
         let bounded = PostgresTool::with_pool_cache(1, Some(Duration::from_secs(60)));
         let first = bounded.get_pool(a).await.unwrap();
@@ -1210,7 +1227,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bounded.pool_count(), 1);
-        assert!(first.is_closed());
+        assert_still_usable(&first).await;
 
         // Invalid sslmode is a configuration error that names no secret.
         let err = tool
