@@ -525,63 +525,66 @@ impl PostgresTool {
             };
             let query = effective_query.as_str();
 
-            // Check if it's a SELECT query
-            let is_select = query.trim().to_uppercase().starts_with("SELECT")
-                || query.trim().to_uppercase().starts_with("WITH");
-
-            let result = if is_select {
-                // Execute query with results
-                let rows = client
-                    .query(query, &param_refs)
-                    .await
-                    .map_err(|e| ToolError::Database(format_pg_error("Query failed", &e)))?;
-
-                if rows.is_empty() {
-                    serde_json::json!({
-                        "columns": [],
-                        "rows": [],
-                        "row_count": 0
-                    })
-                } else {
-                    // Get column names
-                    let columns: Vec<String> = rows[0]
-                        .columns()
-                        .iter()
-                        .map(|c| c.name().to_string())
-                        .collect();
-
-                    // Convert rows to JSON
-                    let json_rows: Vec<serde_json::Value> = rows
-                        .iter()
-                        .map(|row| {
-                            if as_objects {
-                                let mut obj = serde_json::Map::new();
-                                for (i, col) in row.columns().iter().enumerate() {
-                                    let value = pg_value_to_json(row, i);
-                                    obj.insert(col.name().to_string(), value);
-                                }
-                                serde_json::Value::Object(obj)
-                            } else {
-                                let values: Vec<serde_json::Value> = (0..row.columns().len())
-                                    .map(|i| pg_value_to_json(row, i))
-                                    .collect();
-                                serde_json::Value::Array(values)
-                            }
-                        })
-                        .collect();
-
-                    serde_json::json!({
-                        "columns": columns,
-                        "rows": json_rows,
-                        "row_count": json_rows.len()
-                    })
-                }
+            // Ask the server whether the statement produces rows (its row
+            // description) instead of sniffing the SQL text: `INSERT/UPDATE/
+            // DELETE ... RETURNING`, `VALUES`, `SHOW`, `TABLE t`, `EXPLAIN`
+            // and a leading comment all return rows; DDL and plain DML do
+            // not.  `query(&str)`/`execute(&str)` prepare the statement
+            // themselves anyway, so preparing it here first costs no extra
+            // round trip.  (A zero-column `SELECT FROM t` has an empty row
+            // description and so reports `affected_rows`.)
+            //
+            // `leading_select` is the old text sniff.  It only keeps two
+            // things stable for existing callers: the error prefix
+            // ("Query failed" for SELECT/WITH, "Execute failed" otherwise,
+            // whether prepare or execution fails), and the exact result
+            // shape of a SELECT/WITH that returns rows.  (A WITH ... DELETE
+            // without RETURNING or `SELECT ... INTO` has no row description
+            // and now reports `affected_rows`.)
+            // Every other statement that returns rows also carries
+            // `affected_rows` (= `row_count`, which is what Postgres reports
+            // for RETURNING), so callers that read `affected_rows` after an
+            // `INSERT ... RETURNING` keep working.
+            let leading_select = is_leading_select(query);
+            let label = if leading_select {
+                "Query failed"
             } else {
-                // Execute without results
-                let affected = client
-                    .execute(query, &param_refs)
+                "Execute failed"
+            };
+            let statement = client
+                .prepare(query)
+                .await
+                .map_err(|e| ToolError::Database(format_pg_error(label, &e)))?;
+
+            let result = if !statement.columns().is_empty() {
+                let rows = client
+                    .query(&statement, &param_refs)
                     .await
-                    .map_err(|e| ToolError::Database(format_pg_error("Execute failed", &e)))?;
+                    .map_err(|e| ToolError::Database(format_pg_error(label, &e)))?;
+                let columns: Vec<String> = statement
+                    .columns()
+                    .iter()
+                    .map(|c| c.name().to_string())
+                    .collect();
+                let values: Vec<Vec<serde_json::Value>> = rows
+                    .iter()
+                    .map(|row| {
+                        (0..columns.len())
+                            .map(|i| pg_value_to_json(row, i))
+                            .collect()
+                    })
+                    .collect();
+                let mut result = rows_result(&columns, values, as_objects);
+                if !leading_select {
+                    result["affected_rows"] = serde_json::json!(rows.len());
+                }
+                result
+            } else {
+                // No row description: report the affected row count.
+                let affected = client
+                    .execute(&statement, &param_refs)
+                    .await
+                    .map_err(|e| ToolError::Database(format_pg_error(label, &e)))?;
 
                 serde_json::json!({
                     "affected_rows": affected
@@ -655,6 +658,42 @@ impl Tool for PostgresTool {
         )
         .await
     }
+}
+
+/// The pre-row-description text sniff: does the statement start with
+/// `SELECT` or `WITH`?  Kept only for the error prefix and the exact
+/// SELECT/WITH result shape (see `execute_query`).
+fn is_leading_select(query: &str) -> bool {
+    let q = query.trim_start();
+    let head = q.chars().take(6).collect::<String>().to_uppercase();
+    head.starts_with("SELECT") || head.starts_with("WITH")
+}
+
+/// The result of a statement that produces rows: `columns`, `rows` (objects
+/// keyed by column name, or arrays in column order) and `row_count`.  No rows
+/// keep the historical shape, `columns: []`.
+fn rows_result(
+    columns: &[String],
+    rows: Vec<Vec<serde_json::Value>>,
+    as_objects: bool,
+) -> serde_json::Value {
+    if rows.is_empty() {
+        return serde_json::json!({ "columns": [], "rows": [], "row_count": 0 });
+    }
+    let row_count = rows.len();
+    let json_rows: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|values| {
+            if as_objects {
+                let obj: serde_json::Map<String, serde_json::Value> =
+                    columns.iter().cloned().zip(values).collect();
+                serde_json::Value::Object(obj)
+            } else {
+                serde_json::Value::Array(values)
+            }
+        })
+        .collect();
+    serde_json::json!({ "columns": columns, "rows": json_rows, "row_count": row_count })
 }
 
 /// Format a `tokio_postgres::Error` so the real server-side message
@@ -933,6 +972,61 @@ fn pg_value_to_json(row: &tokio_postgres::Row, idx: usize) -> serde_json::Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_leading_select_matches_the_old_sniff() {
+        assert!(is_leading_select("  select 1"));
+        assert!(is_leading_select("WITH x AS (SELECT 1) SELECT * FROM x"));
+        assert!(!is_leading_select("INSERT INTO t VALUES (1) RETURNING id"));
+        assert!(!is_leading_select("-- c\nSELECT 1"));
+        assert!(!is_leading_select("VALUES (1)"));
+        assert!(!is_leading_select(""));
+    }
+
+    #[test]
+    fn rows_result_shapes_objects_arrays_and_no_rows() {
+        let cols = vec!["id".to_string(), "status".to_string()];
+        let rows = vec![
+            vec![serde_json::json!(1), serde_json::json!("paid")],
+            vec![serde_json::json!(2), serde_json::Value::Null],
+        ];
+        assert_eq!(
+            rows_result(&cols, rows.clone(), true),
+            serde_json::json!({
+                "columns": ["id", "status"],
+                "rows": [{"id": 1, "status": "paid"}, {"id": 2, "status": null}],
+                "row_count": 2
+            })
+        );
+        assert_eq!(
+            rows_result(&cols, rows, false),
+            serde_json::json!({
+                "columns": ["id", "status"],
+                "rows": [[1, "paid"], [2, null]],
+                "row_count": 2
+            })
+        );
+        assert_eq!(
+            rows_result(&cols, vec![], true),
+            serde_json::json!({"columns": [], "rows": [], "row_count": 0})
+        );
+    }
+
+    #[test]
+    fn rows_result_keeps_duplicate_column_names_in_arrays() {
+        // `SELECT 1 AS a, 2 AS a`: objects keep the last value (as before),
+        // arrays keep both.
+        let cols = vec!["a".to_string(), "a".to_string()];
+        let rows = vec![vec![serde_json::json!(1), serde_json::json!(2)]];
+        assert_eq!(
+            rows_result(&cols, rows.clone(), true)["rows"],
+            serde_json::json!([{"a": 2}])
+        );
+        assert_eq!(
+            rows_result(&cols, rows, false)["rows"],
+            serde_json::json!([[1, 2]])
+        );
+    }
 
     #[test]
     fn test_postgres_config_deserialization() {
