@@ -529,12 +529,28 @@ impl PostgresTool {
             // description) instead of sniffing the SQL text: `INSERT/UPDATE/
             // DELETE ... RETURNING`, `VALUES`, `SHOW`, `TABLE t`, `EXPLAIN`
             // and a leading comment all return rows; DDL and plain DML do
-            // not.  `query(&str)` prepares an unnamed statement anyway, so
-            // preparing it here first costs no extra round trip.
-            let statement = client
-                .prepare(query)
-                .await
-                .map_err(|e| ToolError::Database(format_pg_error("Query failed", &e)))?;
+            // not.  `query(&str)`/`execute(&str)` prepare the statement
+            // themselves anyway, so preparing it here first costs no extra
+            // round trip.  (A zero-column `SELECT FROM t` has an empty row
+            // description and so reports `affected_rows`.)
+            //
+            // `leading_select` is the old text sniff.  It only keeps two
+            // things stable for existing callers: the error prefix of a
+            // failed prepare ("Query failed" for SELECT/WITH, "Execute
+            // failed" otherwise), and the exact SELECT/WITH result shape.
+            // Every other statement that returns rows also carries
+            // `affected_rows` (= `row_count`, which is what Postgres reports
+            // for RETURNING), so callers that read `affected_rows` after an
+            // `INSERT ... RETURNING` keep working.
+            let leading_select = is_leading_select(query);
+            let statement = client.prepare(query).await.map_err(|e| {
+                let label = if leading_select {
+                    "Query failed"
+                } else {
+                    "Execute failed"
+                };
+                ToolError::Database(format_pg_error(label, &e))
+            })?;
 
             let result = if !statement.columns().is_empty() {
                 let rows = client
@@ -554,7 +570,11 @@ impl PostgresTool {
                             .collect()
                     })
                     .collect();
-                rows_result(&columns, values, as_objects)
+                let mut result = rows_result(&columns, values, as_objects);
+                if !leading_select {
+                    result["affected_rows"] = serde_json::json!(rows.len());
+                }
+                result
             } else {
                 // No row description: report the affected row count.
                 let affected = client
@@ -634,6 +654,15 @@ impl Tool for PostgresTool {
         )
         .await
     }
+}
+
+/// The pre-row-description text sniff: does the statement start with
+/// `SELECT` or `WITH`?  Kept only for the error prefix and the exact
+/// SELECT/WITH result shape (see `execute_query`).
+fn is_leading_select(query: &str) -> bool {
+    let q = query.trim_start();
+    let head: String = q.chars().take(6).collect::<String>().to_uppercase();
+    head.starts_with("SELECT") || head.starts_with("WITH")
 }
 
 /// The result of a statement that produces rows: `columns`, `rows` (objects
@@ -938,6 +967,18 @@ fn pg_value_to_json(row: &tokio_postgres::Row, idx: usize) -> serde_json::Value 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn is_leading_select_matches_the_old_sniff() {
+        assert!(is_leading_select("  select 1"));
+        assert!(is_leading_select("WITH x AS (SELECT 1) SELECT * FROM x"));
+        assert!(!is_leading_select("INSERT INTO t VALUES (1) RETURNING id"));
+        assert!(!is_leading_select("-- c\nSELECT 1"));
+        assert!(!is_leading_select("VALUES (1)"));
+        assert!(!is_leading_select(""));
+    }
+
     #[test]
     fn rows_result_shapes_objects_arrays_and_no_rows() {
         let cols = vec!["id".to_string(), "status".to_string()];
@@ -982,8 +1023,6 @@ mod tests {
             serde_json::json!([[1, 2]])
         );
     }
-
-    use super::*;
 
     #[test]
     fn test_postgres_config_deserialization() {

@@ -1,6 +1,8 @@
 //! Real PostgreSQL: the `postgres` tool returns rows for every statement that
 //! produces them (asked of the server, not sniffed from the SQL text), and
-//! `affected_rows` for the rest.
+//! `affected_rows` for the rest.  Row-returning statements other than
+//! SELECT/WITH also carry `affected_rows` (= `row_count`), so callers that
+//! read it after `INSERT ... RETURNING` keep working.
 //! Run with NOETL_TEST_POSTGRES_URL pointing at an isolated database:
 //! cargo test --test postgres_returning -- --ignored
 //! It creates one uniquely named table and drops it at the end.
@@ -43,7 +45,7 @@ async fn statements_that_produce_rows_return_them() {
         .await;
         assert_eq!(
             r,
-            json!({"columns": ["id", "status"], "rows": [{"id": "AB-1", "status": "paid"}], "row_count": 1})
+            json!({"columns": ["id", "status"], "rows": [{"id": "AB-1", "status": "paid"}], "row_count": 1, "affected_rows": 1})
         );
         // Upsert ... RETURNING.
         let r = run(
@@ -57,6 +59,22 @@ async fn statements_that_produce_rows_return_them() {
         )
         .await;
         assert_eq!(r["rows"], json!([{"status": "shipped"}]));
+        // ON CONFLICT DO NOTHING ... RETURNING that inserts nothing: the empty
+        // rows shape, and still `affected_rows: 0` as before this change.
+        let r = run(
+            &tool,
+            &url,
+            &format!(
+                "INSERT INTO {table} (id, status) VALUES ($1, $2) \
+                 ON CONFLICT DO NOTHING RETURNING id"
+            ),
+            &[json!("AB-1"), json!("dup")],
+        )
+        .await;
+        assert_eq!(
+            r,
+            json!({"columns": [], "rows": [], "row_count": 0, "affected_rows": 0})
+        );
         // Plain INSERT: no row description, the affected row count.
         let r = run(
             &tool,
@@ -90,13 +108,21 @@ async fn statements_that_produce_rows_return_them() {
             &[],
         )
         .await;
-        assert_eq!(r, json!({"columns": [], "rows": [], "row_count": 0}));
+        assert_eq!(
+            r,
+            json!({"columns": [], "rows": [], "row_count": 0, "affected_rows": 0})
+        );
         // Plain UPDATE: affected rows.
         let r = run(&tool, &url, &format!("UPDATE {table} SET status = 'x'"), &[]).await;
         assert_eq!(r, json!({"affected_rows": 3}));
         // A leading comment, VALUES, SHOW, TABLE: rows, whatever the prefix.
         let r = run(&tool, &url, "-- a comment first\nSELECT 1 AS one", &[]).await;
         assert_eq!(r["rows"], json!([{"one": 1}]));
+        // SELECT/WITH keep their exact historical shape (no `affected_rows`).
+        let r = run(&tool, &url, "SELECT 1 AS one", &[]).await;
+        assert_eq!(r, json!({"columns": ["one"], "rows": [{"one": 1}], "row_count": 1}));
+        let r = run(&tool, &url, &format!("SELECT id FROM {table} WHERE false"), &[]).await;
+        assert_eq!(r, json!({"columns": [], "rows": [], "row_count": 0}));
         let r = run(&tool, &url, "VALUES (1, 'a'), (2, 'b')", &[]).await;
         assert_eq!(r["row_count"], json!(2));
         assert_eq!(r["columns"], json!(["column1", "column2"]));
@@ -116,6 +142,20 @@ async fn statements_that_produce_rows_return_them() {
         )
         .await;
         assert_eq!(r["rows"], json!([{"id": "AB-4"}]));
+        // Error prefixes stay as before: "Execute failed" for non-SELECT,
+        // "Query failed" for SELECT, also when the prepare step fails.
+        let e = tool
+            .execute_query("INSERT INTO noetl_no_such_table VALUES (1)", &[], &url, None, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Execute failed"), "{e}");
+        let e = tool
+            .execute_query("SELECT * FROM noetl_no_such_table", &[], &url, None, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Query failed"), "{e}");
         // DDL: affected_rows 0, as before.
         let r = run(
             &tool,
