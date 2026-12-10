@@ -1,0 +1,958 @@
+//! TLS for Postgres connections: libpq-style `sslmode` on top of rustls.
+//!
+//! Used by the `postgres` tool's connection pools and by the Postgres side of
+//! the `transfer` tool.
+//!
+//! # Inputs
+//!
+//! Four libpq parameters are understood, from any of three places:
+//!
+//! * `PostgresConfig` fields `sslmode`, `sslrootcert`, `sslcert`, `sslkey`
+//!   (and the same keys in a `transfer` endpoint's alias-injected fields);
+//! * URL query parameters: `postgresql://u@h/db?sslmode=verify-full&sslrootcert=/ca.pem`;
+//! * key=value DSN words: `host=h dbname=db sslmode=verify-full sslrootcert=/ca.pem`.
+//!
+//! Explicit config fields override the connection string.  The four keys are
+//! stripped from the string before it reaches tokio-postgres (whose own parser
+//! rejects `verify-ca` / `verify-full` and does not know `sslrootcert` & co.).
+//!
+//! # `sslmode` semantics
+//!
+//! | sslmode       | TLS                          | server certificate check            |
+//! |---------------|------------------------------|-------------------------------------|
+//! | *(not given)* | **never** (plaintext)        | -                                   |
+//! | `disable`     | never                        | -                                   |
+//! | `allow`       | treated as `prefer`          | none                                |
+//! | `prefer`      | if the server offers it      | none                                |
+//! | `require`     | always                       | none (`verify-ca` if `sslrootcert` is a file) |
+//! | `verify-ca`   | always                       | chain to a trusted root, any hostname |
+//! | `verify-full` | always                       | chain + hostname (SAN)              |
+//!
+//! *Default*: when `sslmode` is given nowhere the connection stays plaintext,
+//! exactly as before TLS support existed (libpq would default to `prefer`).
+//! The one exception mirrors libpq: `sslrootcert=system` without an `sslmode`
+//! means `verify-full`.
+//!
+//! `allow` (libpq: plaintext first, TLS only if the server insists) cannot be
+//! expressed with tokio-postgres, so it is treated as `prefer`, which connects
+//! in every case `allow` does.  As in tokio-postgres, `prefer` falls back to
+//! plaintext only when the server declines TLS, not after a failed handshake.
+//!
+//! *Roots*: the PEM file named by `sslrootcert`; when it is absent or the
+//! literal `system`, the bundled webpki roots plus the OS native store.
+//! *Client certificate*: `sslcert` + `sslkey` (PEM; PKCS#1 RSA, PKCS#8 or SEC1
+//! EC keys), both or neither.
+//!
+//! The crypto provider is rustls' `ring`, passed explicitly, so nothing depends
+//! on (or panics over) a process-default provider.  Error messages carry file
+//! paths and TLS reasons, never passwords or connection strings.
+
+use std::sync::Arc;
+
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{verify_server_cert_signed_by_trust_anchor, WebPkiServerVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use sha2::{Digest, Sha256};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::error::ToolError;
+
+/// The TLS connector type every Postgres connection in this crate uses (also
+/// for `sslmode=disable`, where tokio-postgres never invokes it).
+pub(crate) type PgTls = MakeRustlsConnect;
+
+/// libpq `sslmode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SslMode {
+    Disable,
+    Allow,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl SslMode {
+    /// Parse a libpq `sslmode` value (case-insensitive).
+    pub fn parse(value: &str) -> Result<Self, ToolError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disable" => Ok(Self::Disable),
+            "allow" => Ok(Self::Allow),
+            "prefer" => Ok(Self::Prefer),
+            "require" => Ok(Self::Require),
+            "verify-ca" => Ok(Self::VerifyCa),
+            "verify-full" => Ok(Self::VerifyFull),
+            _ => {
+                let shown: String = value.chars().take(32).collect();
+                Err(ToolError::Configuration(format!(
+                    "Unsupported Postgres sslmode {shown:?}: expected one of disable, allow, \
+                     prefer, require, verify-ca, verify-full"
+                )))
+            }
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Allow => "allow",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
+        }
+    }
+}
+
+/// Raw TLS parameters as written by the user (unvalidated).  `None` and blank
+/// values mean "not given".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PgTlsOptions {
+    pub sslmode: Option<String>,
+    pub sslrootcert: Option<String>,
+    pub sslcert: Option<String>,
+    pub sslkey: Option<String>,
+}
+
+impl PgTlsOptions {
+    fn slot(&mut self, key: &str) -> Option<&mut Option<String>> {
+        match key {
+            "sslmode" => Some(&mut self.sslmode),
+            "sslrootcert" => Some(&mut self.sslrootcert),
+            "sslcert" => Some(&mut self.sslcert),
+            "sslkey" => Some(&mut self.sslkey),
+            _ => None,
+        }
+    }
+
+    fn pairs(&self) -> [(&'static str, Option<&str>); 4] {
+        fn v(o: &Option<String>) -> Option<&str> {
+            o.as_deref().filter(|s| !s.trim().is_empty())
+        }
+        [
+            ("sslmode", v(&self.sslmode)),
+            ("sslrootcert", v(&self.sslrootcert)),
+            ("sslcert", v(&self.sslcert)),
+            ("sslkey", v(&self.sslkey)),
+        ]
+    }
+}
+
+/// Characters percent-encoded in URL components: everything except RFC 3986
+/// unreserved characters.
+const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// Percent-encode one URL component (user, password, host, database, query
+/// value) so `@ / : ? # &` and friends survive tokio-postgres' URL parser.
+pub(crate) fn encode_component(s: &str) -> String {
+    utf8_percent_encode(s, COMPONENT).to_string()
+}
+
+/// Build `postgresql://user[:password]@host:port/database` from components,
+/// percent-encoding each one.  An empty password is omitted.
+pub(crate) fn component_url(
+    user: &str,
+    password: &str,
+    host: &str,
+    port: u64,
+    database: &str,
+) -> String {
+    let creds = if password.is_empty() {
+        encode_component(user)
+    } else {
+        format!("{}:{}", encode_component(user), encode_component(password))
+    };
+    format!(
+        "postgresql://{creds}@{}:{port}/{}",
+        encode_component(host),
+        encode_component(database)
+    )
+}
+
+fn url_prefix_len(conn: &str) -> Option<usize> {
+    ["postgresql://", "postgres://"]
+        .iter()
+        .find(|p| conn.starts_with(**p))
+        .map(|p| p.len())
+}
+
+/// Byte index of the `?` that starts a URL's query string, located the way
+/// tokio-postgres does (credentials run to the first `@`).
+fn url_query_start(conn: &str, prefix_len: usize) -> Option<usize> {
+    let rest = &conn[prefix_len..];
+    let after_creds = rest.find('@').map(|i| i + 1).unwrap_or(0);
+    rest[after_creds..]
+        .find('?')
+        .map(|i| prefix_len + after_creds + i)
+}
+
+fn decode(s: &str) -> Result<String, ToolError> {
+    percent_decode_str(s)
+        .decode_utf8()
+        .map(|c| c.into_owned())
+        .map_err(|_| {
+            ToolError::Configuration(
+                "Invalid percent-encoding in a Postgres connection parameter".to_string(),
+            )
+        })
+}
+
+/// One `key = value` word of a key=value DSN, with its byte span.
+struct DsnWord {
+    key: String,
+    value: String,
+    start: usize,
+    end: usize,
+}
+
+/// Tokenise a key=value DSN with tokio-postgres' rules (whitespace-separated,
+/// optional spaces around `=`, single-quoted values, backslash escapes).
+/// `None` when malformed: the string is then passed through untouched and
+/// tokio-postgres reports the error.
+fn dsn_words(s: &str) -> Option<Vec<DsnWord>> {
+    let b: Vec<(usize, char)> = s.char_indices().collect();
+    let at = |i: usize| b.get(i).map(|&(_, c)| c);
+    let pos = |i: usize| b.get(i).map(|&(p, _)| p).unwrap_or(s.len());
+    let mut words = Vec::new();
+    let mut i = 0;
+    loop {
+        while at(i).is_some_and(char::is_whitespace) {
+            i += 1;
+        }
+        if at(i).is_none() {
+            return Some(words);
+        }
+        let start = i;
+        while at(i).is_some_and(|c| !c.is_whitespace() && c != '=') {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let key: String = b[start..i].iter().map(|&(_, c)| c).collect();
+        while at(i).is_some_and(char::is_whitespace) {
+            i += 1;
+        }
+        if at(i) != Some('=') {
+            return None;
+        }
+        i += 1;
+        while at(i).is_some_and(char::is_whitespace) {
+            i += 1;
+        }
+        let mut value = String::new();
+        if at(i) == Some('\'') {
+            i += 1;
+            loop {
+                match at(i)? {
+                    '\'' => {
+                        i += 1;
+                        break;
+                    }
+                    '\\' => {
+                        value.push(at(i + 1)?);
+                        i += 2;
+                    }
+                    c => {
+                        value.push(c);
+                        i += 1;
+                    }
+                }
+            }
+        } else {
+            while let Some(c) = at(i).filter(|c| !c.is_whitespace()) {
+                if c == '\\' {
+                    if let Some(n) = at(i + 1) {
+                        value.push(n);
+                    }
+                    i += 2;
+                } else {
+                    value.push(c);
+                    i += 1;
+                }
+            }
+            if value.is_empty() {
+                return None;
+            }
+        }
+        words.push(DsnWord {
+            key,
+            value,
+            start: pos(start),
+            end: pos(i),
+        });
+    }
+}
+
+/// Split the TLS parameters out of a connection string (URL or key=value DSN).
+/// Returns the string without them, plus their values (a later occurrence of
+/// a key wins over an earlier one).
+pub(crate) fn split_ssl_params(conn: &str) -> Result<(String, PgTlsOptions), ToolError> {
+    let mut opts = PgTlsOptions::default();
+    if let Some(prefix_len) = url_prefix_len(conn) {
+        let Some(q) = url_query_start(conn, prefix_len) else {
+            return Ok((conn.to_string(), opts));
+        };
+        let mut kept = Vec::new();
+        for pair in conn[q + 1..].split('&').filter(|p| !p.is_empty()) {
+            let handled = match pair.split_once('=') {
+                Some((k, v)) => match opts.slot(&decode(k)?) {
+                    Some(slot) => {
+                        *slot = Some(decode(v)?);
+                        true
+                    }
+                    None => false,
+                },
+                None => false,
+            };
+            if !handled {
+                kept.push(pair);
+            }
+        }
+        let mut out = conn[..q].to_string();
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
+        return Ok((out, opts));
+    }
+    let Some(words) = dsn_words(conn) else {
+        return Ok((conn.to_string(), opts));
+    };
+    let mut kept = Vec::new();
+    for w in &words {
+        match opts.slot(&w.key) {
+            Some(slot) => *slot = Some(w.value.clone()),
+            None => kept.push(&conn[w.start..w.end]),
+        }
+    }
+    Ok((kept.join(" "), opts))
+}
+
+/// Append TLS parameters to a connection string so they override any already
+/// in it (see [`split_ssl_params`]: the later occurrence wins).
+pub(crate) fn append_ssl_params(conn: &str, opts: &PgTlsOptions) -> String {
+    let mut out = conn.to_string();
+    let url = url_prefix_len(conn);
+    let mut has_query = url.and_then(|p| url_query_start(conn, p)).is_some();
+    for (key, value) in opts.pairs() {
+        let Some(value) = value else { continue };
+        if url.is_some() {
+            out.push(if has_query { '&' } else { '?' });
+            has_query = true;
+            out.push_str(&format!("{key}={}", encode_component(value)));
+        } else {
+            let escaped = value.replace('\\', "\\\\").replace('\'', "\\'");
+            if !out.trim().is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&format!("{key}='{escaped}'"));
+        }
+    }
+    out
+}
+
+/// Where trusted roots come from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum RootSource {
+    /// Bundled webpki roots + the OS native store.
+    System,
+    /// A PEM bundle on disk.
+    File(String),
+}
+
+/// Validated TLS settings for one connection target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ResolvedTls {
+    /// Effective mode (`require` + root file is already `verify-ca`).
+    pub mode: SslMode,
+    pub roots: RootSource,
+    /// `(sslcert, sslkey)` paths.
+    pub client_cert: Option<(String, String)>,
+}
+
+impl ResolvedTls {
+    pub(crate) fn resolve(opts: &PgTlsOptions) -> Result<Self, ToolError> {
+        let [(_, mode), (_, rootcert), (_, cert), (_, key)] = opts.pairs();
+        let roots = match rootcert.map(str::trim) {
+            None | Some("system") => RootSource::System,
+            Some(path) => RootSource::File(path.to_string()),
+        };
+        let mode = match mode {
+            Some(m) => SslMode::parse(m)?,
+            None if rootcert.map(str::trim) == Some("system") => SslMode::VerifyFull,
+            None => SslMode::Disable,
+        };
+        let mode = match (mode, &roots) {
+            // libpq: `require` with a root file behaves like `verify-ca`.
+            (SslMode::Require, RootSource::File(_)) => SslMode::VerifyCa,
+            (SslMode::Allow, _) => SslMode::Prefer,
+            (m, _) => m,
+        };
+        let client_cert = match (cert, key) {
+            (Some(c), Some(k)) => Some((c.to_string(), k.to_string())),
+            (None, None) => None,
+            _ => {
+                return Err(ToolError::Configuration(
+                    "Postgres sslcert and sslkey must be given together".to_string(),
+                ))
+            }
+        };
+        Ok(Self {
+            mode,
+            roots,
+            client_cert,
+        })
+    }
+
+    fn tokio_ssl_mode(&self) -> tokio_postgres::config::SslMode {
+        use tokio_postgres::config::SslMode as T;
+        match self.mode {
+            SslMode::Disable => T::Disable,
+            SslMode::Allow | SslMode::Prefer => T::Prefer,
+            SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => T::Require,
+        }
+    }
+
+    /// The server-certificate verifier for this mode (reads the root file for
+    /// `verify-ca` / `verify-full`).
+    fn server_verifier(
+        &self,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Arc<dyn ServerCertVerifier>, ToolError> {
+        Ok(match self.mode {
+            SslMode::Disable | SslMode::Allow | SslMode::Prefer | SslMode::Require => {
+                Arc::new(NoServerVerification(provider))
+            }
+            SslMode::VerifyCa => Arc::new(ChainOnlyVerifier {
+                roots: Arc::new(load_roots(&self.roots)?),
+                provider,
+            }),
+            SslMode::VerifyFull => WebPkiServerVerifier::builder_with_provider(
+                Arc::new(load_roots(&self.roots)?),
+                provider,
+            )
+            .build()
+            .map_err(|e| ToolError::Configuration(format!("Postgres TLS setup failed: {e}")))?,
+        })
+    }
+
+    /// Build the rustls connector (reads root / client-certificate files).
+    pub(crate) fn connector(&self) -> Result<PgTls, ToolError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ToolError::Configuration(format!("Postgres TLS setup failed: {e}")))?;
+        let builder = builder
+            .dangerous()
+            .with_custom_certificate_verifier(self.server_verifier(provider)?);
+        let config = match (&self.client_cert, self.mode) {
+            (_, SslMode::Disable) | (None, _) => builder.with_no_client_auth(),
+            (Some((cert, key)), _) => {
+                let certs = CertificateDer::pem_file_iter(cert)
+                    .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+                    .map_err(|e| {
+                        ToolError::Configuration(format!(
+                            "Failed to read Postgres sslcert {cert:?}: {e}"
+                        ))
+                    })?;
+                let key_der = PrivateKeyDer::from_pem_file(key).map_err(|e| {
+                    ToolError::Configuration(format!("Failed to read Postgres sslkey {key:?}: {e}"))
+                })?;
+                builder.with_client_auth_cert(certs, key_der).map_err(|e| {
+                    ToolError::Configuration(format!("Invalid Postgres client certificate: {e}"))
+                })?
+            }
+        };
+        Ok(MakeRustlsConnect::new(config))
+    }
+}
+
+fn load_roots(source: &RootSource) -> Result<RootCertStore, ToolError> {
+    match source {
+        RootSource::File(path) => {
+            let certs = CertificateDer::pem_file_iter(path)
+                .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+                .map_err(|e| {
+                    ToolError::Configuration(format!(
+                        "Failed to read Postgres sslrootcert {path:?}: {e}"
+                    ))
+                })?;
+            let mut roots = RootCertStore::empty();
+            let (added, _) = roots.add_parsable_certificates(certs);
+            if added == 0 {
+                return Err(ToolError::Configuration(format!(
+                    "Postgres sslrootcert {path:?} contains no usable certificate"
+                )));
+            }
+            Ok(roots)
+        }
+        RootSource::System => {
+            let mut roots = RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let native = rustls_native_certs::load_native_certs();
+            if !native.errors.is_empty() {
+                tracing::debug!(
+                    errors = native.errors.len(),
+                    "postgres TLS: some native root certificates could not be loaded"
+                );
+            }
+            roots.add_parsable_certificates(native.certs);
+            Ok(roots)
+        }
+    }
+}
+
+/// A parsed connection target: tokio-postgres config (TLS keys stripped,
+/// `ssl_mode` set) plus the validated TLS settings.
+#[derive(Debug, Clone)]
+pub(crate) struct PgTarget {
+    pub config: tokio_postgres::Config,
+    pub tls: ResolvedTls,
+}
+
+impl PgTarget {
+    /// Parse a connection string (URL or key=value).  No file or network IO.
+    pub(crate) fn parse(conn: &str) -> Result<Self, ToolError> {
+        let (stripped, opts) = split_ssl_params(conn)?;
+        let tls = ResolvedTls::resolve(&opts)?;
+        // tokio-postgres' parse errors name the option, never its value.
+        let mut config: tokio_postgres::Config = stripped.parse().map_err(|e| {
+            ToolError::Configuration(format!("Invalid Postgres connection string: {e}"))
+        })?;
+        config.ssl_mode(tls.tokio_ssl_mode());
+        Ok(Self { config, tls })
+    }
+
+    /// SHA-256 over every connection parameter (password and TLS options
+    /// included), so the pool map never stores a password as a key.
+    pub(crate) fn pool_key(&self) -> [u8; 32] {
+        fn field(h: &mut Sha256, bytes: &[u8]) {
+            h.update((bytes.len() as u64).to_be_bytes());
+            h.update(bytes);
+        }
+        let mut h = Sha256::new();
+        h.update(b"noetl-tools/postgres-pool/v1");
+        // `Config`'s Debug covers every field but redacts the password, which
+        // is therefore hashed separately.
+        field(&mut h, format!("{:?}", self.config).as_bytes());
+        match self.config.get_password() {
+            Some(pw) => {
+                h.update([1]);
+                field(&mut h, pw);
+            }
+            None => h.update([0]),
+        }
+        field(&mut h, self.tls.mode.as_str().as_bytes());
+        field(&mut h, format!("{:?}", self.tls).as_bytes());
+        h.finalize().into()
+    }
+
+    /// Open one connection (no pool).
+    pub(crate) async fn connect(
+        &self,
+    ) -> Result<
+        (
+            tokio_postgres::Client,
+            impl std::future::Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
+        ),
+        PgConnectError,
+    > {
+        let tls = self.tls.connector().map_err(PgConnectError::Config)?;
+        self.config
+            .connect(tls)
+            .await
+            .map_err(PgConnectError::Postgres)
+    }
+}
+
+/// Failure to open a single connection.
+#[derive(Debug)]
+pub(crate) enum PgConnectError {
+    /// Bad TLS configuration (unreadable root / client certificate file).
+    Config(ToolError),
+    /// The connection or handshake failed.
+    Postgres(tokio_postgres::Error),
+}
+
+/// Accepts any server certificate (`prefer` / `require`): encryption without
+/// authentication, as in libpq.  Handshake signatures are still checked.
+#[derive(Debug)]
+struct NoServerVerification(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for NoServerVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// `verify-ca`: the chain must lead to a trusted root; the hostname is not
+/// checked.
+#[derive(Debug)]
+struct ChainOnlyVerifier {
+    roots: Arc<RootCertStore>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for ChainOnlyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let cert = ParsedCertificate::try_from(end_entity)?;
+        verify_server_cert_signed_by_trust_anchor(
+            &cert,
+            &self.roots,
+            intermediates,
+            now,
+            self.provider.signature_verification_algorithms.all,
+        )?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(mode: Option<&str>, root: Option<&str>) -> PgTlsOptions {
+        PgTlsOptions {
+            sslmode: mode.map(str::to_string),
+            sslrootcert: root.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sslmode_parsing() {
+        for (s, m) in [
+            ("disable", SslMode::Disable),
+            ("allow", SslMode::Allow),
+            ("prefer", SslMode::Prefer),
+            ("require", SslMode::Require),
+            ("verify-ca", SslMode::VerifyCa),
+            ("Verify-Full", SslMode::VerifyFull),
+        ] {
+            assert_eq!(SslMode::parse(s).unwrap(), m);
+        }
+        let err = SslMode::parse("verify_full").unwrap_err().to_string();
+        assert!(
+            err.contains("verify_full") && err.contains("verify-full"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn default_is_plaintext_and_libpq_rules_apply() {
+        let r = |m, root| ResolvedTls::resolve(&opts(m, root)).unwrap();
+        assert_eq!(r(None, None).mode, SslMode::Disable);
+        assert_eq!(r(None, Some("/ca.pem")).mode, SslMode::Disable);
+        assert_eq!(r(None, Some("system")).mode, SslMode::VerifyFull);
+        assert_eq!(r(Some(""), None).mode, SslMode::Disable);
+        assert_eq!(r(Some("allow"), None).mode, SslMode::Prefer);
+        assert_eq!(r(Some("require"), None).mode, SslMode::Require);
+        // libpq: require + a root file = verify-ca.
+        let t = r(Some("require"), Some("/ca.pem"));
+        assert_eq!(t.mode, SslMode::VerifyCa);
+        assert_eq!(t.roots, RootSource::File("/ca.pem".into()));
+        // `system` is not a file: require stays require.
+        assert_eq!(r(Some("require"), Some("system")).mode, SslMode::Require);
+        assert_eq!(r(Some("require"), Some("system")).roots, RootSource::System);
+
+        let half = PgTlsOptions {
+            sslcert: Some("/c.pem".into()),
+            ..Default::default()
+        };
+        assert!(ResolvedTls::resolve(&half).is_err());
+        assert!(ResolvedTls::resolve(&opts(Some("bogus"), None)).is_err());
+    }
+
+    #[test]
+    fn url_params_are_stripped() {
+        let (s, o) = split_ssl_params(
+            "postgresql://u:p%3Fw@h:5432/db?application_name=x&sslmode=verify-full&sslrootcert=%2Ftmp%2Fca.pem&connect_timeout=5",
+        )
+        .unwrap();
+        assert_eq!(
+            s,
+            "postgresql://u:p%3Fw@h:5432/db?application_name=x&connect_timeout=5"
+        );
+        assert_eq!(o.sslmode.as_deref(), Some("verify-full"));
+        assert_eq!(o.sslrootcert.as_deref(), Some("/tmp/ca.pem"));
+
+        // Only TLS params: the `?` goes too.
+        let (s, o) = split_ssl_params("postgres://u@h/db?sslmode=require").unwrap();
+        assert_eq!(s, "postgres://u@h/db");
+        assert_eq!(o.sslmode.as_deref(), Some("require"));
+
+        // A raw `?` inside the credentials is not the query start.
+        let (s, o) = split_ssl_params("postgresql://u:a?b@h/db?sslmode=disable").unwrap();
+        assert_eq!(s, "postgresql://u:a?b@h/db");
+        assert_eq!(o.sslmode.as_deref(), Some("disable"));
+    }
+
+    #[test]
+    fn dsn_params_are_stripped() {
+        let (s, o) = split_ssl_params(
+            "host=h  user=u password='p w\\'x' sslmode = verify-ca sslrootcert='/a b/ca.pem' sslcert=/c sslkey=/k dbname=db",
+        )
+        .unwrap();
+        assert_eq!(s, "host=h user=u password='p w\\'x' dbname=db");
+        assert_eq!(o.sslmode.as_deref(), Some("verify-ca"));
+        assert_eq!(o.sslrootcert.as_deref(), Some("/a b/ca.pem"));
+        assert_eq!(o.sslcert.as_deref(), Some("/c"));
+        assert_eq!(o.sslkey.as_deref(), Some("/k"));
+        let cfg: tokio_postgres::Config = s.parse().unwrap();
+        assert_eq!(cfg.get_password(), Some(&b"p w'x"[..]));
+    }
+
+    #[test]
+    fn explicit_options_override_the_string() {
+        let over = opts(Some("verify-full"), Some("/x/ca.pem"));
+        for conn in [
+            "postgresql://u@h/db?sslmode=disable",
+            "postgresql://u@h/db",
+            "host=h sslmode=disable",
+        ] {
+            let t = PgTarget::parse(&append_ssl_params(conn, &over)).unwrap();
+            assert_eq!(t.tls.mode, SslMode::VerifyFull, "{conn}");
+            assert_eq!(t.tls.roots, RootSource::File("/x/ca.pem".into()));
+            assert_eq!(
+                t.config.get_ssl_mode(),
+                tokio_postgres::config::SslMode::Require
+            );
+        }
+        // Empty overrides leave the string alone.
+        assert_eq!(
+            append_ssl_params("host=h", &PgTlsOptions::default()),
+            "host=h"
+        );
+    }
+
+    #[test]
+    fn target_sets_tokio_ssl_mode_and_rejects_bad_values() {
+        use tokio_postgres::config::SslMode as T;
+        let m = |c: &str| PgTarget::parse(c).unwrap().config.get_ssl_mode();
+        assert_eq!(m("postgresql://u@h/db"), T::Disable);
+        assert_eq!(m("postgresql://u@h/db?sslmode=prefer"), T::Prefer);
+        assert_eq!(m("host=h sslmode=verify-ca"), T::Require);
+        let err = PgTarget::parse("postgresql://u:hunter2@h/db?sslmode=nope")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("hunter2"), "{err}");
+        let err = PgTarget::parse("postgresql://u:hunter2@h:notaport/db")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn credentials_are_encoded() {
+        let url = component_url("us@er", "p@ss/w:rd?#", "db.local", 5433, "my/db?");
+        let cfg: tokio_postgres::Config = url.parse().unwrap();
+        assert_eq!(cfg.get_user(), Some("us@er"));
+        assert_eq!(cfg.get_password(), Some(&b"p@ss/w:rd?#"[..]));
+        assert_eq!(cfg.get_dbname(), Some("my/db?"));
+        assert_eq!(cfg.get_ports(), &[5433]);
+        assert_eq!(
+            cfg.get_hosts(),
+            &[tokio_postgres::config::Host::Tcp("db.local".into())]
+        );
+        // TLS overrides then still parse.
+        let t = PgTarget::parse(&append_ssl_params(&url, &opts(Some("require"), None))).unwrap();
+        assert_eq!(t.config.get_password(), Some(&b"p@ss/w:rd?#"[..]));
+        assert_eq!(t.tls.mode, SslMode::Require);
+    }
+
+    #[test]
+    fn pool_key_separates_credentials_and_tls() {
+        let k = |c: &str| PgTarget::parse(c).unwrap().pool_key();
+        let base = k("postgresql://u:a@h/db");
+        assert_eq!(base, k("postgresql://u:a@h/db"));
+        assert_ne!(base, k("postgresql://u:b@h/db"));
+        assert_ne!(base, k("postgresql://u@h/db"));
+        assert_ne!(base, k("postgresql://v:a@h/db"));
+        assert_ne!(base, k("postgresql://u:a@h/db?sslmode=require"));
+        assert_ne!(
+            k("postgresql://u:a@h/db?sslmode=verify-full&sslrootcert=/a.pem"),
+            k("postgresql://u:a@h/db?sslmode=verify-full&sslrootcert=/b.pem")
+        );
+        // URL and DSN spellings of the same target share a pool.
+        assert_eq!(base, k("host=h port=5432 user=u password=a dbname=db"));
+    }
+
+    fn fixture(name: &str) -> String {
+        format!(
+            "{}/tests/fixtures/pg-tls/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    /// Run the verifier `mode` + `sslrootcert` select against the fixture
+    /// server certificate (issued by `ca.pem` for `localhost` only).
+    fn verify(mode: &str, root: Option<&str>, host: &str) -> Result<(), rustls::Error> {
+        let root = root.map(fixture);
+        let tls = ResolvedTls::resolve(&opts(Some(mode), root.as_deref())).unwrap();
+        let verifier = tls
+            .server_verifier(Arc::new(rustls::crypto::ring::default_provider()))
+            .unwrap();
+        let cert = CertificateDer::from_pem_file(fixture("server.pem")).unwrap();
+        let name = ServerName::try_from(host.to_string()).unwrap();
+        verifier
+            .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+            .map(|_| ())
+    }
+
+    #[test]
+    fn verify_full_checks_chain_and_hostname() {
+        assert!(verify("verify-full", Some("ca.pem"), "localhost").is_ok());
+        assert!(verify("verify-full", Some("ca.pem"), "127.0.0.1").is_err());
+        assert!(verify("verify-full", Some("ca.pem"), "db.example.com").is_err());
+        assert!(verify("verify-full", Some("other-ca.pem"), "localhost").is_err());
+        // The public roots do not know the test CA.
+        assert!(verify("verify-full", None, "localhost").is_err());
+    }
+
+    #[test]
+    fn verify_ca_checks_chain_only() {
+        assert!(verify("verify-ca", Some("ca.pem"), "localhost").is_ok());
+        assert!(verify("verify-ca", Some("ca.pem"), "127.0.0.1").is_ok());
+        assert!(verify("verify-ca", Some("ca.pem"), "db.example.com").is_ok());
+        assert!(verify("verify-ca", Some("other-ca.pem"), "localhost").is_err());
+        // require + a root file is verify-ca (libpq).
+        assert!(verify("require", Some("ca.pem"), "127.0.0.1").is_ok());
+        assert!(verify("require", Some("other-ca.pem"), "localhost").is_err());
+    }
+
+    #[test]
+    fn require_and_prefer_do_not_verify() {
+        for mode in ["require", "prefer", "allow"] {
+            assert!(verify(mode, None, "db.example.com").is_ok(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn connector_builds_without_process_default_provider() {
+        for mode in ["disable", "prefer", "require"] {
+            ResolvedTls::resolve(&opts(Some(mode), None))
+                .unwrap()
+                .connector()
+                .unwrap();
+        }
+        ResolvedTls::resolve(&opts(Some("verify-full"), Some("system")))
+            .unwrap()
+            .connector()
+            .unwrap();
+        let err = ResolvedTls::resolve(&opts(Some("verify-ca"), Some("/nonexistent/ca.pem")))
+            .unwrap()
+            .connector()
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("sslrootcert"), "{err}");
+        ResolvedTls::resolve(&opts(Some("verify-ca"), Some(&fixture("ca.pem"))))
+            .unwrap()
+            .connector()
+            .unwrap();
+        let client = PgTlsOptions {
+            sslmode: Some("require".into()),
+            sslcert: Some("/nonexistent/client.pem".into()),
+            sslkey: Some("/nonexistent/client.key".into()),
+            ..Default::default()
+        };
+        let err = ResolvedTls::resolve(&client)
+            .unwrap()
+            .connector()
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("sslcert"), "{err}");
+    }
+}

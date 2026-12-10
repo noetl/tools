@@ -166,6 +166,18 @@ duckdb = { version = "1.1", features = ["bundled"], optional = true }
 # PostgreSQL (async)
 deadpool-postgres = "0.14"
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chrono-0_4", "with-uuid-1"] }
+# TLS for the `postgres` tool and the Postgres side of `transfer` (libpq-style
+# `sslmode`, see `src/tools/postgres_tls.rs`).  Default features are off, so it
+# enables no crypto provider of its own: the rustls `ring` provider already in
+# the graph (reqwest / kube / async-nats) is passed in explicitly.  Roots come
+# from `webpki-roots` + `rustls-native-certs`, both already in the lock.
+tokio-postgres-rustls = { version = "0.14", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+# Percent-encode credentials when a Postgres URL is built from components
+# (already in the graph via tokio-postgres).
+percent-encoding = "2"
+rustls-native-certs = "0.8"
 
 # Kubernetes (for script tool)
 kube = { version = "0.98", features = ["runtime", "client", "derive"] }

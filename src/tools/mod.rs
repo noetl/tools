@@ -43,6 +43,7 @@ mod nats;
 mod noop;
 mod playbook;
 mod postgres;
+mod postgres_tls;
 mod provider;
 mod python;
 pub mod remote_agent;
