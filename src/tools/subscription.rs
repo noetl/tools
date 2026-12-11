@@ -114,7 +114,9 @@ pub struct SubscriptionConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch: Option<u32>,
 
-    /// Max wait for the drain. Default 1000ms; capped at 5000ms.
+    /// Max wait for the drain. Default 1000ms; capped at 5000ms.  For the
+    /// Pub/Sub `publish` / `extend` operations this is the request deadline
+    /// instead: default 30000 / 10000 ms (also for `0`), capped at 600000 ms.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 
@@ -582,7 +584,10 @@ impl SubscriptionTool {
                 &req.subscription,
                 &req.ack_ids,
                 req.ack_deadline_seconds,
-                Some(pubsub_ops::request_timeout(cfg)),
+                Some(pubsub_ops::request_timeout(
+                    cfg,
+                    pubsub_ops::EXTEND_TIMEOUT_DEFAULT_MS,
+                )),
             )
             .await?;
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -649,7 +654,10 @@ impl SubscriptionTool {
             .publish(
                 &req.topic,
                 &req.messages,
-                Some(pubsub_ops::request_timeout(cfg)),
+                Some(pubsub_ops::request_timeout(
+                    cfg,
+                    pubsub_ops::PUBLISH_TIMEOUT_DEFAULT_MS,
+                )),
             )
             .await?;
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -703,7 +711,6 @@ mod pubsub_ops {
     use crate::tools::source::pubsub::{
         resolve_resource, PubSubClient, ACK_DEADLINE_MAX_SECS, PUBLISH_BATCH_MAX,
     };
-    use crate::tools::source::{clamp_timeout_ms_for, PUBSUB_POLL_TIMEOUT_DEFAULT_MS};
 
     /// Keys accepted on one entry of the `messages` batch.
     const MESSAGE_KEYS: &[&str] = &["data", "attributes", "ordering_key", "data_encoding"];
@@ -733,13 +740,28 @@ mod pubsub_ops {
         PubSubClient::new(cfg.endpoint.clone(), bearer(cfg, ctx))
     }
 
-    /// Client deadline for one `publish` / `modifyAckDeadline` call:
-    /// `timeout_ms` (default and cap 5000) plus the same 500 ms buffer
-    /// `poll` uses.
-    pub(super) fn request_timeout(cfg: &SubscriptionConfig) -> Duration {
-        Duration::from_millis(
-            clamp_timeout_ms_for(cfg.timeout_ms, PUBSUB_POLL_TIMEOUT_DEFAULT_MS) + 500,
-        )
+    /// Default client deadline for `publish` (a large batch on a slow link
+    /// needs room; the Google client libraries use 60 s).
+    pub(super) const PUBLISH_TIMEOUT_DEFAULT_MS: u64 = 30_000;
+    /// Default client deadline for `extend` (`modifyAckDeadline`).
+    pub(super) const EXTEND_TIMEOUT_DEFAULT_MS: u64 = 10_000;
+    /// Upper clamp on the `publish` / `extend` client deadline.
+    pub(super) const REQUEST_TIMEOUT_MAX_MS: u64 = 600_000;
+
+    /// Client deadline for one `publish` / `modifyAckDeadline` call.
+    ///
+    /// Unlike `poll` (where an empty wait is normal and the 5 s drain cap
+    /// protects the worker slot), these are single request/response calls:
+    /// `timeout_ms` is honored as is, unset or `0` means `default_ms`, and
+    /// the value is clamped to [`REQUEST_TIMEOUT_MAX_MS`].  A `publish` that
+    /// times out may still have been accepted by the server, so a retry can
+    /// publish duplicates.
+    pub(super) fn request_timeout(cfg: &SubscriptionConfig, default_ms: u64) -> Duration {
+        let ms = match cfg.timeout_ms {
+            None | Some(0) => default_ms,
+            Some(ms) => ms.min(REQUEST_TIMEOUT_MAX_MS),
+        };
+        Duration::from_millis(ms)
     }
 
     /// Full subscription path from `subscription` (+ `project`).
@@ -1411,6 +1433,51 @@ mod tests {
             "source": "pubsub", "topic": "t", "project": "p/q", "data": "x",
         })));
         assert!(e.contains("'project'"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_extend_timeout_default_and_clamp() {
+        use pubsub_ops::{
+            request_timeout, EXTEND_TIMEOUT_DEFAULT_MS, PUBLISH_TIMEOUT_DEFAULT_MS,
+            REQUEST_TIMEOUT_MAX_MS,
+        };
+        use std::time::Duration;
+        let cfg = |t: Option<u64>| {
+            let mut v = serde_json::json!({ "source": "pubsub", "operation": "publish" });
+            if let Some(t) = t {
+                v["timeout_ms"] = serde_json::json!(t);
+            }
+            cfg_from(v)
+        };
+        // Unset and 0 use the per-operation default.
+        for t in [None, Some(0)] {
+            assert_eq!(
+                request_timeout(&cfg(t), PUBLISH_TIMEOUT_DEFAULT_MS),
+                Duration::from_millis(30_000)
+            );
+            assert_eq!(
+                request_timeout(&cfg(t), EXTEND_TIMEOUT_DEFAULT_MS),
+                Duration::from_millis(10_000)
+            );
+        }
+        // Honored above the 5 s poll cap, and below the default.
+        assert_eq!(
+            request_timeout(&cfg(Some(120_000)), PUBLISH_TIMEOUT_DEFAULT_MS),
+            Duration::from_millis(120_000)
+        );
+        assert_eq!(
+            request_timeout(&cfg(Some(500)), PUBLISH_TIMEOUT_DEFAULT_MS),
+            Duration::from_millis(500)
+        );
+        // Clamped at the upper bound.
+        assert_eq!(REQUEST_TIMEOUT_MAX_MS, 600_000);
+        for t in [600_001, u64::MAX] {
+            assert_eq!(
+                request_timeout(&cfg(Some(t)), EXTEND_TIMEOUT_DEFAULT_MS),
+                Duration::from_millis(REQUEST_TIMEOUT_MAX_MS)
+            );
+        }
     }
 
     #[cfg(feature = "pubsub")]

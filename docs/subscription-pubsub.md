@@ -28,11 +28,22 @@ These work the same way for every operation.
 | `project` | GCP project for short `subscription` / `topic` names. |
 | `subscription` | Full `projects/<p>/subscriptions/<s>`, or a short `<s>` combined with `project`.  Required for `poll` / `ack` / `nack` / `term` / `extend`, **not** for `publish`. |
 | `topic` | Full `projects/<p>/topics/<t>`, or a short `<t>` combined with `project`.  Required for `publish`. |
-| `timeout_ms` | Client deadline for `publish` / `extend`: `timeout_ms + 500` ms.  The default and the cap are both 5000 ms. |
+| `timeout_ms` | Client deadline for `publish` / `extend`.  Unset or `0` uses the default: 30000 ms for `publish` and 10000 ms for `extend`.  Larger values are honored up to a cap of 600000 ms (the 5000 ms cap applies only to `poll`).  **If a `publish` times out, you cannot tell whether it happened:** the server may already have accepted the messages, so retrying the step can publish them twice.  Make consumers idempotent, for example by deduplicating on an attribute. |
 
-The tool validates names before it sends anything.  A full path must be
-exactly `projects/<project>/<topics|subscriptions>/<name>`.  A short name and
-the project must be non-empty and must not contain `/` or whitespace.
+The tool validates names before it sends anything, so a templated value
+cannot inject URL syntax (`?`, `#`, `/`, `..`, percent-escapes) into the
+request path.  A full path must be exactly
+`projects/<project>/<topics|subscriptions>/<name>`, and every segment is
+checked:
+
+- **Topic and subscription ids** start with an ASCII letter and contain at
+  most 255 characters of `[A-Za-z0-9-_.~+]`.  They must not start with
+  `goog`.  Google also allows `%`, but this tool rejects it so that a name
+  cannot carry an encoded sequence such as `%2F`.  Google's 3-character
+  minimum is left for the server to enforce.
+- **Project ids** start with a lowercase letter or a digit and contain only
+  `[a-z0-9-.:]`, which also allows domain-scoped ids such as
+  `example.com:my-project`.  The limit is 128 characters.
 
 Error messages are redacted.  Transport errors go through
 `redact::reqwest_error`.  A non-2xx response body is passed through
@@ -63,7 +74,7 @@ step error.  Tokens are never logged.
     topic: orders
     data: { order_id: 42, total: 9.5 }
     attributes: { kind: order.created, tenant: acme }
-    ordering_key: customer-7      # topic subscribers need message ordering enabled
+    ordering_key: customer-7      # the subscription needs enableMessageOrdering
 
 # Batch (max 1000 messages per call)
 - step: emit_batch
@@ -164,7 +175,7 @@ meantime.  `0` releases the messages for immediate redelivery, the same as
 |---|---|---|
 | `subscription` | string | required (full path or short name + `project`) |
 | `ack_ids` | array of string | handles from an `ack: defer` poll |
-| `ack_id` | string | a single handle, merged with `ack_ids`; at least one id is required (`ack` / `nack` / `term` also accept it) |
+| `ack_id` | string | a single handle, merged with `ack_ids`.  `extend` needs at least one id between the two fields.  `ack` / `nack` / `term` also accept `ack_id`, but with no ids at all they succeed without doing anything. |
 | `ack_deadline_seconds` | integer | required, `0..=600` |
 
 Response:

@@ -47,6 +47,9 @@ enum PubSubAuth {
 pub const PUBLISH_BATCH_MAX: usize = 1000;
 /// Maximum `ackDeadlineSeconds` accepted by `modifyAckDeadline`.
 pub const ACK_DEADLINE_MAX_SECS: i64 = 600;
+/// Client deadline for the out-of-band `ack` / `nack` / `term` calls, so a
+/// stalled connection cannot hold the worker slot forever.
+const DISPOSE_TIMEOUT_SECS: u64 = 10;
 
 /// Shared Pub/Sub REST plumbing: endpoint resolution (real API / emulator /
 /// `PUBSUB_EMULATOR_HOST`), auth (ADC / bearer token / emulator no-auth),
@@ -288,11 +291,76 @@ fn scrub_body(body: &str, bearer: Option<&str>) -> String {
     redact::redact_url(&out)
 }
 
+/// Maximum length of a topic / subscription id (Pub/Sub naming rules).
+const RESOURCE_ID_MAX_LEN: usize = 255;
+/// Generous upper bound for a project id (plain ids are at most 30 chars;
+/// domain-scoped `example.com:proj` ids are longer).
+const PROJECT_ID_MAX_LEN: usize = 128;
+
+/// Validate a topic / subscription id against Pub/Sub's naming rules: starts
+/// with an ASCII letter, at most 255 chars of `[A-Za-z0-9-_.~+]`, and not
+/// starting with `goog`.
+///
+/// This is stricter than Google on one point: `%` is rejected, so a name can
+/// never carry a percent-encoded sequence (`%2F`, `%3F`, ...) into the
+/// request path.  It is looser on another: the 3-char minimum is left to the
+/// server.  Together the rules make URL injection impossible: no `/`, `?`,
+/// `#`, `%`, `:`, `\`, whitespace, control characters or `.` / `..`
+/// segments can reach the `{endpoint}/v1/{resource}:{verb}` URL.
+fn check_resource_id(field: &str, kind: &str, id: &str) -> Result<(), ToolError> {
+    let first_ok = id.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    let chars_ok = id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+'));
+    if first_ok
+        && chars_ok
+        && id.len() <= RESOURCE_ID_MAX_LEN
+        && !id.to_ascii_lowercase().starts_with("goog")
+    {
+        return Ok(());
+    }
+    Err(ToolError::Configuration(format!(
+        "subscription[pubsub] '{}' {} id '{}' is invalid: it must start with a letter, \
+         be at most {} characters of [A-Za-z0-9-_.~+] ('%' is not accepted) and not start \
+         with 'goog' (or pass the full 'projects/<project>/{}/<name>' path)",
+        field,
+        kind.trim_end_matches('s'),
+        id,
+        RESOURCE_ID_MAX_LEN,
+        kind
+    )))
+}
+
+/// Validate a project id: starts with a lowercase letter or digit, then
+/// `[a-z0-9-.:]` (the `.` / `:` allow domain-scoped `example.com:proj`
+/// ids).  Rejects `.` / `..` and every URL-syntax character.
+///
+/// `origin` names where the value came from, for the error message.
+fn check_project_id(origin: &str, project: &str) -> Result<(), ToolError> {
+    let first_ok = project
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let chars_ok = project
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | ':'));
+    if first_ok && chars_ok && project.len() <= PROJECT_ID_MAX_LEN {
+        return Ok(());
+    }
+    Err(ToolError::Configuration(format!(
+        "subscription[pubsub] {} '{}' is invalid: a project id must start with a lowercase \
+         letter or digit and contain only [a-z0-9-.:] (at most {} characters)",
+        origin, project, PROJECT_ID_MAX_LEN
+    )))
+}
+
 /// Resolve a Pub/Sub resource name to its full path.
 ///
 /// `kind` is the collection (`"topics"` / `"subscriptions"`).  `value` is
 /// either the full `projects/<p>/<kind>/<name>` path (used as is once its
-/// shape is validated) or a short `<name>` combined with `project`.
+/// shape and segments are validated) or a short `<name>` combined with
+/// `project`.  Every segment is checked by [`check_project_id`] /
+/// [`check_resource_id`], so the result is safe to paste into a URL path.
 pub fn resolve_resource(
     kind: &str,
     field: &str,
@@ -300,8 +368,6 @@ pub fn resolve_resource(
     project: Option<&str>,
 ) -> Result<String, ToolError> {
     let value = value.trim();
-    let bad_segment =
-        |s: &str| s.is_empty() || s.contains('/') || s.chars().any(char::is_whitespace);
     if value.is_empty() {
         return Err(ToolError::Configuration(format!(
             "subscription[pubsub] '{}' must not be empty",
@@ -310,11 +376,7 @@ pub fn resolve_resource(
     }
     if value.starts_with("projects/") {
         let parts: Vec<&str> = value.split('/').collect();
-        let ok = parts.len() == 4
-            && parts[0] == "projects"
-            && parts[2] == kind
-            && !bad_segment(parts[1])
-            && !bad_segment(parts[3]);
+        let ok = parts.len() == 4 && parts[0] == "projects" && parts[2] == kind;
         if !ok {
             return Err(ToolError::Configuration(format!(
                 "subscription[pubsub] '{}' must be 'projects/<project>/{}/<name>' or a short \
@@ -322,15 +384,18 @@ pub fn resolve_resource(
                 field, kind, value
             )));
         }
+        check_project_id(&format!("project in '{}'", field), parts[1])?;
+        check_resource_id(field, kind, parts[3])?;
         return Ok(value.to_string());
     }
-    if bad_segment(value) {
+    if value.contains('/') {
         return Err(ToolError::Configuration(format!(
-            "subscription[pubsub] '{}' short name must not contain '/' or whitespace \
+            "subscription[pubsub] '{}' short name must not contain '/' \
              (use the full 'projects/<project>/{}/<name>' path), got '{}'",
             field, kind, value
         )));
     }
+    check_resource_id(field, kind, value)?;
     let project = project
         .map(str::trim)
         .filter(|p| !p.is_empty())
@@ -341,12 +406,7 @@ pub fn resolve_resource(
                 field, value, kind
             ))
         })?;
-    if bad_segment(project) {
-        return Err(ToolError::Configuration(format!(
-            "subscription[pubsub] 'project' must not contain '/' or whitespace, got '{}'",
-            project
-        )));
-    }
+    check_project_id("'project'", project)?;
     Ok(format!("projects/{}/{}/{}", project, kind, value))
 }
 
@@ -536,10 +596,9 @@ impl SourceClient for PubSubSource {
             return Ok(AckReport::default());
         }
         let (verb, payload): (&str, serde_json::Value) = match disposition {
-            AckDisposition::Ack | AckDisposition::Term => (
-                "acknowledge",
-                serde_json::json!({ "ackIds": ack_ids }),
-            ),
+            AckDisposition::Ack | AckDisposition::Term => {
+                ("acknowledge", serde_json::json!({ "ackIds": ack_ids }))
+            }
             AckDisposition::Nack { delay_ms } => {
                 let secs = delay_ms.map(|ms| (ms / 1000) as i64).unwrap_or(0);
                 (
@@ -550,7 +609,12 @@ impl SourceClient for PubSubSource {
         };
 
         self.http
-            .post(&self.subscription, verb, &payload, None)
+            .post(
+                &self.subscription,
+                verb,
+                &payload,
+                Some(Duration::from_secs(DISPOSE_TIMEOUT_SECS)),
+            )
             .await?;
         Ok(AckReport {
             disposed: ack_ids.len(),
@@ -644,6 +708,103 @@ mod tests {
         }
         assert!(resolve_resource("topics", "topic", "t", None).is_err());
         assert!(resolve_resource("topics", "topic", "t", Some("")).is_err());
+    }
+
+    #[test]
+    fn resolve_resource_rejects_url_injection() {
+        // Short topic / subscription names.
+        for bad in [
+            "t?x=1",
+            "t#",
+            "t#frag",
+            "t%2F..",
+            "t%3Fx",
+            "..",
+            ".",
+            ".t",
+            "t:publish",
+            "t\\x",
+            "t\tx",
+            "t\nx",
+            "t\u{7f}",
+            "t x",
+            "1topic",
+            "-t",
+            "goog-t",
+            "GOOGt",
+            "t&x",
+            "t;x",
+            "t@x",
+            "t=x",
+            "t\"x",
+            "t\u{e9}",
+        ] {
+            for (kind, field) in [("topics", "topic"), ("subscriptions", "subscription")] {
+                assert!(
+                    resolve_resource(kind, field, bad, Some("p")).is_err(),
+                    "short {kind} {bad:?} should be rejected"
+                );
+            }
+        }
+        // Full paths with a bad id or project segment.
+        for bad in [
+            "projects/p/topics/t?x=1",
+            "projects/p/topics/t#",
+            "projects/p/topics/t%2F..",
+            "projects/../topics/t",
+            "projects/./topics/t",
+            "projects/p?x/topics/t",
+            "projects/p#/topics/t",
+            "projects/p%2F/topics/t",
+            "projects/P/topics/t",
+            "projects/p q/topics/t",
+            "projects/p/topics/..",
+            "projects/p/topics/.",
+        ] {
+            assert!(
+                resolve_resource("topics", "topic", bad, None).is_err(),
+                "full path {bad:?} should be rejected"
+            );
+        }
+        // Bad `project` with a short name.
+        for bad in [
+            "..", ".", "p?x", "p#", "p%2F", "p/q", "P", "p q", "p\\q", "-p", ":p", "p\u{0}",
+        ] {
+            let e = resolve_resource("topics", "topic", "t", Some(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("'project'"), "{bad:?}: {e}");
+        }
+        // Over-long id.
+        let long = format!("t{}", "a".repeat(RESOURCE_ID_MAX_LEN));
+        assert!(resolve_resource("topics", "topic", &long, Some("p")).is_err());
+    }
+
+    #[test]
+    fn resolve_resource_accepts_documented_charset() {
+        for ok in ["t", "orders", "A-b_c.d~e+f", "sub_0123abc", "Topic.v2"] {
+            assert_eq!(
+                resolve_resource("topics", "topic", ok, Some("my-proj")).unwrap(),
+                format!("projects/my-proj/topics/{ok}")
+            );
+        }
+        let max = format!("t{}", "a".repeat(RESOURCE_ID_MAX_LEN - 1));
+        assert!(resolve_resource("topics", "topic", &max, Some("p")).is_ok());
+        // Domain-scoped and numeric projects.
+        assert_eq!(
+            resolve_resource(
+                "topics",
+                "topic",
+                "projects/example.com:proj/topics/t",
+                None
+            )
+            .unwrap(),
+            "projects/example.com:proj/topics/t"
+        );
+        assert_eq!(
+            resolve_resource("subscriptions", "subscription", "s", Some("123456789")).unwrap(),
+            "projects/123456789/subscriptions/s"
+        );
     }
 
     #[test]
