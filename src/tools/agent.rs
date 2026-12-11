@@ -42,9 +42,11 @@
 //! Claude subscription included — instead of an API key.  Claude Code runs its
 //! own tool loop, so `tools:` and `auth:` are refused; grant tools with
 //! `allowed_tools` (Claude Code tool names / `mcp__<server>__<tool>`) and MCP
-//! servers with `mcp_config`.  `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` are
-//! removed from the child's environment so the run cannot silently switch to
-//! API billing.  The run is bounded by the step `timeout` (default 300 s).
+//! servers with `mcp_config`.  The child's environment is the worker's,
+//! filtered by [`crate::subprocess_env`] (worker secrets are never inherited),
+//! and `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` are additionally removed
+//! so the run cannot silently switch to API billing.  The run is bounded by
+//! the step `timeout` (default 300 s).
 //!
 //! ```yaml
 //! tool:
@@ -921,9 +923,13 @@ impl AgentSession {
 
         let bin = self.config.claude_bin.as_deref().unwrap_or("claude");
         let mut cmd = tokio::process::Command::new(bin);
+        // Filtered inherited env (noetl/noetl#84 F6), then the claude-code
+        // specific API-key stripping on top.  This step has no `env:` block.
         cmd.args(self.claude_code_args())
-            .env_remove("ANTHROPIC_API_KEY")
-            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_clear()
+            .envs(claude_code_env(
+                crate::subprocess_env::filtered_process_env(),
+            ))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1049,6 +1055,26 @@ impl AgentSession {
         }
         body
     }
+}
+
+/// Variables removed from the claude-code child so the run cannot silently
+/// switch from the signed-in account to API billing.
+const CLAUDE_CODE_STRIPPED_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/// Environment for the claude-code child: the (already filtered) inherited
+/// env minus [`CLAUDE_CODE_STRIPPED_ENV`].  Compared case-insensitively, which
+/// matches the former `env_remove` on Windows and is stricter on Unix.
+fn claude_code_env(
+    base: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    base.into_iter()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            !CLAUDE_CODE_STRIPPED_ENV
+                .iter()
+                .any(|s| name.eq_ignore_ascii_case(s))
+        })
+        .collect()
 }
 
 /// Put a prompt-cache breakpoint on the last content block of the last
@@ -1377,8 +1403,9 @@ mod tests {
         assert!(err.to_string().contains("max_turns=1"), "{err}");
     }
 
-    /// Write an executable fake `claude` that echoes its stdin, argv and the
-    /// API-key env var back inside a Claude Code JSON result.
+    /// Write an executable fake `claude` that echoes its stdin, argv, the
+    /// API-key env var and two F6 probe vars (a denied worker secret and an
+    /// ordinary var) back inside a Claude Code JSON result.
     fn fake_claude(name: &str, is_error: bool) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let dir =
@@ -1389,9 +1416,10 @@ mod tests {
             &path,
             format!(
                 "#!/bin/sh\nprompt=$(cat)\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\
-                 \"is_error\":{},\"num_turns\":2,\"result\":\"prompt=%s args=%s key=%s\",\
+                 \"is_error\":{},\"num_turns\":2,\"result\":\"prompt=%s args=%s key=%s tok=%s plain=%s\",\
                  \"usage\":{{\"input_tokens\":3,\"output_tokens\":4}},\"permission_denials\":[]}}' \
-                 \"$prompt\" \"$*\" \"${{ANTHROPIC_API_KEY:-none}}\"\n",
+                 \"$prompt\" \"$*\" \"${{ANTHROPIC_API_KEY:-none}}\" \
+                 \"${{NOETL_INTERNAL_API_TOKEN_F6_AGENT_TEST:-unset}}\" \"${{F6_AGENT_PLAIN_TEST:-unset}}\"\n",
                 is_error
             ),
         )
@@ -1413,11 +1441,54 @@ mod tests {
         tool_config(body, false)
     }
 
+    #[test]
+    fn claude_code_env_strips_anthropic_credentials_only() {
+        use std::ffi::OsString;
+        let base: Vec<(OsString, OsString)> = [
+            ("PATH", "/bin"),
+            ("ANTHROPIC_API_KEY", "k"),
+            ("ANTHROPIC_AUTH_TOKEN", "t"),
+            ("anthropic_api_key", "k"),
+            ("ANTHROPIC_MODEL", "m"),
+            ("HOME", "/h"),
+        ]
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+        let names: Vec<String> = claude_code_env(base)
+            .into_iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["PATH", "ANTHROPIC_MODEL", "HOME"]);
+    }
+
+    /// The claude-code child gets the filtered env: no worker secrets.
+    #[test]
+    fn claude_code_env_composes_with_subprocess_filter() {
+        use crate::subprocess_env::{filter_env, SubprocessEnvConfig};
+        use std::ffi::OsString;
+        let base: Vec<(OsString, OsString)> = [
+            ("PATH", "/bin"),
+            ("NOETL_INTERNAL_API_TOKEN", "x"),
+            ("NATS_URL", "x"),
+            ("ANTHROPIC_API_KEY", "k"),
+        ]
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+        let out = claude_code_env(filter_env(base, &SubprocessEnvConfig::default()));
+        assert_eq!(out, vec![(OsString::from("PATH"), OsString::from("/bin"))]);
+    }
+
     #[tokio::test]
     async fn claude_code_runs_cli_with_prompt_on_stdin_and_no_api_key() {
         let bin = fake_claude("ok", false);
+        let guard = crate::subprocess_env::TEST_ENV_LOCK.lock().await;
         // The child must not see an API key even when the parent has one.
         std::env::set_var("ANTHROPIC_API_KEY", "must-not-leak");
+        // noetl/noetl#84 F6: nor a worker secret; ordinary vars still pass.
+        std::env::set_var("NOETL_INTERNAL_API_TOKEN_F6_AGENT_TEST", "secret-token");
+        std::env::set_var("F6_AGENT_PLAIN_TEST", "visible");
         let cfg = claude_code_config(
             bin.to_str().unwrap(),
             serde_json::json!({
@@ -1428,9 +1499,14 @@ mod tests {
         );
         let result = AgentTool::new()
             .execute(&cfg, &ExecutionContext::default())
-            .await
-            .unwrap();
+            .await;
+        // Clean up before unwrapping so a failed run cannot leave the test
+        // variables set for other tests (the tokio Mutex is not poisoned).
         std::env::remove_var("ANTHROPIC_API_KEY");
+        std::env::remove_var("NOETL_INTERNAL_API_TOKEN_F6_AGENT_TEST");
+        std::env::remove_var("F6_AGENT_PLAIN_TEST");
+        drop(guard);
+        let result = result.unwrap();
         let data = result.data.unwrap();
         let text = data["text"].as_str().unwrap();
         assert!(text.contains("prompt=hello"), "{text}");
@@ -1438,6 +1514,13 @@ mod tests {
             text.contains("key=none"),
             "API key leaked to claude: {text}"
         );
+        assert!(
+            text.contains("tok=unset"),
+            "worker secret leaked to claude: {text}"
+        );
+        if crate::subprocess_env::ambient_mode_is_default() {
+            assert!(text.contains("plain=visible"), "{text}");
+        }
         assert!(
             text.contains("-p --output-format json --no-session-persistence --model claude-test"),
             "{text}"

@@ -26,6 +26,7 @@ pub mod registry;
 pub mod result;
 pub mod retry;
 pub mod spool;
+pub mod subprocess_env;
 pub mod template;
 pub mod tools;
 

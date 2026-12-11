@@ -1,4 +1,9 @@
 //! Python script execution tool.
+//!
+//! The child does not inherit the worker environment verbatim: it is filtered
+//! by [`crate::subprocess_env`] (worker secrets such as
+//! `NOETL_INTERNAL_API_TOKEN*` / `NATS_*` are stripped; see
+//! `docs/subprocess-environment.md`), and the step `env:` is applied last.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -667,7 +672,13 @@ except Exception as __noetl_err:
             cmd.current_dir(dir);
         }
 
-        // Set environment variables
+        // Inherited environment: filtered (noetl/noetl#84 F6).  env_clear()
+        // must precede every other .env() call or it would wipe them.
+        cmd.env_clear();
+        cmd.envs(crate::subprocess_env::filtered_process_env());
+
+        // Step-level `env:` LAST: explicit playbook intent, may set any name
+        // (including ones the filter denies for implicit inheritance).
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -711,14 +722,20 @@ except Exception as __noetl_err:
                     if let Some(pid) = child_id {
                         #[cfg(unix)]
                         {
+                            // Same filtered env as every tool child, for
+                            // consistency (noetl/noetl#84 F6).
                             let _ = std::process::Command::new("kill")
                                 .args(["-9", &pid.to_string()])
+                                .env_clear()
+                                .envs(crate::subprocess_env::filtered_process_env())
                                 .spawn();
                         }
                         #[cfg(windows)]
                         {
                             let _ = std::process::Command::new("taskkill")
                                 .args(["/F", "/PID", &pid.to_string()])
+                                .env_clear()
+                                .envs(crate::subprocess_env::filtered_process_env())
                                 .spawn();
                         }
                     }
@@ -1314,6 +1331,50 @@ def main(**kwargs):
         // data has the result.
         let data = result.data.expect("captured result");
         assert_eq!(data.get("ok").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    /// noetl/noetl#84 F6: worker secrets in the parent env do not reach the
+    /// python child; step `env:` is applied last and wins.
+    #[tokio::test]
+    async fn test_python_does_not_inherit_worker_secrets() {
+        if !crate::subprocess_env::ambient_mode_is_default() {
+            return;
+        }
+        let tok = "NOETL_INTERNAL_API_TOKEN_F6_PY_TEST";
+        let nats = "NATS_PASSWORD_F6_PY_TEST";
+        let plain = "F6_PY_PLAIN_TEST";
+        let explicit = "NOETL_SERVER_URL";
+        let code = format!(
+            "import os\nresult = [os.environ.get(n, 'unset') for n in ('{tok}', '{nats}', '{plain}', '{explicit}')]"
+        );
+        let mut env = HashMap::new();
+        env.insert(explicit.to_string(), "http://from-step".to_string());
+        let result = {
+            let _guard = crate::subprocess_env::TEST_ENV_LOCK.lock().await;
+            std::env::set_var(tok, "secret-token");
+            std::env::set_var(nats, "secret-pass");
+            std::env::set_var(plain, "visible");
+            let r = PythonTool::new()
+                .execute_code(
+                    &code,
+                    &HashMap::new(),
+                    &env,
+                    "python3",
+                    None,
+                    None,
+                    &ExecutionContext::default(),
+                )
+                .await;
+            std::env::remove_var(tok);
+            std::env::remove_var(nats);
+            std::env::remove_var(plain);
+            r.unwrap()
+        };
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(
+            result.data.unwrap(),
+            serde_json::json!(["unset", "unset", "visible", "http://from-step"])
+        );
     }
 
     #[tokio::test]

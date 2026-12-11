@@ -1,4 +1,9 @@
 //! Shell command execution tool.
+//!
+//! The child does not inherit the worker environment verbatim: it is filtered
+//! by [`crate::subprocess_env`] (worker secrets such as
+//! `NOETL_INTERNAL_API_TOKEN*` / `NATS_*` are stripped; see
+//! `docs/subprocess-environment.md`), and the step `env:` is applied last.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -186,7 +191,13 @@ impl ShellTool {
             cmd.current_dir(dir);
         }
 
-        // Set environment variables
+        // Inherited environment: filtered (noetl/noetl#84 F6).  env_clear()
+        // must precede every other .env() call or it would wipe them.
+        cmd.env_clear();
+        cmd.envs(crate::subprocess_env::filtered_process_env());
+
+        // Step-level `env:` LAST: explicit playbook intent, may set any name
+        // (including ones the filter denies for implicit inheritance).
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -510,6 +521,54 @@ mod tests {
 
         assert!(result.is_success());
         assert!(result.stdout.as_ref().unwrap().contains("my_value"));
+    }
+
+    /// noetl/noetl#84 F6: worker secrets in the parent env do not reach the
+    /// shell child, ordinary vars still do, and step `env:` (applied last)
+    /// may set even a hard-denied name explicitly.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_shell_does_not_inherit_worker_secrets() {
+        if !crate::subprocess_env::ambient_mode_is_default() {
+            return;
+        }
+        let tok = "NOETL_INTERNAL_API_TOKEN_F6_SHELL_TEST";
+        let nats = "NATS_PASSWORD_F6_SHELL_TEST";
+        let plain = "F6_SHELL_PLAIN_TEST";
+        let explicit = "NATS_F6_SHELL_EXPLICIT_TEST";
+        let mut step_env = HashMap::new();
+        step_env.insert(explicit.to_string(), "from-step".to_string());
+        step_env.insert(plain.to_string(), "step-overrides".to_string());
+        let command = format!(
+            "printf '%s|%s|%s|%s' \"${{{tok}:-unset}}\" \"${{{nats}:-unset}}\" \
+             \"${{{plain}:-unset}}\" \"${{{explicit}:-unset}}\""
+        );
+
+        let result = {
+            let _guard = crate::subprocess_env::TEST_ENV_LOCK.lock().await;
+            std::env::set_var(tok, "secret-token");
+            std::env::set_var(nats, "secret-pass");
+            std::env::set_var(explicit, "from-parent");
+            std::env::set_var(plain, "from-parent");
+            let r = ShellTool::new()
+                .execute_command(&command, "sh", None, &HashMap::new(), None, true)
+                .await;
+            let r2 = ShellTool::new()
+                .execute_command(&command, "sh", None, &step_env, None, true)
+                .await;
+            for v in [tok, nats, explicit, plain] {
+                std::env::remove_var(v);
+            }
+            (r.unwrap(), r2.unwrap())
+        };
+        assert_eq!(
+            result.0.stdout.as_deref(),
+            Some("unset|unset|from-parent|unset\n")
+        );
+        assert_eq!(
+            result.1.stdout.as_deref(),
+            Some("unset|unset|step-overrides|from-step\n")
+        );
     }
 
     #[tokio::test]
