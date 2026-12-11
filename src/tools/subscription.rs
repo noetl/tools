@@ -1511,27 +1511,28 @@ mod tests {
     #[test]
     fn publish_request_size_limit() {
         use crate::tools::source::pubsub::PUBLISH_REQUEST_MAX_BYTES;
-        // Encoded body: {"messages":[{"data":"<b64>"}]} = 25 bytes + b64 len.
-        let overhead = r#"{"messages":[{"data":""}]}"#.len();
-        let b64_len = PUBLISH_REQUEST_MAX_BYTES - overhead;
-        assert_eq!(b64_len % 4, 0, "boundary must be a whole base64 block");
-        let at_limit = "A".repeat(b64_len);
-        let req = publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
-            "data": at_limit, "data_encoding": "base64",
-        }))
-        .unwrap();
+        // Encoded body: {"messages":[{"data":"<b64>","orderingKey":"<key>"}]}.
+        // base64 lengths are multiples of 4, so the ordering key pads the
+        // body to exactly the limit.
+        let overhead = r#"{"messages":[{"data":"","orderingKey":""}]}"#.len();
+        let room = PUBLISH_REQUEST_MAX_BYTES - overhead;
+        let b64_len = (room - 8) / 4 * 4;
+        let key_len = room - b64_len;
+        let req = |key_len: usize| {
+            publish_req(serde_json::json!({
+                "source": "pubsub", "topic": "projects/p/topics/t",
+                "data": "A".repeat(b64_len), "data_encoding": "base64",
+                "ordering_key": "k".repeat(key_len),
+            }))
+        };
+        let ok = req(key_len).unwrap();
         assert_eq!(
-            serde_json::to_vec(&serde_json::json!({ "messages": req.messages }))
+            serde_json::to_vec(&serde_json::json!({ "messages": ok.messages }))
                 .unwrap()
                 .len(),
             PUBLISH_REQUEST_MAX_BYTES
         );
-        let over = "A".repeat(b64_len + 4);
-        let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
-            "data": over, "data_encoding": "base64",
-        })));
+        let e = err_text(req(key_len + 1));
         assert!(e.contains("the Pub/Sub limit is 10000000"), "{e}");
     }
 
