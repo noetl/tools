@@ -1421,7 +1421,15 @@ mod tests {
     #[tokio::test]
     async fn transport_errors_omit_url_and_publish_keeps_hint() {
         let ep = refused_endpoint("/base-secret");
-        let port = ep.rsplit(':').next().unwrap().split('/').next().unwrap();
+        let port = ep
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let port = port.as_str();
         let c = PubSubClient::new(Some(ep.clone()), None).unwrap();
         let e = c
             .publish(

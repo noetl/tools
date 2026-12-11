@@ -1506,9 +1506,9 @@ mod tests {
             "orderingKey",
             "ordering_keey",
             "Ordering_Key",
-            "attribute",
+            "attribs",
             "dataEncoding",
-            "message",
+            "Message_",
             "topik_secret_topic",
         ] {
             let mut v = serde_json::json!({
