@@ -607,4 +607,88 @@ mod tests {
         .unwrap();
         assert!(matches!(src.http.auth, PubSubAuth::Token(_)));
     }
+
+    #[test]
+    fn resolve_resource_full_and_short() {
+        assert_eq!(
+            resolve_resource("topics", "topic", "projects/p/topics/t", None).unwrap(),
+            "projects/p/topics/t"
+        );
+        assert_eq!(
+            resolve_resource("topics", "topic", "t", Some("p")).unwrap(),
+            "projects/p/topics/t"
+        );
+        // A full path wins over `project`.
+        assert_eq!(
+            resolve_resource(
+                "subscriptions",
+                "subscription",
+                "projects/a/subscriptions/s",
+                Some("b")
+            )
+            .unwrap(),
+            "projects/a/subscriptions/s"
+        );
+        for bad in [
+            "",
+            "a/b",
+            "projects/p/topics",
+            "projects/p/topics/t/x",
+            "projects/p/subscriptions/t",
+            "t x",
+        ] {
+            assert!(
+                resolve_resource("topics", "topic", bad, Some("p")).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert!(resolve_resource("topics", "topic", "t", None).is_err());
+        assert!(resolve_resource("topics", "topic", "t", Some("")).is_err());
+    }
+
+    #[test]
+    fn scrub_body_drops_token_and_url_secrets() {
+        let out = scrub_body(
+            "bad Bearer abc.def token abc.def at https://h/v1/x?key=k1",
+            Some("Bearer abc.def"),
+        );
+        assert!(!out.contains("abc.def"), "{out}");
+        assert!(!out.contains("k1"), "{out}");
+        assert_eq!(scrub_body("plain", None), "plain");
+    }
+
+    #[tokio::test]
+    async fn publish_rejects_empty_and_oversized_batches_and_id_mismatch() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "messageIds": ["1"] })),
+            )
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        assert!(c.publish("projects/p/topics/t", &[], None).await.is_err());
+        let big = vec![serde_json::json!({ "data": "eA==" }); PUBLISH_BATCH_MAX + 1];
+        assert!(c.publish("projects/p/topics/t", &big, None).await.is_err());
+        let two = vec![serde_json::json!({ "data": "eA==" }); 2];
+        let e = c
+            .publish("projects/p/topics/t", &two, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("1 message id(s) for 2"), "{e}");
+        let ok = c
+            .publish("projects/p/topics/t", &two[..1], None)
+            .await
+            .unwrap();
+        assert_eq!(ok, vec!["1"]);
+        // Out-of-range deadline is rejected before any request.
+        assert!(c
+            .modify_ack_deadline("projects/p/subscriptions/s", &["a".into()], 601, None)
+            .await
+            .is_err());
+    }
 }
