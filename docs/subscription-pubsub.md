@@ -28,7 +28,7 @@ These work the same way for every operation.
 | `project` | GCP project for short `subscription` / `topic` names. |
 | `subscription` | Full `projects/<p>/subscriptions/<s>`, or a short `<s>` combined with `project`.  Required for `poll` / `ack` / `nack` / `term` / `extend`, **not** for `publish`. |
 | `topic` | Full `projects/<p>/topics/<t>`, or a short `<t>` combined with `project`.  Required for `publish`. |
-| `timeout_ms` | Client deadline for `publish` / `extend`.  Unset or `0` uses the default: 30000 ms for `publish` and 10000 ms for `extend`.  Larger values are honored up to a cap of 600000 ms (the 5000 ms cap applies only to `poll`).  **If a `publish` times out, you cannot tell whether it happened:** the server may already have accepted the messages, so retrying the step can publish them twice.  Make consumers idempotent, for example by deduplicating on an attribute. |
+| `timeout_ms` | Client deadline for `publish` / `extend`.  Unset or `0` uses the default: 30000 ms for `publish` and 10000 ms for `extend`.  Larger values are honored up to a cap of 600000 ms (the 5000 ms cap applies only to `poll`).  The deadline covers the whole call: credential acquisition (ADC), the request and reading the response.  **If a `publish` times out, you cannot tell whether it happened:** the server may already have accepted the messages, so retrying the step can publish them twice.  Make consumers idempotent, for example by deduplicating on an attribute. |
 
 The tool validates names before it sends anything, so a templated value
 cannot inject URL syntax (`?`, `#`, `/`, `..`, percent-escapes) into the
@@ -45,15 +45,18 @@ checked:
   `[a-z0-9-.:]`, which also allows domain-scoped ids such as
   `example.com:my-project`.  The limit is 128 characters.
 
-Error messages are redacted.  Validation errors name the field and the
-expected format but never echo the supplied topic / subscription / project /
-endpoint value.  Transport errors go through `redact::reqwest_error`.  A
-non-2xx response body is never echoed raw: if it is a Google error envelope
-(`{"error":{"code","status","message"}}`), only `status` and `message`
-(truncated to 300 characters) are kept, the literal bearer token and any
-`Bearer` / `Basic` credential value are replaced with `REDACTED`, and the text
-goes through `redact::redact_url`.  Any other body is reported as its length
-only.  Tokens are never logged.
+Error messages are redacted.  Validation errors name the field (and the
+message / attribute index) and the expected form but never echo a rejected
+value: not the topic / subscription / project / endpoint, `source`,
+`operation`, `data_encoding`, `data`, unknown batch keys, attribute keys or
+values, or `ordering_key`.  Transport errors go through
+`redact::reqwest_error`.  A non-2xx response body is never echoed: at most
+64 KB of it is read, and if it is a Google error envelope
+(`{"error":{"code","status",...}}`) only the validated `status`
+(`[A-Z_]`, at most 64 characters) and numeric `code` are kept, for example
+`PERMISSION_DENIED (code 403)`.  The server `message` and `details` are
+dropped.  Any other body, or one over 64 KB, is reported by length only.
+Tokens are never logged.
 
 ## `publish`
 
@@ -117,13 +120,13 @@ only.  Tokens are never logged.
 | `topic` | string | required |
 | `data` | any JSON | Encoded according to `data_encoding`.  Mutually exclusive with `messages`. |
 | `data_encoding` | `utf8` (default; aliases `text`, `utf-8`) \| `json` \| `base64` | `utf8`: a string is sent as its UTF-8 bytes, and any other value as compact JSON.  `json`: always compact JSON, so `"a"` is sent as `"a"` with the quotes.  `base64`: `data` must be a string that is already valid base64, and it is sent unchanged.  At the top level this is also the default for every entry in `messages`. |
-| `attributes` | map string → string | Values that are not strings are **rejected**, not coerced.  At most 100 attributes per message; keys at most 256 bytes, values at most 1024 bytes. |
-| `ordering_key` | string | Sent as `orderingKey` (an empty string means none). |
+| `attributes` | map string → string | Values that are not strings are **rejected**, not coerced.  At most 100 attributes per message; keys at most 256 bytes, values at most 1024 bytes.  Keys starting with `goog` (any case) are reserved by Pub/Sub and rejected. |
+| `ordering_key` | string | Sent as `orderingKey` (an empty string means none).  At most 1024 bytes. |
 | `messages` | array of `{data, attributes, ordering_key, data_encoding}` | Batch of 1 to 1000 entries.  Unknown keys are rejected.  With `messages`, set `attributes` and `ordering_key` on each message; the top-level forms are rejected.  Every entry must have the same effective `ordering_key` (all the same, or all none); a mixed batch is rejected, as Pub/Sub requires. |
 
 All publish limits (1000 messages, 100 attributes, 256-byte keys, 1024-byte
-values, and a 10,000,000-byte JSON-encoded request) are checked before any
-request is sent.
+values, no `goog`-prefixed keys, 1024-byte ordering keys, and a
+10,000,000-byte JSON-encoded request) are checked before any request is sent.
 
 Every message needs non-empty `data` or non-empty `attributes`, because
 Pub/Sub rejects a message that has neither.  If an encoded payload is empty
@@ -186,7 +189,7 @@ meantime.  `0` releases the messages for immediate redelivery, the same as
 | field | type | notes |
 |---|---|---|
 | `subscription` | string | required (full path or short name + `project`) |
-| `ack_ids` | array of string | handles from an `ack: defer` poll |
+| `ack_ids` | array of string | handles from an `ack: defer` poll.  The JSON-encoded `extend` / `ack` / `nack` / `term` request must not exceed Pub/Sub's 512 KB (524288-byte) limit; a larger one is rejected before any request is sent. |
 | `ack_id` | string | a single handle, merged with `ack_ids`.  `extend` needs at least one id between the two fields.  `ack` / `nack` / `term` also accept `ack_id`, but with no ids at all they succeed without doing anything. |
 | `ack_deadline_seconds` | integer | required, `0..=600` |
 

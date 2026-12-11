@@ -333,10 +333,8 @@ pub fn build_source(
             )))
         }
 
-        other => Err(ToolError::Configuration(format!(
-            "Unknown or unavailable subscription source '{}'. \
-             Available: {}",
-            other,
+        _ => Err(ToolError::Configuration(format!(
+            "Unknown or unavailable subscription source. Available: {}",
             available_sources()
         ))),
     }
@@ -405,11 +403,11 @@ impl Tool for SubscriptionTool {
                 require_pubsub(&cfg, "publish")?;
                 self.execute_publish(&cfg, ctx, execution_id).await
             }
-            other => Err(ToolError::Configuration(format!(
-                "subscription: unsupported operation '{}'. \
-                 Supported: poll, ack, nack, term, extend, publish",
-                other
-            ))),
+            _ => Err(ToolError::Configuration(
+                "subscription: unsupported operation. \
+                 Supported: poll, ack, nack, term, extend, publish"
+                    .into(),
+            )),
         }
     }
 }
@@ -543,8 +541,8 @@ fn collect_ack_ids(cfg: &SubscriptionConfig) -> Vec<String> {
 fn require_pubsub(cfg: &SubscriptionConfig, operation: &str) -> Result<(), ToolError> {
     if cfg.source != "pubsub" {
         return Err(ToolError::Configuration(format!(
-            "subscription: operation '{}' is only supported for source: pubsub (got source: {})",
-            operation, cfg.source
+            "subscription: operation '{}' is only supported for source: pubsub",
+            operation
         )));
     }
     if !cfg!(feature = "pubsub") {
@@ -709,7 +707,8 @@ mod pubsub_ops {
     use crate::error::ToolError;
     use crate::tools::source::pubsub::{
         check_publish_size, resolve_resource, PubSubClient, ACK_DEADLINE_MAX_SECS, ATTRIBUTES_MAX,
-        ATTRIBUTE_KEY_MAX_BYTES, ATTRIBUTE_VALUE_MAX_BYTES, PUBLISH_BATCH_MAX,
+        ATTRIBUTE_KEY_MAX_BYTES, ATTRIBUTE_VALUE_MAX_BYTES, ORDERING_KEY_MAX_BYTES,
+        PUBLISH_BATCH_MAX,
     };
 
     /// Keys accepted on one entry of the `messages` batch.
@@ -794,8 +793,8 @@ mod pubsub_ops {
             })?;
             if !(0..=ACK_DEADLINE_MAX_SECS).contains(&ack_deadline_seconds) {
                 return Err(ToolError::Configuration(format!(
-                    "subscription[pubsub] 'ack_deadline_seconds' must be within 0..={}, got {}",
-                    ACK_DEADLINE_MAX_SECS, ack_deadline_seconds
+                    "subscription[pubsub] 'ack_deadline_seconds' must be within 0..={}",
+                    ACK_DEADLINE_MAX_SECS
                 )));
             }
             let ack_ids = super::collect_ack_ids(cfg);
@@ -911,11 +910,10 @@ mod pubsub_ops {
         let obj = m.as_object().ok_or_else(|| {
             ToolError::Configuration(format!("subscription[pubsub] {} must be an object", label))
         })?;
-        if let Some(k) = obj.keys().find(|k| !MESSAGE_KEYS.contains(&k.as_str())) {
+        if obj.keys().any(|k| !MESSAGE_KEYS.contains(&k.as_str())) {
             return Err(ToolError::Configuration(format!(
-                "subscription[pubsub] {}: unknown key '{}' (allowed: {})",
+                "subscription[pubsub] {}: unknown key (allowed: {})",
                 label,
-                k,
                 MESSAGE_KEYS.join(", ")
             )));
         }
@@ -977,6 +975,15 @@ mod pubsub_ops {
             )));
         }
         if let Some(key) = ordering_key.filter(|k| !k.is_empty()) {
+            if key.len() > ORDERING_KEY_MAX_BYTES {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[pubsub] {}: 'ordering_key' is {} bytes; the Pub/Sub limit \
+                     is {}",
+                    label,
+                    key.len(),
+                    ORDERING_KEY_MAX_BYTES
+                )));
+            }
             msg.insert(
                 "orderingKey".into(),
                 serde_json::Value::String(key.to_string()),
@@ -1006,18 +1013,18 @@ mod pubsub_ops {
                     ))
                 })?;
                 let s = s.trim();
-                BASE64.decode(s).map_err(|e| {
+                BASE64.decode(s).map_err(|_| {
                     ToolError::Configuration(format!(
-                        "subscription[pubsub] {}: 'data' is not valid base64: {}",
-                        label, e
+                        "subscription[pubsub] {}: 'data' is not valid base64",
+                        label
                     ))
                 })?;
                 Ok(s.to_string())
             }
-            other => Err(ToolError::Configuration(format!(
-                "subscription[pubsub] {}: unknown data_encoding '{}' (valid: utf8, text, json, \
+            _ => Err(ToolError::Configuration(format!(
+                "subscription[pubsub] {}: unknown data_encoding (valid: utf8, text, json, \
                  base64)",
-                label, other
+                label
             ))),
         }
     }
@@ -1042,7 +1049,7 @@ mod pubsub_ops {
                 ATTRIBUTES_MAX
             )));
         }
-        for (k, v) in obj {
+        for (n, (k, v)) in obj.iter().enumerate() {
             if k.len() > ATTRIBUTE_KEY_MAX_BYTES {
                 return Err(ToolError::Configuration(format!(
                     "subscription[pubsub] {}: an attribute key is {} bytes; the Pub/Sub limit \
@@ -1067,11 +1074,18 @@ mod pubsub_ops {
                     label
                 )));
             }
+            if k.to_ascii_lowercase().starts_with("goog") {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[pubsub] {}: attribute #{} key uses the reserved 'goog' \
+                     prefix (case-insensitive)",
+                    label, n
+                )));
+            }
             if !v.is_string() {
                 return Err(ToolError::Configuration(format!(
-                    "subscription[pubsub] {}: attribute '{}' must be a string, got {}",
+                    "subscription[pubsub] {}: attribute #{} must be a string, got {}",
                     label,
-                    k,
+                    n,
                     json_type(v)
                 )));
             }
@@ -1327,7 +1341,7 @@ mod tests {
             "data": "x", "attributes": { "n": 1 },
         })));
         assert!(
-            e.contains("attribute 'n' must be a string, got number"),
+            e.contains("attribute #0 must be a string, got number"),
             "{e}"
         );
 
@@ -1335,7 +1349,7 @@ mod tests {
             "source": "pubsub", "topic": "projects/p/topics/t",
             "messages": [{ "data": "x", "attributes": { "ok": "y", "flag": true } }],
         })));
-        assert!(e.contains("messages[0]") && e.contains("'flag'"), "{e}");
+        assert!(e.contains("messages[0]") && !e.contains("flag"), "{e}");
 
         let e = err_text(publish_req(serde_json::json!({
             "source": "pubsub", "topic": "projects/p/topics/t",
@@ -1403,7 +1417,10 @@ mod tests {
             "source": "pubsub", "topic": "projects/p/topics/t",
             "messages": [{ "data": "a", "attribute": { "k": "v" } }],
         })));
-        assert!(e.contains("unknown key 'attribute'"), "{e}");
+        assert!(
+            e.contains("unknown key (allowed:") && !e.contains("'attribute'"),
+            "{e}"
+        );
 
         let e = err_text(publish_req(serde_json::json!({
             "source": "pubsub", "topic": "projects/p/topics/t",
@@ -1511,29 +1528,166 @@ mod tests {
     #[test]
     fn publish_request_size_limit() {
         use crate::tools::source::pubsub::PUBLISH_REQUEST_MAX_BYTES;
-        // Encoded body: {"messages":[{"data":"<b64>","orderingKey":"<key>"}]}.
-        // base64 lengths are multiples of 4, so the ordering key pads the
-        // body to exactly the limit.
-        let overhead = r#"{"messages":[{"data":"","orderingKey":""}]}"#.len();
+        // Encoded body: {"messages":[{"attributes":{"p":"<pad>"},"data":"<b64>"}]}.
+        // base64 lengths are multiples of 4, so a short attribute value pads
+        // the body to exactly the limit; the size comes from the data.
+        let overhead = r#"{"messages":[{"attributes":{"p":""},"data":""}]}"#.len();
         let room = PUBLISH_REQUEST_MAX_BYTES - overhead;
         let b64_len = (room - 8) / 4 * 4;
-        let key_len = room - b64_len;
-        let req = |key_len: usize| {
+        let pad_len = room - b64_len;
+        assert!(pad_len < 16);
+        let req = |b64_len: usize, pad_len: usize| {
             publish_req(serde_json::json!({
                 "source": "pubsub", "topic": "projects/p/topics/t",
                 "data": "A".repeat(b64_len), "data_encoding": "base64",
-                "ordering_key": "k".repeat(key_len),
+                "attributes": { "p": "x".repeat(pad_len) },
             }))
         };
-        let ok = req(key_len).unwrap();
+        let ok = req(b64_len, pad_len).unwrap();
         assert_eq!(
             serde_json::to_vec(&serde_json::json!({ "messages": ok.messages }))
                 .unwrap()
                 .len(),
             PUBLISH_REQUEST_MAX_BYTES
         );
-        let e = err_text(req(key_len + 1));
+        let e = err_text(req(b64_len, pad_len + 1));
         assert!(e.contains("the Pub/Sub limit is 10000000"), "{e}");
+        let e = err_text(req(b64_len + 4, pad_len));
+        assert!(e.contains("the Pub/Sub limit is 10000000"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_ordering_key_limit() {
+        let req = |key: String| {
+            publish_req(serde_json::json!({
+                "source": "pubsub", "topic": "projects/p/topics/t",
+                "data": "x", "ordering_key": key,
+            }))
+        };
+        assert!(req("k".repeat(1024)).is_ok());
+        let e = err_text(req("k".repeat(1025)));
+        assert!(
+            e.contains("'ordering_key' is 1025 bytes") && e.contains("1024"),
+            "{e}"
+        );
+        // Multi-byte: 341 * 3 = 1023 ok, 342 * 3 = 1026 rejected.
+        assert!(req("\u{20ac}".repeat(341)).is_ok());
+        assert!(req("\u{20ac}".repeat(342)).is_err());
+        // Batch entries are checked too.
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "messages": [{ "data": "a", "ordering_key": "k".repeat(1025) }],
+        })));
+        assert!(e.contains("messages[0]") && e.contains("1025 bytes"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_rejects_reserved_goog_attribute_keys() {
+        let req = |k: &str| {
+            publish_req(serde_json::json!({
+                "source": "pubsub", "topic": "projects/p/topics/t",
+                "data": "x", "attributes": { k: "v" },
+            }))
+        };
+        for bad in ["goog", "googkey", "GOOG-x", "GoOgle", "goog\u{e9}"] {
+            let e = err_text(req(bad));
+            assert!(e.contains("reserved 'goog' prefix"), "{bad:?}: {e}");
+            assert!(bad.len() <= 4 || !e.contains(bad), "{bad:?} echoed: {e}");
+        }
+        for ok in ["goo", "go_og", "xgoog", "g00g", "\u{e9}goog"] {
+            assert!(req(ok).is_ok(), "{ok:?}");
+        }
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn validation_errors_do_not_echo_any_rejected_value() {
+        let h = "https://user:pw-secret@host/p?token=tok-secret";
+        let base = || {
+            serde_json::json!({
+                "source": "pubsub", "operation": "publish", "topic": "projects/p/topics/t",
+            })
+        };
+        let mut cases: Vec<serde_json::Value> = Vec::new();
+        // Top-level data_encoding.
+        let mut v = base();
+        v["data"] = serde_json::json!("x");
+        v["data_encoding"] = serde_json::json!(h);
+        cases.push(v);
+        // Bad base64 data.
+        let mut v = base();
+        v["data"] = serde_json::json!(format!("{h}!!"));
+        v["data_encoding"] = serde_json::json!("base64");
+        cases.push(v);
+        // Attribute key with a non-string value; reserved key; empty+hostile.
+        for attrs in [
+            serde_json::json!({ h: 1 }),
+            serde_json::json!({ format!("goog{h}"): "v" }),
+            serde_json::json!({ "k".repeat(300) + h: "v" }),
+            serde_json::json!({ "k": format!("{h}{}", "v".repeat(1100)) }),
+        ] {
+            let mut v = base();
+            v["data"] = serde_json::json!("x");
+            v["attributes"] = attrs;
+            cases.push(v);
+        }
+        // Ordering key over the limit.
+        let mut v = base();
+        v["data"] = serde_json::json!("x");
+        v["ordering_key"] = serde_json::json!(format!("{h}{}", "k".repeat(1100)));
+        cases.push(v);
+        // Batch: unknown key, data_encoding, attribute key, ordering key.
+        for m in [
+            serde_json::json!({ "data": "a", h: "v" }),
+            serde_json::json!({ "data": "a", "data_encoding": h }),
+            serde_json::json!({ "data": "a", "attributes": { h: true } }),
+            serde_json::json!({ "data": "a", "ordering_key": format!("{h}{}", "k".repeat(1100)) }),
+        ] {
+            let mut v = base();
+            v["messages"] = serde_json::json!([m]);
+            cases.push(v);
+        }
+        for v in cases {
+            let e = err_text(publish_req(v.clone()));
+            assert!(
+                !e.contains("secret") && !e.contains("user:") && !e.contains("host/p"),
+                "{v}: {e}"
+            );
+        }
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn source_and_operation_errors_do_not_echo_values() {
+        let h = "https://user:pw-secret@host/p?token=tok-secret";
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        // Unknown source (build path).
+        let e = tool
+            .build_source(&cfg_from(serde_json::json!({ "source": h })), &ctx)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!e.contains("secret"), "{e}");
+        // publish / extend on a non-pubsub source; unsupported operation.
+        for (source, op) in [(h, "publish"), (h, "extend"), ("nats", h)] {
+            let e = tool
+                .execute(
+                    &tool_config(serde_json::json!({
+                        "source": source, "operation": op, "topic": "t", "data": "x",
+                    })),
+                    &ctx,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !e.contains("secret") && !e.contains("user:"),
+                "{source}/{op}: {e}"
+            );
+        }
     }
 
     #[cfg(feature = "pubsub")]
@@ -2002,7 +2156,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let long_tail = "z".repeat(1000);
         let cases: Vec<(String, Vec<&str>, Vec<&str>)> = vec![
-            // Google envelope: status + scrubbed, truncated message only.
+            // Google envelope: validated status + code only, never message.
             (
                 serde_json::json!({ "error": {
                     "code": 403,
@@ -2014,8 +2168,9 @@ mod tests {
                     "details": [{ "private_key": "-----BEGIN PRIVATE KEY-----detail-secret" }],
                 } })
                 .to_string(),
-                vec!["PERMISSION_DENIED: denied"],
+                vec!["PERMISSION_DENIED (code 403)"],
                 vec![
+                    "denied",
                     "dXNlcjpwYXNz",
                     "other-tok-9",
                     "pw-secret",

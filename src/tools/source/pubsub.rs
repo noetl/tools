@@ -19,7 +19,7 @@
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::auth::GcpAuth;
 use crate::error::ToolError;
@@ -53,6 +53,13 @@ pub const ATTRIBUTES_MAX: usize = 100;
 pub const ATTRIBUTE_KEY_MAX_BYTES: usize = 256;
 /// Maximum attribute value size in bytes.
 pub const ATTRIBUTE_VALUE_MAX_BYTES: usize = 1024;
+/// Maximum ordering key size in bytes (Pub/Sub: 1 KB).
+pub const ORDERING_KEY_MAX_BYTES: usize = 1024;
+/// Maximum encoded size of one `acknowledge` / `modifyAckDeadline` request
+/// (Pub/Sub: 512 KB).
+pub const ACK_REQUEST_MAX_BYTES: usize = 512 * 1024;
+/// Maximum bytes of a non-2xx response body read to summarize it.
+const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 /// Maximum `ackDeadlineSeconds` accepted by `modifyAckDeadline`.
 pub const ACK_DEADLINE_MAX_SECS: i64 = 600;
 /// Client deadline for the out-of-band `ack` / `nack` / `term` calls, so a
@@ -152,24 +159,37 @@ impl PubSubClient {
     ///
     /// The body is server-controlled text and is never echoed raw: see
     /// [`error_detail`].
-    async fn http_error(
-        &self,
-        verb: &str,
-        resp: reqwest::Response,
-        bearer: Option<&str>,
-    ) -> ToolError {
+    async fn http_error(&self, verb: &str, mut resp: reqwest::Response) -> ToolError {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        // Read at most a bounded prefix; a truncated body is length-only.
+        let mut body: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let room = ERROR_BODY_MAX_BYTES - body.len();
+            if chunk.len() > room {
+                body.extend_from_slice(&chunk[..room]);
+                truncated = true;
+                break;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let detail = if truncated {
+            format!("<error body over {} bytes>", ERROR_BODY_MAX_BYTES)
+        } else {
+            error_detail(&body)
+        };
         ToolError::ExecutionFailed(format!(
             "subscription[pubsub] {} HTTP {}: {}",
-            verb,
-            status,
-            error_detail(&body, bearer)
+            verb, status, detail
         ))
     }
 
     /// POST `body` to `{resource}:{verb}` and decode the JSON response
     /// (an empty 2xx body decodes to `{}`).
+    ///
+    /// `timeout` is one deadline over credential acquisition (ADC), the
+    /// request and the response body.  A timed-out `publish` may still have
+    /// been accepted by the server.
     async fn post(
         &self,
         resource: &str,
@@ -177,10 +197,41 @@ impl PubSubClient {
         body: &serde_json::Value,
         timeout: Option<Duration>,
     ) -> Result<serde_json::Value, ToolError> {
+        let Some(t) = timeout else {
+            return self.post_inner(resource, verb, body, None).await;
+        };
+        let deadline = Instant::now() + t;
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.post_inner(resource, verb, body, Some(deadline)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(ToolError::ExecutionFailed(format!(
+                "subscription[pubsub] {} timed out after {} ms{}",
+                verb,
+                t.as_millis(),
+                if verb == "publish" {
+                    " (the messages may still have been published)"
+                } else {
+                    ""
+                }
+            )))
+        })
+    }
+
+    async fn post_inner(
+        &self,
+        resource: &str,
+        verb: &str,
+        body: &serde_json::Value,
+        deadline: Option<Instant>,
+    ) -> Result<serde_json::Value, ToolError> {
         let bearer = self.bearer().await?;
         let url = self.url(resource, verb);
+        let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let resp = self
-            .request(&url, body, timeout, bearer.as_deref())
+            .request(&url, body, remaining, bearer.as_deref())
             .send()
             .await
             .map_err(|e| {
@@ -191,7 +242,7 @@ impl PubSubClient {
                 ))
             })?;
         if !resp.status().is_success() {
-            return Err(self.http_error(verb, resp, bearer.as_deref()).await);
+            return Err(self.http_error(verb, resp).await);
         }
         let text = resp.text().await.map_err(|e| {
             ToolError::ExecutionFailed(format!(
@@ -264,8 +315,8 @@ impl PubSubClient {
     ) -> Result<(), ToolError> {
         if !(0..=ACK_DEADLINE_MAX_SECS).contains(&ack_deadline_seconds) {
             return Err(ToolError::Configuration(format!(
-                "subscription[pubsub] ack_deadline_seconds must be within 0..={}, got {}",
-                ACK_DEADLINE_MAX_SECS, ack_deadline_seconds
+                "subscription[pubsub] ack_deadline_seconds must be within 0..={}",
+                ACK_DEADLINE_MAX_SECS
             )));
         }
         if ack_ids.is_empty() {
@@ -275,6 +326,7 @@ impl PubSubClient {
             "ackIds": ack_ids,
             "ackDeadlineSeconds": ack_deadline_seconds,
         });
+        check_ack_request_size("modifyAckDeadline", &body)?;
         self.post(subscription, "modifyAckDeadline", &body, timeout)
             .await
             .map(|_| ())
@@ -291,6 +343,21 @@ pub fn check_publish_size(body: &serde_json::Value) -> Result<(), ToolError> {
         return Err(ToolError::Configuration(format!(
             "subscription[pubsub] publish request is {} bytes encoded; the Pub/Sub limit is {}",
             len, PUBLISH_REQUEST_MAX_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// Reject an `acknowledge` / `modifyAckDeadline` body whose JSON encoding
+/// exceeds [`ACK_REQUEST_MAX_BYTES`], before any I/O.
+pub fn check_ack_request_size(verb: &str, body: &serde_json::Value) -> Result<(), ToolError> {
+    let len = serde_json::to_vec(body)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if len > ACK_REQUEST_MAX_BYTES {
+        return Err(ToolError::Configuration(format!(
+            "subscription[pubsub] {} request is {} bytes encoded; the Pub/Sub limit is {}",
+            verb, len, ACK_REQUEST_MAX_BYTES
         )));
     }
     Ok(())
@@ -333,17 +400,14 @@ fn check_endpoint(base: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// Maximum characters of a server error `message` kept in a step error.
-const ERROR_MESSAGE_MAX_CHARS: usize = 300;
-
-/// Summarize a non-2xx response body without echoing it raw.
+/// Summarize a non-2xx response body without echoing any server text.
 ///
-/// A Google error envelope (`{"error":{"code","status","message"}}`)
-/// contributes only `status` and `message` (truncated to
-/// [`ERROR_MESSAGE_MAX_CHARS`]), both scrubbed by [`scrub_body`].  Anything
-/// else is reported by length only.
-fn error_detail(body: &str, bearer: Option<&str>) -> String {
-    let envelope = serde_json::from_str::<serde_json::Value>(body)
+/// Fail closed: a Google error envelope (`{"error":{"code","status",...}}`)
+/// contributes only its validated `status` (`[A-Z_]`, at most 64 chars) and
+/// numeric `code`; `message` and `details` are never kept.  Anything else is
+/// reported by length only.
+fn error_detail(body: &[u8]) -> String {
+    let envelope = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|v| v.get("error").cloned())
         .filter(|e| e.is_object());
@@ -357,50 +421,14 @@ fn error_detail(body: &str, bearer: Option<&str>) -> String {
             !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_uppercase() || c == '_')
         })
         .unwrap_or("UNKNOWN");
-    let message: String = err
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .chars()
-        .take(ERROR_MESSAGE_MAX_CHARS)
-        .collect();
-    format!("{}: {}", status, scrub_body(&message, bearer))
-}
-
-/// Redact server-returned error text: the literal bearer token (with or
-/// without its `Bearer ` prefix), any `Bearer` / `Basic` credential value,
-/// and echoed URL secrets (query strings / userinfo).
-fn scrub_body(body: &str, bearer: Option<&str>) -> String {
-    let mut out = body.to_string();
-    if let Some(auth) = bearer {
-        let raw = auth.strip_prefix("Bearer ").unwrap_or(auth);
-        if !raw.is_empty() {
-            out = out.replace(raw, redact::REDACTED);
-        }
+    match err
+        .get("code")
+        .and_then(|v| v.as_u64())
+        .filter(|c| *c <= 999)
+    {
+        Some(code) => format!("{} (code {})", status, code),
+        None => status.to_string(),
     }
-    redact::redact_url(&redact_auth_schemes(&out))
-}
-
-/// Replace the credential following a `Bearer` / `Basic` scheme word
-/// (case-insensitive) with [`redact::REDACTED`].
-fn redact_auth_schemes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut redact_next = false;
-    for piece in s.split_inclusive(char::is_whitespace) {
-        let token = piece.trim_end_matches(char::is_whitespace);
-        if redact_next && !token.is_empty() {
-            out.push_str(redact::REDACTED);
-            out.push_str(&piece[token.len()..]);
-            redact_next = false;
-            continue;
-        }
-        let word = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic") {
-            redact_next = true;
-        }
-        out.push_str(piece);
-    }
-    out
 }
 
 /// Maximum length of a topic / subscription id (Pub/Sub naming rules).
@@ -555,7 +583,14 @@ impl SourceClient for PubSubSource {
 
     async fn poll(&self, opts: &PollOptions) -> Result<PollOutcome, ToolError> {
         let http = &self.http;
-        let bearer = http.bearer().await?;
+        let pull_timeout = Duration::from_millis(opts.timeout_ms + 500);
+        let bearer = tokio::time::timeout(pull_timeout, http.bearer())
+            .await
+            .map_err(|_| {
+                ToolError::ExecutionFailed(
+                    "subscription[pubsub] pull timed out acquiring credentials".into(),
+                )
+            })??;
         let pull_url = http.url(&self.subscription, "pull");
 
         // Synchronous pull; the client deadline bounds the wait so the call
@@ -564,7 +599,7 @@ impl SourceClient for PubSubSource {
         let req = http.request(
             &pull_url,
             &serde_json::json!({ "maxMessages": opts.batch }),
-            Some(Duration::from_millis(opts.timeout_ms + 500)),
+            Some(pull_timeout),
             bearer.as_deref(),
         );
 
@@ -588,7 +623,7 @@ impl SourceClient for PubSubSource {
         };
 
         if !resp.status().is_success() {
-            return Err(http.http_error("pull", resp, bearer.as_deref()).await);
+            return Err(http.http_error("pull", resp).await);
         }
 
         let body: serde_json::Value = resp.json().await.map_err(|e| {
@@ -668,13 +703,10 @@ impl SourceClient for PubSubSource {
 
         // Ack within the drain when requested and there's something to ack.
         let acked = if opts.ack.should_ack() && !ack_ids.is_empty() {
-            http.post(
-                &self.subscription,
-                "acknowledge",
-                &serde_json::json!({ "ackIds": ack_ids }),
-                Some(Duration::from_millis(opts.timeout_ms + 500)),
-            )
-            .await?;
+            let body = serde_json::json!({ "ackIds": ack_ids });
+            check_ack_request_size("acknowledge", &body)?;
+            http.post(&self.subscription, "acknowledge", &body, Some(pull_timeout))
+                .await?;
             true
         } else {
             false
@@ -719,6 +751,7 @@ impl SourceClient for PubSubSource {
             }
         };
 
+        check_ack_request_size(verb, &payload)?;
         self.http
             .post(
                 &self.subscription,
@@ -919,52 +952,120 @@ mod tests {
     }
 
     #[test]
-    fn scrub_body_drops_token_and_url_secrets() {
-        let out = scrub_body(
-            "bad Bearer abc.def token abc.def at https://h/v1/x?key=k1",
-            Some("Bearer abc.def"),
-        );
-        assert!(!out.contains("abc.def"), "{out}");
-        assert!(!out.contains("k1"), "{out}");
-        assert_eq!(scrub_body("plain", None), "plain");
-    }
-
-    #[test]
-    fn scrub_body_redacts_auth_scheme_values() {
-        let out = scrub_body(
-            "Authorization: Basic dXNlcjpwYXNz; BEARER other.tok x-basic: keep",
-            None,
-        );
-        assert!(!out.contains("dXNlcjpwYXNz"), "{out}");
-        assert!(!out.contains("other.tok"), "{out}");
-        assert!(out.contains("keep"), "{out}");
-    }
-
-    #[test]
-    fn error_detail_uses_envelope_or_length_only() {
+    fn error_detail_fails_closed() {
+        // `message` / `details` are never kept, even when they hold secrets.
         let body = serde_json::json!({ "error": {
             "code": 404, "status": "NOT_FOUND",
-            "message": format!("Resource not found Bearer tok-x {}", "m".repeat(500)),
+            "message": "client_secret=s3cret Bearer=tok-x https://h/v1/x -----BEGIN PRIVATE KEY-----",
+            "details": [{ "k": "s3cret" }],
         } })
         .to_string();
-        let out = error_detail(&body, None);
-        assert!(
-            out.starts_with("NOT_FOUND: Resource not found Bearer "),
-            "{out}"
-        );
-        assert!(!out.contains("tok-x"), "{out}");
-        assert!(out.len() < ERROR_MESSAGE_MAX_CHARS + 40, "{out}");
-        // A hostile `status` is not echoed.
-        let body = r#"{"error":{"status":"x?sig=s3cret","message":"m"}}"#;
-        assert_eq!(error_detail(body, None), "UNKNOWN: m");
+        assert_eq!(error_detail(body.as_bytes()), "NOT_FOUND (code 404)");
+        // A hostile `status` / `code` is not echoed.
+        let body = r#"{"error":{"status":"x?sig=s3cret","code":"s3cret","message":"m"}}"#;
+        assert_eq!(error_detail(body.as_bytes()), "UNKNOWN");
+        let body = r#"{"error":{"status":"DENIED","code":123456}}"#;
+        assert_eq!(error_detail(body.as_bytes()), "DENIED");
         assert_eq!(
-            error_detail("token=s3cret", None),
+            error_detail(b"token=s3cret"),
             "<non-JSON error body, 12 bytes>"
         );
         assert_eq!(
-            error_detail(r#"{"error":"s3cret"}"#, None),
+            error_detail(br#"{"error":"s3cret"}"#),
             "<non-JSON error body, 18 bytes>"
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_error_body_is_bounded_and_length_only() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let body = format!(
+            r#"{{"error":{{"status":"NOT_FOUND","message":"{}s3cret"}}}}"#,
+            "m".repeat(2 * ERROR_BODY_MAX_BYTES)
+        );
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(404).set_body_string(body))
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        let e = c
+            .publish(
+                "projects/p/topics/t",
+                &[serde_json::json!({ "data": "eA==" })],
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("error body over 65536 bytes"), "{e}");
+        assert!(!e.contains("s3cret") && !e.contains("mmm"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn post_timeout_covers_whole_call() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "messageIds": ["1"] }))
+                    .set_delay(Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        let start = Instant::now();
+        let e = c
+            .publish(
+                "projects/p/topics/t",
+                &[serde_json::json!({ "data": "eA==" })],
+                Some(Duration::from_millis(200)),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(start.elapsed() < Duration::from_secs(3), "{e}");
+        assert!(e.contains("publish"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn ack_requests_over_512kb_rejected_before_io() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        // {"ackDeadlineSeconds":10,"ackIds":["<id>"]}: size one id to the limit.
+        let overhead = r#"{"ackDeadlineSeconds":10,"ackIds":[""]}"#.len();
+        let fits = vec!["a".repeat(ACK_REQUEST_MAX_BYTES - overhead)];
+        c.modify_ack_deadline("projects/p/subscriptions/s", &fits, 10, None)
+            .await
+            .unwrap();
+        let over = vec!["a".repeat(ACK_REQUEST_MAX_BYTES - overhead + 1)];
+        let e = c
+            .modify_ack_deadline("projects/p/subscriptions/s", &over, 10, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+        assert!(e.to_string().contains("modifyAckDeadline"), "{e}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        // The shared helper also guards acknowledge.
+        let ack = serde_json::json!({ "ackIds": over });
+        assert!(check_ack_request_size("acknowledge", &ack).is_err());
+        let src = PubSubSource::new(
+            "projects/p/subscriptions/s".into(),
+            Some(server.uri()),
+            None,
+        )
+        .unwrap();
+        assert!(src.ack(&over, AckDisposition::Ack).await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]
