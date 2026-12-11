@@ -49,7 +49,11 @@ Error messages are redacted.  Validation errors name the field (and the
 message / attribute index) and the expected form but never echo a rejected
 value: not the topic / subscription / project / endpoint, `source`,
 `operation`, `data_encoding`, `data`, unknown batch keys, attribute keys or
-values, or `ordering_key`.  Transport errors go through
+values, or `ordering_key`.  A config field of the wrong type (for example a string
+in `ack_deadline_seconds`, `timeout_ms`, `batch` or `ack_ids`) is reported as
+`Invalid subscription config (data error: ...)` with only the serde error
+category (and line / column when known); the serde message, which can
+contain the rejected value, is dropped.  Transport errors go through
 `redact::reqwest_error`.  A non-2xx response body is never echoed: at most
 64 KB of it is read, and if it is a Google error envelope
 (`{"error":{"code","status",...}}`) only the validated `status`
@@ -147,8 +151,11 @@ Response:
 }
 ```
 
-`message_ids` are in request order.  If the server returns a different number
-of ids than messages sent, the call is an error.
+`message_ids` are in request order.  The response must carry a `messageIds`
+array with exactly one non-empty string per message sent; otherwise the call
+is an error that reports only the count, index or JSON type (never an id
+value) and notes that the messages may still have been published, since the
+server answered 2xx.
 
 ## `extend` (lease extension)
 

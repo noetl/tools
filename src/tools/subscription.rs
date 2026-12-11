@@ -251,8 +251,7 @@ impl SubscriptionTool {
         let rendered = self
             .template_engine
             .render_value(&config.config, &template_ctx)?;
-        serde_json::from_value(rendered)
-            .map_err(|e| ToolError::Configuration(format!("Invalid subscription config: {}", e)))
+        serde_json::from_value(rendered).map_err(|e| config_error(&e))
     }
 
     /// Build the source-client for the configured backend (instance method —
@@ -264,6 +263,35 @@ impl SubscriptionTool {
     ) -> Result<Box<dyn SourceClient>, ToolError> {
         build_source(cfg, ctx)
     }
+}
+
+/// Map a config deserialization error to a redacted message.
+///
+/// serde's message text can include the rejected value (for example
+/// `invalid type: string "<value>", expected i64`), and a templated value may
+/// carry a credential or a full URL.  Only the error category and, when
+/// known, the line / column are reported — never the serde message.
+fn config_error(e: &serde_json::Error) -> ToolError {
+    let category = match e.classify() {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    };
+    let msg = if e.line() > 0 {
+        format!(
+            "Invalid subscription config ({} error at line {} column {})",
+            category,
+            e.line(),
+            e.column()
+        )
+    } else {
+        format!(
+            "Invalid subscription config ({} error: a field has the wrong type or an unsupported value)",
+            category
+        )
+    };
+    ToolError::Configuration(msg)
 }
 
 /// Build a [`SourceClient`] for the configured backend.
@@ -1687,6 +1715,42 @@ mod tests {
                 !e.contains("secret") && !e.contains("user:"),
                 "{source}/{op}: {e}"
             );
+        }
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn typed_config_errors_do_not_echo_values() {
+        let h = "https://user:pw-secret@host/p?token=tok-secret";
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        let cases = [
+            ("ack_deadline_seconds", serde_json::json!(h)),
+            ("timeout_ms", serde_json::json!(h)),
+            ("batch", serde_json::json!(h)),
+            ("nack_delay_ms", serde_json::json!(h)),
+            ("ack_ids", serde_json::json!(h)),
+            ("ack_ids", serde_json::json!([1, h])),
+            ("ack_ids", serde_json::json!({ "k": h })),
+        ];
+        for (field, val) in cases {
+            for source in ["pubsub", "nats"] {
+                let mut v = serde_json::json!({
+                    "source": source, "operation": "extend",
+                    "subscription": "projects/p/subscriptions/s",
+                });
+                v[field] = val.clone();
+                let e = tool
+                    .execute(&tool_config(v), &ctx)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(e.contains("Invalid subscription config"), "{field}: {e}");
+                assert!(
+                    !e.contains("secret") && !e.contains("user:") && !e.contains("host/"),
+                    "{field}: {e}"
+                );
+            }
         }
     }
 

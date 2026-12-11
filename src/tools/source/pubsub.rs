@@ -197,27 +197,31 @@ impl PubSubClient {
         body: &serde_json::Value,
         timeout: Option<Duration>,
     ) -> Result<serde_json::Value, ToolError> {
-        let Some(t) = timeout else {
-            return self.post_inner(resource, verb, body, None).await;
+        let deadline = timeout.map(|t| Instant::now() + t);
+        self.post_until(resource, verb, body, deadline, None).await
+    }
+
+    /// [`Self::post`] against an absolute `deadline`.  `bearer` is an
+    /// already-resolved `Authorization` header (`Some`), or `None` to
+    /// resolve it now (inside the deadline).
+    async fn post_until(
+        &self,
+        resource: &str,
+        verb: &str,
+        body: &serde_json::Value,
+        deadline: Option<Instant>,
+        bearer: Option<Option<&str>>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let Some(deadline) = deadline else {
+            return self.post_inner(resource, verb, body, None, bearer).await;
         };
-        let deadline = Instant::now() + t;
+        let budget = deadline.saturating_duration_since(Instant::now());
         tokio::time::timeout_at(
             deadline.into(),
-            self.post_inner(resource, verb, body, Some(deadline)),
+            self.post_inner(resource, verb, body, Some((deadline, budget)), bearer),
         )
         .await
-        .unwrap_or_else(|_| {
-            Err(ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] {} timed out after {} ms{}",
-                verb,
-                t.as_millis(),
-                if verb == "publish" {
-                    " (the messages may still have been published)"
-                } else {
-                    ""
-                }
-            )))
-        })
+        .unwrap_or_else(|_| Err(timeout_error(verb, budget)))
     }
 
     async fn post_inner(
@@ -225,32 +229,39 @@ impl PubSubClient {
         resource: &str,
         verb: &str,
         body: &serde_json::Value,
-        deadline: Option<Instant>,
+        deadline: Option<(Instant, Duration)>,
+        bearer: Option<Option<&str>>,
     ) -> Result<serde_json::Value, ToolError> {
-        let bearer = self.bearer().await?;
+        let resolved;
+        let bearer = match bearer {
+            Some(b) => b,
+            None => {
+                resolved = self.bearer().await?;
+                resolved.as_deref()
+            }
+        };
         let url = self.url(resource, verb);
-        let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let remaining = deadline.map(|(d, _)| d.saturating_duration_since(Instant::now()));
+        // A reqwest timeout can win the race with the outer deadline; report
+        // it the same way (keeping the may-have-been-published hint).
+        let transport = |what: &str, e: reqwest::Error| match deadline {
+            Some((_, budget)) if e.is_timeout() => timeout_error(verb, budget),
+            _ => ToolError::ExecutionFailed(format!(
+                "subscription[pubsub] {} {}: {}",
+                verb,
+                what,
+                redact::reqwest_error(&e)
+            )),
+        };
         let resp = self
-            .request(&url, body, remaining, bearer.as_deref())
+            .request(&url, body, remaining, bearer)
             .send()
             .await
-            .map_err(|e| {
-                ToolError::ExecutionFailed(format!(
-                    "subscription[pubsub] {} failed: {}",
-                    verb,
-                    redact::reqwest_error(&e)
-                ))
-            })?;
+            .map_err(|e| transport("failed", e))?;
         if !resp.status().is_success() {
             return Err(self.http_error(verb, resp).await);
         }
-        let text = resp.text().await.map_err(|e| {
-            ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] {} decode: {}",
-                verb,
-                redact::reqwest_error(&e)
-            ))
-        })?;
+        let text = resp.text().await.map_err(|e| transport("decode", e))?;
         if text.trim().is_empty() {
             return Ok(serde_json::json!({}));
         }
@@ -284,23 +295,7 @@ impl PubSubClient {
         let body = serde_json::json!({ "messages": messages });
         check_publish_size(&body)?;
         let resp = self.post(topic, "publish", &body, timeout).await?;
-        let ids: Vec<String> = resp
-            .get("messageIds")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if ids.len() != messages.len() {
-            return Err(ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] publish returned {} message id(s) for {} message(s)",
-                ids.len(),
-                messages.len()
-            )));
-        }
-        Ok(ids)
+        parse_message_ids(&resp, messages.len())
     }
 
     /// `subscriptions:modifyAckDeadline` — set the lease of `ack_ids` on
@@ -361,6 +356,77 @@ pub fn check_ack_request_size(verb: &str, body: &serde_json::Value) -> Result<()
         )));
     }
     Ok(())
+}
+
+/// Timeout error for `verb`; a `publish` may still have been accepted.
+fn timeout_error(verb: &str, budget: Duration) -> ToolError {
+    ToolError::ExecutionFailed(format!(
+        "subscription[pubsub] {} timed out after {} ms{}",
+        verb,
+        budget.as_millis(),
+        if verb == "publish" {
+            " (the messages may still have been published)"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// JSON type name of `v`, for errors that must not echo the value.
+fn json_type(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Validate a 2xx `topics:publish` response: `messageIds` must be an array
+/// with exactly one non-empty string per message, in request order.  Errors
+/// report only counts, the index and the JSON type, never an id value.
+fn parse_message_ids(resp: &serde_json::Value, expected: usize) -> Result<Vec<String>, ToolError> {
+    const HINT: &str = "(the messages may still have been published)";
+    let fail = |what: String| {
+        Err(ToolError::ExecutionFailed(format!(
+            "subscription[pubsub] publish response {} {}",
+            what, HINT
+        )))
+    };
+    let arr = match resp.get("messageIds") {
+        Some(serde_json::Value::Array(a)) => a,
+        Some(other) => {
+            return fail(format!(
+                "messageIds is {}, expected array",
+                json_type(other)
+            ))
+        }
+        None => return fail("has no messageIds".into()),
+    };
+    if arr.len() != expected {
+        return fail(format!(
+            "returned {} message id(s) for {} message(s)",
+            arr.len(),
+            expected
+        ));
+    }
+    let mut ids = Vec::with_capacity(arr.len());
+    for (i, v) in arr.iter().enumerate() {
+        match v.as_str() {
+            Some(id) if !id.is_empty() => ids.push(id.to_string()),
+            Some(_) => return fail(format!("messageIds[{}] is empty", i)),
+            None => {
+                return fail(format!(
+                    "messageIds[{}] is {}, expected string",
+                    i,
+                    json_type(v)
+                ))
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// Pick the auth mode.  Emulator mode wins over a configured token, so a
@@ -561,8 +627,8 @@ impl PubSubSource {
     ///
     /// `subscription` is the full resource path.  `endpoint` overrides the
     /// API base (emulator); `bearer_token`, when present, is used verbatim
-    /// instead of ADC.  When the endpoint is a plaintext emulator and no
-    /// token is supplied, auth is skipped.
+    /// instead of ADC.  When the endpoint is a plaintext emulator, auth is
+    /// skipped even if a token is supplied.
     pub(crate) fn new(
         subscription: String,
         endpoint: Option<String>,
@@ -583,8 +649,11 @@ impl SourceClient for PubSubSource {
 
     async fn poll(&self, opts: &PollOptions) -> Result<PollOutcome, ToolError> {
         let http = &self.http;
+        // One absolute deadline bounds the whole poll: credential
+        // acquisition, the pull and the in-drain acknowledge.
         let pull_timeout = Duration::from_millis(opts.timeout_ms + 500);
-        let bearer = tokio::time::timeout(pull_timeout, http.bearer())
+        let deadline = Instant::now() + pull_timeout;
+        let bearer = tokio::time::timeout_at(deadline.into(), http.bearer())
             .await
             .map_err(|_| {
                 ToolError::ExecutionFailed(
@@ -599,7 +668,7 @@ impl SourceClient for PubSubSource {
         let req = http.request(
             &pull_url,
             &serde_json::json!({ "maxMessages": opts.batch }),
-            Some(pull_timeout),
+            Some(deadline.saturating_duration_since(Instant::now())),
             bearer.as_deref(),
         );
 
@@ -705,8 +774,14 @@ impl SourceClient for PubSubSource {
         let acked = if opts.ack.should_ack() && !ack_ids.is_empty() {
             let body = serde_json::json!({ "ackIds": ack_ids });
             check_ack_request_size("acknowledge", &body)?;
-            http.post(&self.subscription, "acknowledge", &body, Some(pull_timeout))
-                .await?;
+            http.post_until(
+                &self.subscription,
+                "acknowledge",
+                &body,
+                Some(deadline),
+                Some(bearer.as_deref()),
+            )
+            .await?;
             true
         } else {
             false
@@ -1202,5 +1277,108 @@ mod tests {
             .modify_ack_deadline("projects/p/subscriptions/s", &["a".into()], 601, None)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn message_ids_must_be_one_non_empty_string_per_message() {
+        let ok = parse_message_ids(&serde_json::json!({ "messageIds": ["a", "b"] }), 2);
+        assert_eq!(ok.unwrap(), vec!["a", "b"]);
+        let secret = "id-secret";
+        for (resp, n, want) in [
+            (serde_json::json!({}), 1, "has no messageIds"),
+            (
+                serde_json::json!({ "messageIds": secret }),
+                1,
+                "messageIds is string",
+            ),
+            (
+                serde_json::json!({ "messageIds": [secret] }),
+                2,
+                "1 message id(s) for 2",
+            ),
+            (
+                serde_json::json!({ "messageIds": [secret, "x"] }),
+                1,
+                "2 message id(s) for 1",
+            ),
+            (
+                serde_json::json!({ "messageIds": [null, secret] }),
+                1,
+                "2 message id(s) for 1",
+            ),
+            (
+                serde_json::json!({ "messageIds": [secret, null] }),
+                2,
+                "messageIds[1] is null",
+            ),
+            (
+                serde_json::json!({ "messageIds": [7, secret] }),
+                2,
+                "messageIds[0] is number",
+            ),
+            (
+                serde_json::json!({ "messageIds": [secret, ""] }),
+                2,
+                "messageIds[1] is empty",
+            ),
+        ] {
+            let e = parse_message_ids(&resp, n).unwrap_err().to_string();
+            assert!(e.contains(want), "{e}");
+            assert!(e.contains("may still have been published"), "{e}");
+            assert!(!e.contains("secret"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_uses_one_deadline_for_pull_and_ack() {
+        use crate::tools::source::AckMode;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let pulled = serde_json::json!({ "receivedMessages": [
+            { "ackId": "a1", "message": { "messageId": "1", "data": "eA==" } }
+        ]});
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/subscriptions/s:pull"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(pulled)
+                    .set_delay(Duration::from_millis(400)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/subscriptions/s:acknowledge"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(400)))
+            .mount(&server)
+            .await;
+        let src = PubSubSource::new(
+            "projects/p/subscriptions/s".into(),
+            Some(server.uri()),
+            None,
+        )
+        .unwrap();
+        // Budget = timeout_ms + 500 = 600 ms; pull (400) + ack (400) exceeds
+        // it, so the ack must time out against the shared deadline instead of
+        // getting a fresh 600 ms of its own.
+        let opts = PollOptions {
+            batch: 1,
+            timeout_ms: 100,
+            ack: AckMode::OnSuccess,
+        };
+        let start = Instant::now();
+        let e = src.poll(&opts).await.unwrap_err().to_string();
+        let took = start.elapsed();
+        assert!(e.contains("acknowledge timed out"), "{e}");
+        assert!(took < Duration::from_millis(750), "{took:?}");
+
+        // Within budget (no ack), the poll succeeds.
+        let opts = PollOptions {
+            batch: 1,
+            timeout_ms: 100,
+            ack: AckMode::Manual,
+        };
+        let out = src.poll(&opts).await.unwrap();
+        assert_eq!(out.ack_ids, vec!["a1"]);
     }
 }
