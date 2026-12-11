@@ -62,6 +62,12 @@ pub const ACK_REQUEST_MAX_BYTES: usize = 512 * 1024;
 const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 /// Maximum `ackDeadlineSeconds` accepted by `modifyAckDeadline`.
 pub const ACK_DEADLINE_MAX_SECS: i64 = 600;
+/// Part of the poll budget kept back for the in-drain `acknowledge`: the
+/// pull (and credential lookup) is bounded by `deadline - ACK_RESERVE`, so the
+/// acknowledge always gets at least this much before the overall deadline.
+const ACK_RESERVE: Duration = Duration::from_millis(500);
+/// Maximum `nack_delay_ms` (Pub/Sub's 600 s ack-deadline ceiling).
+pub const NACK_DELAY_MAX_MS: u64 = 600_000;
 /// Client deadline for the out-of-band `ack` / `nack` / `term` calls, so a
 /// stalled connection cannot hold the worker slot forever.
 const DISPOSE_TIMEOUT_SECS: u64 = 10;
@@ -98,7 +104,7 @@ impl PubSubClient {
         // var the Google SDKs honor.
         let emulator_host = endpoint.or_else(|| std::env::var("PUBSUB_EMULATOR_HOST").ok());
 
-        let (endpoint, is_emulator) = match emulator_host {
+        let (endpoint, is_emulator, host) = match emulator_host {
             Some(host) if !host.trim().is_empty() => {
                 let host = host.trim();
                 let base = if host.starts_with("http://") || host.starts_with("https://") {
@@ -106,16 +112,20 @@ impl PubSubClient {
                 } else {
                     format!("http://{}", host)
                 };
-                check_endpoint(&base)?;
+                let host = check_endpoint(&base)?;
                 let is_emu = base.starts_with("http://");
-                (base.trim_end_matches('/').to_string(), is_emu)
+                (base.trim_end_matches('/').to_string(), is_emu, host)
             }
-            _ => ("https://pubsub.googleapis.com".to_string(), false),
+            _ => (
+                "https://pubsub.googleapis.com".to_string(),
+                false,
+                "pubsub.googleapis.com".to_string(),
+            ),
         };
 
         Ok(Self {
             endpoint,
-            auth: select_auth(is_emulator, bearer_token),
+            auth: select_auth(is_emulator, bearer_token, &host)?,
             client: reqwest::Client::new(),
         })
     }
@@ -260,6 +270,11 @@ impl PubSubClient {
             .map_err(|e| transport("failed", e))?;
         if !resp.status().is_success() {
             return Err(self.http_error(verb, resp).await);
+        }
+        // Only `publish` returns data we use; any 2xx `acknowledge` /
+        // `modifyAckDeadline` is a success, whatever (or no) body it has.
+        if verb != "publish" {
+            return Ok(serde_json::json!({}));
         }
         let text = resp.text().await.map_err(|e| transport("decode", e))?;
         if text.trim().is_empty() {
@@ -430,24 +445,47 @@ fn parse_message_ids(resp: &serde_json::Value, expected: usize) -> Result<Vec<St
 }
 
 /// Pick the auth mode.  Emulator mode wins over a configured token, so a
-/// credential is never sent over a plaintext emulator connection.
-fn select_auth(is_emulator: bool, bearer_token: Option<String>) -> PubSubAuth {
+/// credential is never sent over a plaintext emulator connection.  Ambient
+/// ADC credentials are used only for a Google API host
+/// (`pubsub.googleapis.com` / `*.googleapis.com`); any other `https` endpoint
+/// needs an explicit token, so ADC can never be sent to a templated host.
+fn select_auth(
+    is_emulator: bool,
+    bearer_token: Option<String>,
+    host: &str,
+) -> Result<PubSubAuth, ToolError> {
     if is_emulator {
-        PubSubAuth::Emulator
+        Ok(PubSubAuth::Emulator)
     } else if let Some(token) = bearer_token {
-        PubSubAuth::Token(token)
+        Ok(PubSubAuth::Token(token))
+    } else if is_google_api_host(host) {
+        Ok(PubSubAuth::Adc(GcpAuth::new()))
     } else {
-        PubSubAuth::Adc(GcpAuth::new())
+        Err(ToolError::Configuration(
+            "subscription[pubsub] a custom https 'endpoint' that is not a Google API host \
+             (*.googleapis.com) requires an explicit auth token (configure 'auth'); \
+             Application Default Credentials are only sent to Google API hosts"
+                .into(),
+        ))
     }
+}
+
+/// `pubsub.googleapis.com` or any `*.googleapis.com` host.
+fn is_google_api_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "googleapis.com" || host.ends_with(".googleapis.com")
 }
 
 /// Reject an endpoint that is not a plain `http(s)://host[:port][/path]`:
 /// userinfo (which reqwest would turn into a Basic `Authorization` header),
-/// a query or a fragment.  The value itself is never echoed.
-fn check_endpoint(base: &str) -> Result<(), ToolError> {
+/// a query or a fragment.  The value itself is never echoed.  Returns the
+/// host.
+fn check_endpoint(base: &str) -> Result<String, ToolError> {
     let bad = || {
         ToolError::Configuration(
-            "subscription[pubsub] 'endpoint' is invalid: expected              http(s)://host[:port][/path] (or host:port for an emulator) with no              userinfo, query or fragment"
+            "subscription[pubsub] 'endpoint' is invalid: expected \
+             http(s)://host[:port][/path] (or host:port for an emulator) with no \
+             userinfo, query or fragment"
                 .into(),
         )
     };
@@ -463,7 +501,7 @@ fn check_endpoint(base: &str) -> Result<(), ToolError> {
     {
         return Err(bad());
     }
-    Ok(())
+    Ok(url.host_str().unwrap_or_default().to_string())
 }
 
 /// Summarize a non-2xx response body without echoing any server text.
@@ -497,6 +535,8 @@ fn error_detail(body: &[u8]) -> String {
     }
 }
 
+/// Minimum length of a topic / subscription id (Pub/Sub naming rules).
+const RESOURCE_ID_MIN_LEN: usize = 3;
 /// Maximum length of a topic / subscription id (Pub/Sub naming rules).
 const RESOURCE_ID_MAX_LEN: usize = 255;
 /// Generous upper bound for a project id (plain ids are at most 30 chars;
@@ -504,13 +544,12 @@ const RESOURCE_ID_MAX_LEN: usize = 255;
 const PROJECT_ID_MAX_LEN: usize = 128;
 
 /// Validate a topic / subscription id against Pub/Sub's naming rules: starts
-/// with an ASCII letter, at most 255 chars of `[A-Za-z0-9-_.~+]`, and not
+/// with an ASCII letter, 3 to 255 chars of `[A-Za-z0-9-_.~+]`, and not
 /// starting with `goog`.
 ///
 /// This is stricter than Google on one point: `%` is rejected, so a name can
 /// never carry a percent-encoded sequence (`%2F`, `%3F`, ...) into the
-/// request path.  It is looser on another: the 3-char minimum is left to the
-/// server.  Together the rules make URL injection impossible: no `/`, `?`,
+/// request path.  Together the rules make URL injection impossible: no `/`, `?`,
 /// `#`, `%`, `:`, `\`, whitespace, control characters or `.` / `..`
 /// segments can reach the `{endpoint}/v1/{resource}:{verb}` URL.
 fn check_resource_id(field: &str, kind: &str, id: &str) -> Result<(), ToolError> {
@@ -520,17 +559,18 @@ fn check_resource_id(field: &str, kind: &str, id: &str) -> Result<(), ToolError>
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+'));
     if first_ok
         && chars_ok
-        && id.len() <= RESOURCE_ID_MAX_LEN
+        && (RESOURCE_ID_MIN_LEN..=RESOURCE_ID_MAX_LEN).contains(&id.len())
         && !id.to_ascii_lowercase().starts_with("goog")
     {
         return Ok(());
     }
     Err(ToolError::Configuration(format!(
         "subscription[pubsub] '{}' {} id is invalid: it must start with a letter, \
-         be at most {} characters of [A-Za-z0-9-_.~+] ('%' is not accepted) and not start \
+         be {} to {} characters of [A-Za-z0-9-_.~+] ('%' is not accepted) and not start \
          with 'goog' (or pass the full 'projects/<project>/{}/<name>' path)",
         field,
         kind.trim_end_matches('s'),
+        RESOURCE_ID_MIN_LEN,
         RESOURCE_ID_MAX_LEN,
         kind
     )))
@@ -650,10 +690,12 @@ impl SourceClient for PubSubSource {
     async fn poll(&self, opts: &PollOptions) -> Result<PollOutcome, ToolError> {
         let http = &self.http;
         // One absolute deadline bounds the whole poll: credential
-        // acquisition, the pull and the in-drain acknowledge.
-        let pull_timeout = Duration::from_millis(opts.timeout_ms + 500);
-        let deadline = Instant::now() + pull_timeout;
-        let bearer = tokio::time::timeout_at(deadline.into(), http.bearer())
+        // acquisition, the pull and the in-drain acknowledge.  The pull side
+        // stops ACK_RESERVE early so the acknowledge always has that long.
+        let poll_budget = Duration::from_millis(opts.timeout_ms.saturating_add(500));
+        let deadline = Instant::now() + poll_budget;
+        let pull_deadline = deadline - ACK_RESERVE.min(poll_budget);
+        let bearer = tokio::time::timeout_at(pull_deadline.into(), http.bearer())
             .await
             .map_err(|_| {
                 ToolError::ExecutionFailed(
@@ -668,7 +710,7 @@ impl SourceClient for PubSubSource {
         let req = http.request(
             &pull_url,
             &serde_json::json!({ "maxMessages": opts.batch }),
-            Some(deadline.saturating_duration_since(Instant::now())),
+            Some(pull_deadline.saturating_duration_since(Instant::now())),
             bearer.as_deref(),
         );
 
@@ -681,6 +723,7 @@ impl SourceClient for PubSubSource {
                     messages: Vec::new(),
                     acked: false,
                     ack_ids: Vec::new(),
+                    ack_error: None,
                 });
             }
             Err(e) => {
@@ -771,18 +814,33 @@ impl SourceClient for PubSubSource {
         }
 
         // Ack within the drain when requested and there's something to ack.
+        // A failed / timed-out acknowledge never discards the batch: the
+        // messages come back with `acked: false`, their `ack_ids` and a
+        // redacted `ack_error`, so the workflow can ack out of band or let
+        // them redeliver.
+        let mut ack_error = None;
         let acked = if opts.ack.should_ack() && !ack_ids.is_empty() {
             let body = serde_json::json!({ "ackIds": ack_ids });
-            check_ack_request_size("acknowledge", &body)?;
-            http.post_until(
-                &self.subscription,
-                "acknowledge",
-                &body,
-                Some(deadline),
-                Some(bearer.as_deref()),
-            )
-            .await?;
-            true
+            let res = match check_ack_request_size("acknowledge", &body) {
+                Ok(()) => {
+                    http.post_until(
+                        &self.subscription,
+                        "acknowledge",
+                        &body,
+                        Some(deadline),
+                        Some(bearer.as_deref()),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(_) => true,
+                Err(e) => {
+                    ack_error = Some(e.to_string());
+                    false
+                }
+            }
         } else {
             false
         };
@@ -790,8 +848,10 @@ impl SourceClient for PubSubSource {
         Ok(PollOutcome {
             messages,
             acked,
-            // Surface ack ids only when we did NOT ack (manual / defer mode).
+            // Surface ack ids whenever the drain did NOT ack (manual / defer
+            // mode, or a failed in-drain acknowledge).
             ack_ids: if acked { Vec::new() } else { ack_ids },
+            ack_error,
         })
     }
 
@@ -801,7 +861,9 @@ impl SourceClient for PubSubSource {
     /// - `Ack` → `subscriptions:acknowledge` (cursor advances; never
     ///   redelivered).
     /// - `Nack` → `subscriptions:modifyAckDeadline` with `ackDeadlineSeconds`
-    ///   = `delay_ms/1000` (0 = redeliver now) — Pub/Sub's redelivery knob.
+    ///   = `delay_ms/1000`, floored (so a sub-second delay is `0` = redeliver
+    ///   now) — Pub/Sub's redelivery knob.  `delay_ms` above
+    ///   [`NACK_DELAY_MAX_MS`] (600 s) is rejected before any I/O.
     /// - `Term` → best-effort `acknowledge` (removes the message from the
     ///   subscription). True dead-lettering needs a DLQ policy on the
     ///   subscription; Pub/Sub has no out-of-band terminate verb.
@@ -818,7 +880,16 @@ impl SourceClient for PubSubSource {
                 ("acknowledge", serde_json::json!({ "ackIds": ack_ids }))
             }
             AckDisposition::Nack { delay_ms } => {
-                let secs = delay_ms.map(|ms| (ms / 1000) as i64).unwrap_or(0);
+                let ms = delay_ms.unwrap_or(0);
+                let secs = (ms <= NACK_DELAY_MAX_MS)
+                    .then(|| i64::try_from(ms / 1000).ok())
+                    .flatten()
+                    .ok_or_else(|| {
+                        ToolError::Configuration(format!(
+                            "subscription[pubsub] nack_delay_ms must be within 0..={}",
+                            NACK_DELAY_MAX_MS
+                        ))
+                    })?;
                 (
                     "modifyAckDeadline",
                     serde_json::json!({ "ackIds": ack_ids, "ackDeadlineSeconds": secs }),
@@ -849,7 +920,7 @@ mod tests {
     #[test]
     fn emulator_endpoint_from_host_without_scheme() {
         let src = PubSubSource::new(
-            "projects/p/subscriptions/s".into(),
+            "projects/p/subscriptions/sub".into(),
             Some("localhost:8085".into()),
             None,
         )
@@ -861,18 +932,54 @@ mod tests {
     #[test]
     fn explicit_https_endpoint_is_not_emulator() {
         let src = PubSubSource::new(
-            "projects/p/subscriptions/s".into(),
-            Some("https://pubsub.example.com".into()),
+            "projects/p/subscriptions/sub".into(),
+            Some("https://us-east1-pubsub.googleapis.com".into()),
             None,
         )
         .unwrap();
-        assert_eq!(src.http.endpoint, "https://pubsub.example.com");
+        assert_eq!(src.http.endpoint, "https://us-east1-pubsub.googleapis.com");
         assert!(matches!(src.http.auth, PubSubAuth::Adc(_)));
     }
 
     #[test]
+    fn adc_only_for_google_api_hosts() {
+        for ok in [
+            "https://pubsub.googleapis.com",
+            "https://pubsub.googleapis.com:443/",
+            "https://europe-west1-pubsub.googleapis.com",
+            "https://PUBSUB.GOOGLEAPIS.COM",
+        ] {
+            let c = PubSubClient::new(Some(ok.into()), None).unwrap();
+            assert!(matches!(c.auth, PubSubAuth::Adc(_)), "{ok}");
+        }
+        for bad in [
+            "https://pubsub.example.com",
+            "https://googleapis.com.evil-secret.example",
+            "https://evilgoogleapis.com",
+            "https://10.0.0.1:8443",
+        ] {
+            let e = PubSubClient::new(Some(bad.into()), None)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} accepted with ADC"));
+            assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+            let e = e.to_string();
+            assert!(e.contains("explicit auth token"), "{e}");
+            assert!(
+                !e.contains("example") && !e.contains("evil") && !e.contains("10.0"),
+                "{e}"
+            );
+            // An explicit token makes the custom endpoint usable.
+            let c = PubSubClient::new(Some(bad.into()), Some("tok".into())).unwrap();
+            assert!(matches!(c.auth, PubSubAuth::Token(_)), "{bad}");
+        }
+        // HTTP emulator endpoints stay anonymous.
+        let c = PubSubClient::new(Some("http://pubsub.example.com:8085".into()), None).unwrap();
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+    }
+
+    #[test]
     fn default_endpoint_uses_adc() {
-        let src = PubSubSource::new("projects/p/subscriptions/s".into(), None, None).unwrap();
+        let src = PubSubSource::new("projects/p/subscriptions/sub".into(), None, None).unwrap();
         // With no emulator env var the default is the real API + ADC.
         if std::env::var("PUBSUB_EMULATOR_HOST").is_err() {
             assert_eq!(src.http.endpoint, "https://pubsub.googleapis.com");
@@ -883,7 +990,7 @@ mod tests {
     #[test]
     fn explicit_token_overrides_adc() {
         let src = PubSubSource::new(
-            "projects/p/subscriptions/s".into(),
+            "projects/p/subscriptions/sub".into(),
             Some("https://pubsub.googleapis.com".into()),
             Some("tok123".into()),
         )
@@ -894,30 +1001,30 @@ mod tests {
     #[test]
     fn resolve_resource_full_and_short() {
         assert_eq!(
-            resolve_resource("topics", "topic", "projects/p/topics/t", None).unwrap(),
-            "projects/p/topics/t"
+            resolve_resource("topics", "topic", "projects/p/topics/tpc", None).unwrap(),
+            "projects/p/topics/tpc"
         );
         assert_eq!(
-            resolve_resource("topics", "topic", "t", Some("p")).unwrap(),
-            "projects/p/topics/t"
+            resolve_resource("topics", "topic", "tpc", Some("p")).unwrap(),
+            "projects/p/topics/tpc"
         );
         // A full path wins over `project`.
         assert_eq!(
             resolve_resource(
                 "subscriptions",
                 "subscription",
-                "projects/a/subscriptions/s",
+                "projects/a/subscriptions/sub",
                 Some("b")
             )
             .unwrap(),
-            "projects/a/subscriptions/s"
+            "projects/a/subscriptions/sub"
         );
         for bad in [
             "",
             "a/b",
             "projects/p/topics",
-            "projects/p/topics/t/x",
-            "projects/p/subscriptions/t",
+            "projects/p/topics/tpc/x",
+            "projects/p/subscriptions/tpc",
             "t x",
         ] {
             assert!(
@@ -925,8 +1032,8 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
-        assert!(resolve_resource("topics", "topic", "t", None).is_err());
-        assert!(resolve_resource("topics", "topic", "t", Some("")).is_err());
+        assert!(resolve_resource("topics", "topic", "tpc", None).is_err());
+        assert!(resolve_resource("topics", "topic", "tpc", Some("")).is_err());
     }
 
     #[test]
@@ -967,16 +1074,16 @@ mod tests {
         }
         // Full paths with a bad id or project segment.
         for bad in [
-            "projects/p/topics/t?x=1",
-            "projects/p/topics/t#",
-            "projects/p/topics/t%2F..",
-            "projects/../topics/t",
-            "projects/./topics/t",
-            "projects/p?x/topics/t",
-            "projects/p#/topics/t",
-            "projects/p%2F/topics/t",
-            "projects/P/topics/t",
-            "projects/p q/topics/t",
+            "projects/p/topics/tpc?x=1",
+            "projects/p/topics/tpc#",
+            "projects/p/topics/tpc%2F..",
+            "projects/../topics/tpc",
+            "projects/./topics/tpc",
+            "projects/p?x/topics/tpc",
+            "projects/p#/topics/tpc",
+            "projects/p%2F/topics/tpc",
+            "projects/P/topics/tpc",
+            "projects/p q/topics/tpc",
             "projects/p/topics/..",
             "projects/p/topics/.",
         ] {
@@ -989,7 +1096,7 @@ mod tests {
         for bad in [
             "..", ".", "p?x", "p#", "p%2F", "p/q", "P", "p q", "p\\q", "-p", ":p", "p\u{0}",
         ] {
-            let e = resolve_resource("topics", "topic", "t", Some(bad))
+            let e = resolve_resource("topics", "topic", "tpc", Some(bad))
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("'project'"), "{bad:?}: {e}");
@@ -1001,7 +1108,7 @@ mod tests {
 
     #[test]
     fn resolve_resource_accepts_documented_charset() {
-        for ok in ["t", "orders", "A-b_c.d~e+f", "sub_0123abc", "Topic.v2"] {
+        for ok in ["tpc", "orders", "A-b_c.d~e+f", "sub_0123abc", "Topic.v2"] {
             assert_eq!(
                 resolve_resource("topics", "topic", ok, Some("my-proj")).unwrap(),
                 format!("projects/my-proj/topics/{ok}")
@@ -1014,15 +1121,15 @@ mod tests {
             resolve_resource(
                 "topics",
                 "topic",
-                "projects/example.com:proj/topics/t",
+                "projects/example.com:proj/topics/tpc",
                 None
             )
             .unwrap(),
-            "projects/example.com:proj/topics/t"
+            "projects/example.com:proj/topics/tpc"
         );
         assert_eq!(
-            resolve_resource("subscriptions", "subscription", "s", Some("123456789")).unwrap(),
-            "projects/123456789/subscriptions/s"
+            resolve_resource("subscriptions", "subscription", "sub", Some("123456789")).unwrap(),
+            "projects/123456789/subscriptions/sub"
         );
     }
 
@@ -1067,7 +1174,7 @@ mod tests {
         let c = PubSubClient::new(Some(server.uri()), None).unwrap();
         let e = c
             .publish(
-                "projects/p/topics/t",
+                "projects/p/topics/tpc",
                 &[serde_json::json!({ "data": "eA==" })],
                 None,
             )
@@ -1095,7 +1202,7 @@ mod tests {
         let start = Instant::now();
         let e = c
             .publish(
-                "projects/p/topics/t",
+                "projects/p/topics/tpc",
                 &[serde_json::json!({ "data": "eA==" })],
                 Some(Duration::from_millis(200)),
             )
@@ -1119,12 +1226,12 @@ mod tests {
         // {"ackDeadlineSeconds":10,"ackIds":["<id>"]}: size one id to the limit.
         let overhead = r#"{"ackDeadlineSeconds":10,"ackIds":[""]}"#.len();
         let fits = vec!["a".repeat(ACK_REQUEST_MAX_BYTES - overhead)];
-        c.modify_ack_deadline("projects/p/subscriptions/s", &fits, 10, None)
+        c.modify_ack_deadline("projects/p/subscriptions/sub", &fits, 10, None)
             .await
             .unwrap();
         let over = vec!["a".repeat(ACK_REQUEST_MAX_BYTES - overhead + 1)];
         let e = c
-            .modify_ack_deadline("projects/p/subscriptions/s", &over, 10, None)
+            .modify_ack_deadline("projects/p/subscriptions/sub", &over, 10, None)
             .await
             .unwrap_err();
         assert!(matches!(e, ToolError::Configuration(_)), "{e}");
@@ -1136,7 +1243,7 @@ mod tests {
         let ack = serde_json::json!({ "ackIds": over });
         assert!(check_ack_request_size("acknowledge", &ack).is_err());
         let src = PubSubSource::new(
-            "projects/p/subscriptions/s".into(),
+            "projects/p/subscriptions/sub".into(),
             Some(server.uri()),
             None,
         )
@@ -1154,12 +1261,12 @@ mod tests {
         assert!(matches!(c.auth, PubSubAuth::Emulator));
         assert_eq!(c.endpoint, "http://10.0.0.1:8085");
         assert!(matches!(
-            select_auth(true, Some("t".into())),
-            PubSubAuth::Emulator
+            select_auth(true, Some("t".into()), "h.example.com"),
+            Ok(PubSubAuth::Emulator)
         ));
         assert!(matches!(
-            select_auth(false, Some("t".into())),
-            PubSubAuth::Token(_)
+            select_auth(false, Some("t".into()), "h.example.com"),
+            Ok(PubSubAuth::Token(_))
         ));
     }
 
@@ -1178,7 +1285,7 @@ mod tests {
         assert_eq!(bearer.as_deref(), Some("Bearer tok"));
         let req = real
             .request(
-                &real.url("projects/p/topics/t", "publish"),
+                &real.url("projects/p/topics/tpc", "publish"),
                 &serde_json::json!({}),
                 None,
                 bearer.as_deref(),
@@ -1187,7 +1294,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             req.url().as_str(),
-            "https://pubsub.example.com/v1/projects/p/topics/t:publish"
+            "https://pubsub.example.com/v1/projects/p/topics/tpc:publish"
         );
         assert_eq!(req.headers().get("authorization").unwrap(), "Bearer tok");
         let req = emu
@@ -1224,7 +1331,10 @@ mod tests {
             "http://127.0.0.1:8085",
             "https://h.example.com/base",
         ] {
-            assert!(PubSubClient::new(Some(ok.into()), None).is_ok(), "{ok}");
+            assert!(
+                PubSubClient::new(Some(ok.into()), Some("tok".into())).is_ok(),
+                "{ok}"
+            );
         }
     }
 
@@ -1233,9 +1343,9 @@ mod tests {
         let hostile = "https://user:pw-secret@host/p?token=tok-secret";
         for (value, project) in [
             (hostile, Some("p")),
-            ("t", Some(hostile)),
-            ("projects/x?token=tok-secret/topics/t", None),
-            ("projects/p/topics/t?token=tok-secret", None),
+            ("tpc", Some(hostile)),
+            ("projects/x?token=tok-secret/topics/tpc", None),
+            ("projects/p/topics/tpc?token=tok-secret", None),
         ] {
             let e = resolve_resource("topics", "topic", value, project)
                 .unwrap_err()
@@ -1257,24 +1367,27 @@ mod tests {
             .mount(&server)
             .await;
         let c = PubSubClient::new(Some(server.uri()), None).unwrap();
-        assert!(c.publish("projects/p/topics/t", &[], None).await.is_err());
+        assert!(c.publish("projects/p/topics/tpc", &[], None).await.is_err());
         let big = vec![serde_json::json!({ "data": "eA==" }); PUBLISH_BATCH_MAX + 1];
-        assert!(c.publish("projects/p/topics/t", &big, None).await.is_err());
+        assert!(c
+            .publish("projects/p/topics/tpc", &big, None)
+            .await
+            .is_err());
         let two = vec![serde_json::json!({ "data": "eA==" }); 2];
         let e = c
-            .publish("projects/p/topics/t", &two, None)
+            .publish("projects/p/topics/tpc", &two, None)
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("1 message id(s) for 2"), "{e}");
         let ok = c
-            .publish("projects/p/topics/t", &two[..1], None)
+            .publish("projects/p/topics/tpc", &two[..1], None)
             .await
             .unwrap();
         assert_eq!(ok, vec!["1"]);
         // Out-of-range deadline is rejected before any request.
         assert!(c
-            .modify_ack_deadline("projects/p/subscriptions/s", &["a".into()], 601, None)
+            .modify_ack_deadline("projects/p/subscriptions/sub", &["a".into()], 601, None)
             .await
             .is_err());
     }
@@ -1329,9 +1442,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn poll_uses_one_deadline_for_pull_and_ack() {
-        use crate::tools::source::AckMode;
+    /// Mount a pull returning one message after `pull_delay`, and an
+    /// acknowledge answering `ack` after `ack_delay`.
+    async fn poll_server(
+        pull_delay: Duration,
+        ack: wiremock::ResponseTemplate,
+    ) -> (wiremock::MockServer, PubSubSource) {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
@@ -1339,46 +1455,190 @@ mod tests {
             { "ackId": "a1", "message": { "messageId": "1", "data": "eA==" } }
         ]});
         Mock::given(method("POST"))
-            .and(path("/v1/projects/p/subscriptions/s:pull"))
+            .and(path("/v1/projects/p/subscriptions/sub:pull"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(pulled)
-                    .set_delay(Duration::from_millis(400)),
+                    .set_delay(pull_delay),
             )
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/v1/projects/p/subscriptions/s:acknowledge"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(400)))
+            .and(path("/v1/projects/p/subscriptions/sub:acknowledge"))
+            .respond_with(ack)
             .mount(&server)
             .await;
         let src = PubSubSource::new(
-            "projects/p/subscriptions/s".into(),
+            "projects/p/subscriptions/sub".into(),
             Some(server.uri()),
             None,
         )
         .unwrap();
-        // Budget = timeout_ms + 500 = 600 ms; pull (400) + ack (400) exceeds
-        // it, so the ack must time out against the shared deadline instead of
-        // getting a fresh 600 ms of its own.
-        let opts = PollOptions {
-            batch: 1,
-            timeout_ms: 100,
-            ack: AckMode::OnSuccess,
-        };
-        let start = Instant::now();
-        let e = src.poll(&opts).await.unwrap_err().to_string();
-        let took = start.elapsed();
-        assert!(e.contains("acknowledge timed out"), "{e}");
-        assert!(took < Duration::from_millis(750), "{took:?}");
+        (server, src)
+    }
 
-        // Within budget (no ack), the poll succeeds.
-        let opts = PollOptions {
+    fn on_success(timeout_ms: u64) -> PollOptions {
+        PollOptions {
             batch: 1,
-            timeout_ms: 100,
-            ack: AckMode::Manual,
-        };
-        let out = src.poll(&opts).await.unwrap();
+            timeout_ms,
+            ack: crate::tools::source::AckMode::OnSuccess,
+        }
+    }
+
+    async fn ack_requests(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with(":acknowledge"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn late_pull_still_acks_within_reserve() {
+        use wiremock::ResponseTemplate;
+        // Budget = 400 + 500 = 900 ms; the pull side gets 400 ms.  A pull
+        // answering at ~350 ms still leaves the ack >= ACK_RESERVE; a 2xx ack
+        // with a non-JSON body counts as success.
+        let (server, src) = poll_server(
+            Duration::from_millis(350),
+            ResponseTemplate::new(200)
+                .set_body_string("not json")
+                .set_delay(Duration::from_millis(300)),
+        )
+        .await;
+        let start = Instant::now();
+        let out = src.poll(&on_success(400)).await.unwrap();
+        let took = start.elapsed();
+        assert!(out.acked, "{:?}", out.ack_error);
+        assert!(out.ack_error.is_none());
+        assert!(out.ack_ids.is_empty());
+        assert_eq!(out.messages.len(), 1);
+        assert_eq!(ack_requests(&server).await, 1);
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn pull_side_stops_before_the_ack_reserve() {
+        use wiremock::ResponseTemplate;
+        // A pull slower than timeout_ms is cut at `deadline - ACK_RESERVE`
+        // (an empty drain), never eating into the ack's reserve.
+        let (_server, src) =
+            poll_server(Duration::from_millis(2000), ResponseTemplate::new(200)).await;
+        let start = Instant::now();
+        let out = src.poll(&on_success(100)).await.unwrap();
+        let took = start.elapsed();
+        assert!(out.messages.is_empty());
+        assert!(took < Duration::from_millis(500), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_ack_keeps_messages_and_ack_ids() {
+        use wiremock::ResponseTemplate;
+        // Timed-out ack: overall poll bound still holds.
+        let (_server, src) = poll_server(
+            Duration::from_millis(50),
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(5)),
+        )
+        .await;
+        let start = Instant::now();
+        let out = src.poll(&on_success(100)).await.unwrap();
+        let took = start.elapsed();
+        assert!(!out.acked);
+        assert_eq!(out.messages.len(), 1);
         assert_eq!(out.ack_ids, vec!["a1"]);
+        let e = out.ack_error.unwrap();
+        assert!(e.contains("acknowledge timed out"), "{e}");
+        assert!(took < Duration::from_millis(1200), "{took:?}");
+
+        // HTTP error ack: redacted, batch still returned.
+        let body =
+            r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"token=s3cret"}}"#;
+        let (_server, src) = poll_server(
+            Duration::from_millis(0),
+            ResponseTemplate::new(403).set_body_string(body),
+        )
+        .await;
+        let out = src.poll(&on_success(100)).await.unwrap();
+        assert!(!out.acked);
+        assert_eq!(out.messages.len(), 1);
+        assert_eq!(out.ack_ids, vec!["a1"]);
+        let e = out.ack_error.unwrap();
+        assert!(e.contains("PERMISSION_DENIED"), "{e}");
+        assert!(!e.contains("s3cret"), "{e}");
+
+        // Manual mode: no ack attempted, no ack_error.
+        let out = src
+            .poll(&PollOptions {
+                batch: 1,
+                timeout_ms: 100,
+                ack: crate::tools::source::AckMode::Manual,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.ack_ids, vec!["a1"]);
+        assert!(out.ack_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn nack_delay_bounds_checked_before_io() {
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let src = PubSubSource::new(
+            "projects/p/subscriptions/sub".into(),
+            Some(server.uri()),
+            None,
+        )
+        .unwrap();
+        let ids = vec!["a1".to_string()];
+        // Sub-second delays floor to whole seconds (999 ms -> 0 = now).
+        for (ms, secs) in [
+            (None, 0),
+            (Some(0), 0),
+            (Some(999), 0),
+            (Some(1999), 1),
+            (Some(NACK_DELAY_MAX_MS), 600),
+        ] {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/projects/p/subscriptions/sub:modifyAckDeadline"))
+                .and(body_json(
+                    serde_json::json!({ "ackIds": ["a1"], "ackDeadlineSeconds": secs }),
+                ))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let r = src
+                .ack(&ids, AckDisposition::Nack { delay_ms: ms })
+                .await
+                .unwrap_or_else(|e| panic!("{ms:?}: {e}"));
+            assert_eq!(r.disposed, 1);
+            server.verify().await;
+        }
+        server.reset().await;
+        for ms in [NACK_DELAY_MAX_MS + 1, u64::MAX] {
+            let e = src
+                .ack(&ids, AckDisposition::Nack { delay_ms: Some(ms) })
+                .await
+                .unwrap_err();
+            assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+            assert!(e.to_string().contains("nack_delay_ms"), "{e}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn resource_ids_need_three_to_255_chars() {
+        for bad in ["t", "ab", "projects/p/topics/ab"] {
+            let e = resolve_resource("topics", "topic", bad, Some("p"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("3 to 255"), "{e}");
+        }
+        assert!(resolve_resource("subscriptions", "subscription", "su", Some("p")).is_err());
+        assert!(resolve_resource("topics", "topic", "abc", Some("p")).is_ok());
     }
 }

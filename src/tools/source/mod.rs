@@ -36,9 +36,9 @@ use crate::error::ToolError;
 #[cfg(feature = "kafka")]
 pub mod kafka;
 pub mod nats;
-pub mod timer;
 #[cfg(feature = "pubsub")]
 pub mod pubsub;
+pub mod timer;
 
 // The header/attribute directive engine now lives in the standalone, lean
 // `noetl-directives` crate (noetl/ai-meta#92) so the internet-facing
@@ -225,17 +225,16 @@ impl AckMode {
                 "manual" | "false" => Ok(AckMode::Manual),
                 "defer" | "deferred" => Ok(AckMode::Defer),
                 "none" | "peek" => Ok(AckMode::None),
-                other => Err(ToolError::Configuration(format!(
-                    "Invalid subscription 'ack' value '{}'. Valid: on_success, auto, manual, \
-                     defer, none",
-                    other
-                ))),
+                _ => Err(ToolError::Configuration(
+                    "Invalid subscription 'ack' value. Valid: on_success, auto, manual, defer, none"
+                        .into(),
+                )),
             },
-            Some(other) => Err(ToolError::Configuration(format!(
-                "Invalid subscription 'ack' value {}. Expected a bool or one of: \
-                 on_success, auto, manual, defer, none",
-                other
-            ))),
+            Some(_) => Err(ToolError::Configuration(
+                "Invalid subscription 'ack' value. Expected a bool or one of: on_success, auto, \
+                 manual, defer, none"
+                    .into(),
+            )),
         }
     }
 }
@@ -286,10 +285,9 @@ impl AckDisposition {
             "ack" => Ok(AckDisposition::Ack),
             "nack" | "nak" => Ok(AckDisposition::Nack { delay_ms }),
             "term" => Ok(AckDisposition::Term),
-            other => Err(ToolError::Configuration(format!(
-                "Invalid subscription ack disposition '{}'. Valid: ack, nack, term",
-                other
-            ))),
+            _ => Err(ToolError::Configuration(
+                "Invalid subscription ack disposition. Valid: ack, nack, term".into(),
+            )),
         }
     }
 }
@@ -392,8 +390,12 @@ pub struct PollOutcome {
     pub messages: Vec<PolledMessage>,
     /// Whether the drain acked the batch.
     pub acked: bool,
-    /// Un-acked ack ids surfaced under [`AckMode::Manual`]; empty otherwise.
+    /// Un-acked ack ids surfaced under [`AckMode::Manual`] / `defer`, or
+    /// after a failed in-drain ack; empty otherwise.
     pub ack_ids: Vec<String>,
+    /// Redacted reason the in-drain ack failed (the messages are still
+    /// returned, un-acked, with their `ack_ids`); `None` otherwise.
+    pub ack_error: Option<String>,
 }
 
 impl PollOutcome {

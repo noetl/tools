@@ -318,6 +318,7 @@ pub(crate) async fn drain_pull_consumer(
         messages: out,
         acked: do_ack,
         ack_ids,
+        ack_error: None,
     })
 }
 

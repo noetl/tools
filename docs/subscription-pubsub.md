@@ -9,7 +9,7 @@ There is no gRPC dependency.  Implementation: `src/tools/subscription.rs`
 |---|---|---|
 | `poll` (default) | `subscriptions:pull` (+ `:acknowledge` per `ack`) | bounded drain |
 | `ack` / `term` | `subscriptions:acknowledge` | dispose deferred `ack_ids` |
-| `nack` (`nak`) | `subscriptions:modifyAckDeadline` (`nack_delay_ms / 1000`) | redeliver |
+| `nack` (`nak`) | `subscriptions:modifyAckDeadline` (`nack_delay_ms / 1000`, floored, so under 1000 ms redelivers now; above 600000 ms is rejected before any request) | redeliver |
 | `extend` (`modify_ack_deadline`, `lease_extend`) | `subscriptions:modifyAckDeadline` | keep a lease alive |
 | `publish` | `topics:publish` | publish one message or a batch |
 
@@ -24,7 +24,7 @@ These work the same way for every operation.
 | field | meaning |
 |---|---|
 | `endpoint` | API base override.  A bare `host:port` or `http://...` value is treated as an **emulator**: no `Authorization` header is ever sent, even when `auth` carries a token (emulator mode takes precedence, so no credential crosses plaintext HTTP).  A value with userinfo (`user:pass@`), a query or a fragment is rejected, and the error does not echo it.  When it is unset, `PUBSUB_EMULATOR_HOST` is used, and when that is unset too, the real API. |
-| `auth` | Credential alias.  If the secret is JSON with `token` or `access_token`, that value is sent as `Authorization: Bearer ...`.  Without a token, a non-emulator endpoint uses Application Default Credentials (scope `.../auth/pubsub`). |
+| `auth` | Credential alias.  If the secret is JSON with `token` or `access_token`, that value is sent as `Authorization: Bearer ...`.  Without a token, Application Default Credentials (scope `.../auth/pubsub`) are used **only** when the endpoint is unset (the real API) or its host is `pubsub.googleapis.com` / `*.googleapis.com`.  Any other `https` endpoint without a token is a configuration error (the endpoint is not echoed): configure `auth` with a token, so ambient credentials are never sent to a templated host.  Emulator (`http`) endpoints stay anonymous. |
 | `project` | GCP project for short `subscription` / `topic` names. |
 | `subscription` | Full `projects/<p>/subscriptions/<s>`, or a short `<s>` combined with `project`.  Required for `poll` / `ack` / `nack` / `term` / `extend`, **not** for `publish`. |
 | `topic` | Full `projects/<p>/topics/<t>`, or a short `<t>` combined with `project`.  Required for `publish`. |
@@ -36,11 +36,10 @@ request path.  A full path must be exactly
 `projects/<project>/<topics|subscriptions>/<name>`, and every segment is
 checked:
 
-- **Topic and subscription ids** start with an ASCII letter and contain at
-  most 255 characters of `[A-Za-z0-9-_.~+]`.  They must not start with
-  `goog`.  Google also allows `%`, but this tool rejects it so that a name
-  cannot carry an encoded sequence such as `%2F`.  Google's 3-character
-  minimum is left for the server to enforce.
+- **Topic and subscription ids** start with an ASCII letter and contain 3
+  to 255 characters of `[A-Za-z0-9-_.~+]` (Google's naming rules).  They
+  must not start with `goog`.  Google also allows `%`, but this tool rejects
+  it so that a name cannot carry an encoded sequence such as `%2F`.
 - **Project ids** start with a lowercase letter or a digit and contain only
   `[a-z0-9-.:]`, which also allows domain-scoped ids such as
   `example.com:my-project`.  The limit is 128 characters.
@@ -48,7 +47,7 @@ checked:
 Error messages are redacted.  Validation errors name the field (and the
 message / attribute index) and the expected form but never echo a rejected
 value: not the topic / subscription / project / endpoint, `source`,
-`operation`, `data_encoding`, `data`, unknown batch keys, attribute keys or
+`operation`, `ack`, `data_encoding`, `data`, unknown batch keys, attribute keys or
 values, or `ordering_key`.  A config field of the wrong type (for example a string
 in `ack_deadline_seconds`, `timeout_ms`, `batch` or `ack_ids`) is reported as
 `Invalid subscription config (data error: ...)` with only the serde error
@@ -61,6 +60,23 @@ contain the rejected value, is dropped.  Transport errors go through
 `PERMISSION_DENIED (code 403)`.  The server `message` and `details` are
 dropped.  Any other body, or one over 64 KB, is reported by length only.
 Tokens are never logged.
+
+## `poll`
+
+One deadline of `timeout_ms + 500` ms bounds the whole poll.  Credential
+lookup and the `pull` stop 500 ms before it (so the pull itself is bounded
+by `timeout_ms`), which reserves at least 500 ms for the in-drain
+`acknowledge` under `ack: on_success` / `auto`.  Any 2xx acknowledge counts
+as success, whatever its body.
+
+If the in-drain acknowledge fails or times out, the batch is **not**
+discarded: the result still has `messages`, with `acked: false`, the
+`ack_ids` filled in, and an `ack_error` string carrying the redacted reason
+(for example `acknowledge timed out after 512 ms` or
+`acknowledge HTTP 403 Forbidden: PERMISSION_DENIED (code 403)`).  A timed-out
+acknowledge may still have reached the server.  Ack the ids out of band
+(`operation: ack`) or let them redeliver, and keep consumers idempotent.
+`ack_error` is present only when the in-drain acknowledge failed.
 
 ## `publish`
 
@@ -123,7 +139,7 @@ Tokens are never logged.
 |---|---|---|
 | `topic` | string | required |
 | `data` | any JSON | Encoded according to `data_encoding`.  Mutually exclusive with `messages`. |
-| `data_encoding` | `utf8` (default; aliases `text`, `utf-8`) \| `json` \| `base64` | `utf8`: a string is sent as its UTF-8 bytes, and any other value as compact JSON.  `json`: always compact JSON, so `"a"` is sent as `"a"` with the quotes.  `base64`: `data` must be a string that is already valid base64, and it is sent unchanged.  At the top level this is also the default for every entry in `messages`. |
+| `data_encoding` | `utf8` (default; aliases `text`, `utf-8`) \| `json` \| `base64` | `utf8`: a string is sent as its UTF-8 bytes, and any other value as compact JSON.  `json`: always compact JSON, so `"a"` is sent as `"a"` with the quotes.  `base64`: `data` must be a string that is already valid base64: standard or URL-safe alphabet, padded or unpadded.  It is re-encoded as canonical standard padded base64 before sending.  At the top level this is also the default for every entry in `messages`. |
 | `attributes` | map string → string | Values that are not strings are **rejected**, not coerced.  At most 100 attributes per message; keys at most 256 bytes, values at most 1024 bytes.  Keys starting with `goog` (any case) are reserved by Pub/Sub and rejected. |
 | `ordering_key` | string | Sent as `orderingKey` (an empty string means none).  At most 1024 bytes. |
 | `messages` | array of `{data, attributes, ordering_key, data_encoding}` | Batch of 1 to 1000 entries.  Unknown keys are rejected.  With `messages`, set `attributes` and `ordering_key` on each message; the top-level forms are rejected.  Every entry must have the same effective `ordering_key` (all the same, or all none); a mixed batch is rejected, as Pub/Sub requires. |

@@ -481,7 +481,7 @@ impl SubscriptionTool {
             "subscription poll complete"
         );
 
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "status": "success",
             "source": source_name,
             "operation": "poll",
@@ -497,6 +497,11 @@ impl SubscriptionTool {
                 "source": source_name,
             },
         });
+        // A failed in-drain ack keeps the batch: `acked` is false, the
+        // `ack_ids` are present and `ack_error` carries the redacted reason.
+        if let Some(err) = &outcome.ack_error {
+            data["ack_error"] = serde_json::json!(err);
+        }
 
         Ok(ToolResult::success(data).with_duration(duration_ms))
     }
@@ -1040,14 +1045,20 @@ mod pubsub_ops {
                         label
                     ))
                 })?;
+                // Accept standard or URL-safe base64, padded or not (as
+                // ProtoJSON does); send canonical standard padded base64.
+                use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
                 let s = s.trim();
-                BASE64.decode(s).map_err(|_| {
-                    ToolError::Configuration(format!(
-                        "subscription[pubsub] {}: 'data' is not valid base64",
-                        label
-                    ))
-                })?;
-                Ok(s.to_string())
+                let bytes = [&BASE64, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD]
+                    .iter()
+                    .find_map(|engine| engine.decode(s).ok())
+                    .ok_or_else(|| {
+                        ToolError::Configuration(format!(
+                            "subscription[pubsub] {}: 'data' is not valid base64",
+                            label
+                        ))
+                    })?;
+                Ok(BASE64.encode(bytes))
             }
             _ => Err(ToolError::Configuration(format!(
                 "subscription[pubsub] {}: unknown data_encoding (valid: utf8, text, json, \
@@ -1251,7 +1262,7 @@ mod tests {
         let ctx = ExecutionContext::default();
         let cfg = cfg_from(serde_json::json!({
             "source": "pubsub",
-            "subscription": "projects/p/subscriptions/s",
+            "subscription": "projects/p/subscriptions/sub",
             "endpoint": "localhost:8085",
         }));
         let source = tool.build_source(&cfg, &ctx).unwrap();
@@ -1264,7 +1275,7 @@ mod tests {
         let s = cfg_from(serde_json::json!({
             "source": "kafka",
             "brokers": "a:9092, b:9092",
-            "topic": "t",
+            "topic": "tpc",
             "group": "g",
         }));
         assert_eq!(parse_brokers(&s).unwrap(), vec!["a:9092", "b:9092"]);
@@ -1272,7 +1283,7 @@ mod tests {
         let a = cfg_from(serde_json::json!({
             "source": "kafka",
             "brokers": ["a:9092", "b:9092"],
-            "topic": "t",
+            "topic": "tpc",
             "group": "g",
         }));
         assert_eq!(parse_brokers(&a).unwrap(), vec!["a:9092", "b:9092"]);
@@ -1341,12 +1352,12 @@ mod tests {
     #[test]
     fn publish_requires_data_or_messages() {
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "operation": "publish", "topic": "projects/p/topics/t",
+            "source": "pubsub", "operation": "publish", "topic": "projects/p/topics/tpc",
         })));
         assert!(e.contains("'data' or 'attributes'"), "{e}");
 
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t", "messages": [],
+            "source": "pubsub", "topic": "projects/p/topics/tpc", "messages": [],
         })));
         assert!(e.contains("non-empty 'messages'"), "{e}");
     }
@@ -1355,7 +1366,7 @@ mod tests {
     #[test]
     fn publish_data_and_messages_are_exclusive() {
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "data": "x", "messages": [{ "data": "y" }],
         })));
         assert!(e.contains("mutually exclusive"), "{e}");
@@ -1365,7 +1376,7 @@ mod tests {
     #[test]
     fn publish_rejects_non_string_attributes() {
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "data": "x", "attributes": { "n": 1 },
         })));
         assert!(
@@ -1374,13 +1385,13 @@ mod tests {
         );
 
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "messages": [{ "data": "x", "attributes": { "ok": "y", "flag": true } }],
         })));
         assert!(e.contains("messages[0]") && !e.contains("flag"), "{e}");
 
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "data": "x", "attributes": ["a"],
         })));
         assert!(e.contains("map of string to string"), "{e}");
@@ -1388,21 +1399,94 @@ mod tests {
 
     #[cfg(feature = "pubsub")]
     #[test]
+    fn publish_base64_accepts_standard_and_url_safe_padded_or_not() {
+        // Bytes 0xfb 0xff 0xfe: standard "+//+", URL-safe "-__-"; 4 bytes
+        // need padding ("+//+/w==" vs "-__-_w").
+        for (input, want) in [
+            ("+//+/w==", "+//+/w=="),
+            ("+//+/w", "+//+/w=="),
+            ("-__-_w==", "+//+/w=="),
+            ("-__-_w", "+//+/w=="),
+        ] {
+            let req = publish_req(serde_json::json!({
+                "source": "pubsub", "topic": "projects/p/topics/tpc",
+                "data": input, "data_encoding": "base64",
+            }))
+            .unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert_eq!(req.messages[0]["data"], want, "{input}");
+        }
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn invalid_ack_value_is_never_echoed() {
+        let h = "https://user:pw-secret@host/p?token=tok-secret";
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        for val in [
+            serde_json::json!(h),
+            serde_json::json!({ "k": h }),
+            serde_json::json!([h]),
+            serde_json::json!(7),
+        ] {
+            let v = serde_json::json!({
+                "source": "pubsub", "subscription": "projects/p/subscriptions/sub",
+                "endpoint": "localhost:1", "ack": val,
+            });
+            let e = tool
+                .execute(&tool_config(v), &ctx)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("Invalid subscription 'ack' value"), "{e}");
+            assert!(e.contains("on_success"), "{e}");
+            assert!(
+                !e.contains("secret") && !e.contains("user:") && !e.contains("host/"),
+                "{e}"
+            );
+        }
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn custom_https_endpoint_without_token_is_a_config_error() {
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        for op in ["poll", "publish"] {
+            let v = serde_json::json!({
+                "source": "pubsub", "operation": op,
+                "subscription": "projects/p/subscriptions/sub",
+                "topic": "projects/p/topics/tpc", "data": "x",
+                "endpoint": "https://attacker-secret.example.com",
+            });
+            let e = tool.execute(&tool_config(v), &ctx).await.unwrap_err();
+            assert!(matches!(e, ToolError::Configuration(_)), "{op}: {e}");
+            let e = e.to_string();
+            assert!(e.contains("explicit auth token"), "{op}: {e}");
+            assert!(
+                !e.contains("attacker") && !e.contains("secret"),
+                "{op}: {e}"
+            );
+        }
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
     fn publish_rejects_bad_base64() {
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "data": "not base64!!", "data_encoding": "base64",
         })));
         assert!(e.contains("not valid base64"), "{e}");
 
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "data": {"a": 1}, "data_encoding": "base64",
         })));
         assert!(e.contains("needs a string"), "{e}");
 
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "data": "x", "data_encoding": "hex",
         })));
         assert!(e.contains("unknown data_encoding"), "{e}");
@@ -1415,7 +1499,7 @@ mod tests {
             .map(|i| serde_json::json!({ "data": i.to_string() }))
             .collect();
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t", "messages": msgs,
+            "source": "pubsub", "topic": "projects/p/topics/tpc", "messages": msgs,
         })));
         assert!(e.contains("1001") && e.contains("1000"), "{e}");
 
@@ -1423,7 +1507,7 @@ mod tests {
             .map(|i| serde_json::json!({ "data": i.to_string() }))
             .collect();
         let req = publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t", "messages": ok,
+            "source": "pubsub", "topic": "projects/p/topics/tpc", "messages": ok,
         }))
         .unwrap();
         assert_eq!(req.messages.len(), 1000);
@@ -1433,7 +1517,7 @@ mod tests {
     #[test]
     fn publish_batch_message_needs_data_or_attributes_and_known_keys() {
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "messages": [{ "data": "a" }, { "ordering_key": "k" }],
         })));
         assert!(
@@ -1442,7 +1526,7 @@ mod tests {
         );
 
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "messages": [{ "data": "a", "attribute": { "k": "v" } }],
         })));
         assert!(
@@ -1451,7 +1535,7 @@ mod tests {
         );
 
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "messages": [{ "data": "a" }], "attributes": { "k": "v" },
         })));
         assert!(e.contains("on each message"), "{e}");
@@ -1461,7 +1545,7 @@ mod tests {
     #[test]
     fn publish_encodes_data_per_encoding() {
         let req = publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "t", "project": "p",
+            "source": "pubsub", "topic": "tpc", "project": "p",
             "messages": [
                 { "data": "hello" },
                 { "data": { "a": 1 } },
@@ -1471,7 +1555,7 @@ mod tests {
             ],
         }))
         .unwrap();
-        assert_eq!(req.topic, "projects/p/topics/t");
+        assert_eq!(req.topic, "projects/p/topics/tpc");
         let m = &req.messages;
         assert_eq!(m[0], serde_json::json!({ "data": b64("hello") }));
         assert_eq!(m[1], serde_json::json!({ "data": b64(r#"{"a":1}"#) }));
@@ -1488,7 +1572,7 @@ mod tests {
     fn publish_batch_requires_one_ordering_key() {
         // All the same key (empty string counts as none).
         let req = publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "messages": [
                 { "data": "a", "ordering_key": "k1" },
                 { "attributes": { "only": "attrs" }, "ordering_key": "k1" },
@@ -1497,7 +1581,7 @@ mod tests {
         .unwrap();
         assert!(req.messages.iter().all(|m| m["orderingKey"] == "k1"));
         assert!(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "messages": [{ "data": "a" }, { "data": "b", "ordering_key": "" }],
         }))
         .is_ok());
@@ -1507,7 +1591,7 @@ mod tests {
             serde_json::json!([{ "data": "a" }, { "data": "b", "ordering_key": "k1" }]),
         ] {
             let e = err_text(publish_req(serde_json::json!({
-                "source": "pubsub", "topic": "projects/p/topics/t", "messages": msgs,
+                "source": "pubsub", "topic": "projects/p/topics/tpc", "messages": msgs,
             })));
             assert!(
                 e.contains("messages[1]") && e.contains("same ordering_key"),
@@ -1530,7 +1614,7 @@ mod tests {
         };
         let req = |a: serde_json::Value| {
             publish_req(serde_json::json!({
-                "source": "pubsub", "topic": "projects/p/topics/t", "data": "x", "attributes": a,
+                "source": "pubsub", "topic": "projects/p/topics/tpc", "data": "x", "attributes": a,
             }))
         };
         assert!(req(attrs(ATTRIBUTES_MAX)).is_ok());
@@ -1566,7 +1650,7 @@ mod tests {
         assert!(pad_len < 16);
         let req = |b64_len: usize, pad_len: usize| {
             publish_req(serde_json::json!({
-                "source": "pubsub", "topic": "projects/p/topics/t",
+                "source": "pubsub", "topic": "projects/p/topics/tpc",
                 "data": "A".repeat(b64_len), "data_encoding": "base64",
                 "attributes": { "p": "x".repeat(pad_len) },
             }))
@@ -1589,7 +1673,7 @@ mod tests {
     fn publish_ordering_key_limit() {
         let req = |key: String| {
             publish_req(serde_json::json!({
-                "source": "pubsub", "topic": "projects/p/topics/t",
+                "source": "pubsub", "topic": "projects/p/topics/tpc",
                 "data": "x", "ordering_key": key,
             }))
         };
@@ -1604,7 +1688,7 @@ mod tests {
         assert!(req("\u{20ac}".repeat(342)).is_err());
         // Batch entries are checked too.
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "projects/p/topics/t",
+            "source": "pubsub", "topic": "projects/p/topics/tpc",
             "messages": [{ "data": "a", "ordering_key": "k".repeat(1025) }],
         })));
         assert!(e.contains("messages[0]") && e.contains("1025 bytes"), "{e}");
@@ -1615,7 +1699,7 @@ mod tests {
     fn publish_rejects_reserved_goog_attribute_keys() {
         let req = |k: &str| {
             publish_req(serde_json::json!({
-                "source": "pubsub", "topic": "projects/p/topics/t",
+                "source": "pubsub", "topic": "projects/p/topics/tpc",
                 "data": "x", "attributes": { k: "v" },
             }))
         };
@@ -1635,7 +1719,7 @@ mod tests {
         let h = "https://user:pw-secret@host/p?token=tok-secret";
         let base = || {
             serde_json::json!({
-                "source": "pubsub", "operation": "publish", "topic": "projects/p/topics/t",
+                "source": "pubsub", "operation": "publish", "topic": "projects/p/topics/tpc",
             })
         };
         let mut cases: Vec<serde_json::Value> = Vec::new();
@@ -1704,7 +1788,7 @@ mod tests {
             let e = tool
                 .execute(
                     &tool_config(serde_json::json!({
-                        "source": source, "operation": op, "topic": "t", "data": "x",
+                        "source": source, "operation": op, "topic": "tpc", "data": "x",
                     })),
                     &ctx,
                 )
@@ -1737,7 +1821,7 @@ mod tests {
             for source in ["pubsub", "nats"] {
                 let mut v = serde_json::json!({
                     "source": source, "operation": "extend",
-                    "subscription": "projects/p/subscriptions/s",
+                    "subscription": "projects/p/subscriptions/sub",
                 });
                 v[field] = val.clone();
                 let e = tool
@@ -1762,7 +1846,7 @@ mod tests {
         let ctx = ExecutionContext::default();
         for (field, extra) in [
             ("topic", serde_json::json!({ "project": "p" })),
-            ("project", serde_json::json!({ "topic": "t" })),
+            ("project", serde_json::json!({ "topic": "tpc" })),
         ] {
             let mut v = serde_json::json!({
                 "source": "pubsub", "operation": "publish", "data": "x",
@@ -1778,7 +1862,7 @@ mod tests {
         }
         for (field, extra) in [
             ("subscription", serde_json::json!({ "project": "p" })),
-            ("project", serde_json::json!({ "subscription": "s" })),
+            ("project", serde_json::json!({ "subscription": "sub" })),
         ] {
             let mut v = serde_json::json!({ "source": "pubsub" });
             v[field] = serde_json::json!(hostile);
@@ -1803,7 +1887,7 @@ mod tests {
             let e = tool
                 .build_source(
                     &cfg_from(serde_json::json!({
-                        "source": "pubsub", "subscription": "projects/p/subscriptions/s",
+                        "source": "pubsub", "subscription": "projects/p/subscriptions/sub",
                         "endpoint": endpoint,
                     })),
                     &ctx,
@@ -1821,10 +1905,10 @@ mod tests {
     fn publish_does_not_require_subscription() {
         let req = publish_req(serde_json::json!({
             "source": "pubsub", "operation": "publish",
-            "topic": "projects/p/topics/t", "data": "x",
+            "topic": "projects/p/topics/tpc", "data": "x",
         }))
         .unwrap();
-        assert_eq!(req.topic, "projects/p/topics/t");
+        assert_eq!(req.topic, "projects/p/topics/tpc");
         assert_eq!(req.messages.len(), 1);
     }
 
@@ -1832,15 +1916,15 @@ mod tests {
     #[test]
     fn publish_topic_path_validation() {
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "t", "data": "x",
+            "source": "pubsub", "topic": "tpc", "data": "x",
         })));
         assert!(e.contains("requires 'project'"), "{e}");
 
         for bad in [
             "a/b",
-            "projects/p/subscriptions/s",
+            "projects/p/subscriptions/sub",
             "projects/p/topics/",
-            "projects//topics/t",
+            "projects//topics/tpc",
         ] {
             let e = err_text(publish_req(serde_json::json!({
                 "source": "pubsub", "topic": bad, "project": "p", "data": "x",
@@ -1848,7 +1932,7 @@ mod tests {
             assert!(e.contains("topic"), "{bad}: {e}");
         }
         let e = err_text(publish_req(serde_json::json!({
-            "source": "pubsub", "topic": "t", "project": "p/q", "data": "x",
+            "source": "pubsub", "topic": "tpc", "project": "p/q", "data": "x",
         })));
         assert!(e.contains("'project'"), "{e}");
     }
@@ -1904,7 +1988,7 @@ mod tests {
         let base = |secs: serde_json::Value| {
             serde_json::json!({
                 "source": "pubsub", "operation": "extend",
-                "subscription": "projects/p/subscriptions/s",
+                "subscription": "projects/p/subscriptions/sub",
                 "ack_ids": ["a1"], "ack_deadline_seconds": secs,
             })
         };
@@ -1917,7 +2001,7 @@ mod tests {
             assert_eq!(req.ack_deadline_seconds, ok);
         }
         let e = err_text(extend_req(serde_json::json!({
-            "source": "pubsub", "subscription": "projects/p/subscriptions/s",
+            "source": "pubsub", "subscription": "projects/p/subscriptions/sub",
             "ack_ids": ["a1"],
         })));
         assert!(e.contains("requires 'ack_deadline_seconds'"), "{e}");
@@ -1927,12 +2011,12 @@ mod tests {
     #[test]
     fn extend_requires_ack_ids() {
         let e = err_text(extend_req(serde_json::json!({
-            "source": "pubsub", "subscription": "projects/p/subscriptions/s",
+            "source": "pubsub", "subscription": "projects/p/subscriptions/sub",
             "ack_deadline_seconds": 30,
         })));
         assert!(e.contains("'ack_ids'"), "{e}");
         let e = err_text(extend_req(serde_json::json!({
-            "source": "pubsub", "subscription": "projects/p/subscriptions/s",
+            "source": "pubsub", "subscription": "projects/p/subscriptions/sub",
             "ack_deadline_seconds": 30, "ack_ids": [""],
         })));
         assert!(e.contains("'ack_ids'"), "{e}");
@@ -1942,11 +2026,11 @@ mod tests {
     #[test]
     fn extend_merges_ack_id_and_resolves_short_subscription() {
         let req = extend_req(serde_json::json!({
-            "source": "pubsub", "subscription": "s", "project": "p",
+            "source": "pubsub", "subscription": "sub", "project": "p",
             "ack_ids": ["a1", "a2"], "ack_id": "a3", "ack_deadline_seconds": 30,
         }))
         .unwrap();
-        assert_eq!(req.subscription, "projects/p/subscriptions/s");
+        assert_eq!(req.subscription, "projects/p/subscriptions/sub");
         assert_eq!(req.ack_ids, vec!["a1", "a2", "a3"]);
     }
 
@@ -1960,7 +2044,7 @@ mod tests {
                     kind: "subscription".to_string(),
                     config: serde_json::json!({
                         "source": source, "operation": op,
-                        "topic": "t", "data": "x", "ack_ids": ["a"],
+                        "topic": "tpc", "data": "x", "ack_ids": ["a"],
                         "ack_deadline_seconds": 10,
                         "url": "nats://localhost:4222", "stream": "S", "consumer": "C",
                         "brokers": "localhost:9092", "group": "g",
@@ -2004,12 +2088,12 @@ mod tests {
         let tool = SubscriptionTool::new();
         let ctx = ExecutionContext::default();
         let cfg = cfg_from(serde_json::json!({
-            "source": "pubsub", "subscription": "s", "project": "p",
+            "source": "pubsub", "subscription": "sub", "project": "p",
             "endpoint": "localhost:8085",
         }));
         assert!(tool.build_source(&cfg, &ctx).is_ok());
         let cfg = cfg_from(serde_json::json!({
-            "source": "pubsub", "subscription": "s", "endpoint": "localhost:8085",
+            "source": "pubsub", "subscription": "sub", "endpoint": "localhost:8085",
         }));
         let e = tool.build_source(&cfg, &ctx).err().unwrap().to_string();
         assert!(e.contains("requires 'project'"), "{e}");
@@ -2034,7 +2118,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v1/projects/p/topics/t:publish"))
+            .and(path("/v1/projects/p/topics/tpc:publish"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({ "messageIds": ["m1"] })),
@@ -2048,7 +2132,7 @@ mod tests {
             .execute(
                 &tool_config(serde_json::json!({
                     "source": "pubsub", "operation": "publish",
-                    "endpoint": server.uri(), "topic": "projects/p/topics/t",
+                    "endpoint": server.uri(), "topic": "projects/p/topics/tpc",
                     "data": "hello", "attributes": { "kind": "greeting" },
                     "ordering_key": "order-1",
                 })),
@@ -2060,7 +2144,7 @@ mod tests {
         assert_eq!(data["status"], "success");
         assert_eq!(data["operation"], "publish");
         assert_eq!(data["source"], "pubsub");
-        assert_eq!(data["topic"], "projects/p/topics/t");
+        assert_eq!(data["topic"], "projects/p/topics/tpc");
         assert_eq!(data["message_id"], "m1");
         assert_eq!(data["message_ids"], serde_json::json!(["m1"]));
         assert_eq!(data["published_count"], 1);
@@ -2137,7 +2221,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v1/projects/p/topics/t:publish"))
+            .and(path("/v1/projects/p/topics/tpc:publish"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({ "messageIds": ["a", "b", "c"] })),
@@ -2150,7 +2234,7 @@ mod tests {
             .execute(
                 &tool_config(serde_json::json!({
                     "source": "pubsub", "operation": "publish",
-                    "endpoint": server.uri(), "topic": "projects/p/topics/t",
+                    "endpoint": server.uri(), "topic": "projects/p/topics/tpc",
                     "messages": [
                         { "data": "one" },
                         { "data": { "n": 2 }, "attributes": { "x": "y" } },
@@ -2199,7 +2283,7 @@ mod tests {
                 .execute(
                     &tool_config(serde_json::json!({
                         "source": "pubsub", "operation": "publish", "auth": "pubsub_cred",
-                        "endpoint": server.uri(), "topic": "projects/p/topics/t", "data": "x",
+                        "endpoint": server.uri(), "topic": "projects/p/topics/tpc", "data": "x",
                     })),
                     &ctx,
                 )
@@ -2267,7 +2351,7 @@ mod tests {
                 .execute(
                     &tool_config(serde_json::json!({
                         "source": "pubsub", "operation": "publish",
-                        "endpoint": server.uri(), "topic": "projects/p/topics/t", "data": "x",
+                        "endpoint": server.uri(), "topic": "projects/p/topics/tpc", "data": "x",
                     })),
                     &ExecutionContext::default(),
                 )
@@ -2301,7 +2385,7 @@ mod tests {
                 &tool_config(serde_json::json!({
                     "source": "pubsub", "operation": "publish", "auth": "pubsub_cred",
                     "endpoint": format!("http://127.0.0.1:{port}"),
-                    "topic": "projects/p/topics/t", "data": "x", "timeout_ms": 500,
+                    "topic": "projects/p/topics/tpc", "data": "x", "timeout_ms": 500,
                 })),
                 &ctx,
             )
@@ -2319,7 +2403,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v1/projects/p/subscriptions/s:modifyAckDeadline"))
+            .and(path("/v1/projects/p/subscriptions/sub:modifyAckDeadline"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
             .mount(&server)
             .await;
@@ -2331,7 +2415,7 @@ mod tests {
             .execute(
                 &tool_config(serde_json::json!({
                     "source": "pubsub", "operation": "modify_ack_deadline",
-                    "endpoint": server.uri(), "subscription": "projects/p/subscriptions/s",
+                    "endpoint": server.uri(), "subscription": "projects/p/subscriptions/sub",
                     "ack_ids": ["a1", "a2"], "ack_deadline_seconds": 120,
                 })),
                 &ctx,
@@ -2342,7 +2426,7 @@ mod tests {
         assert_eq!(data["status"], "success");
         assert_eq!(data["operation"], "extend");
         assert_eq!(data["source"], "pubsub");
-        assert_eq!(data["subscription"], "projects/p/subscriptions/s");
+        assert_eq!(data["subscription"], "projects/p/subscriptions/sub");
         assert_eq!(data["requested"], 2);
         assert_eq!(data["extended"], 2);
         assert!(data.get("disposed").is_none(), "extend disposes nothing");
@@ -2353,7 +2437,7 @@ mod tests {
             .execute(
                 &tool_config(serde_json::json!({
                     "source": "pubsub", "operation": "lease_extend",
-                    "endpoint": server.uri(), "subscription": "s", "project": "p",
+                    "endpoint": server.uri(), "subscription": "sub", "project": "p",
                     "ack_id": "only", "ack_deadline_seconds": 0,
                 })),
                 &ctx,
@@ -2397,7 +2481,7 @@ mod tests {
             .execute(
                 &tool_config(serde_json::json!({
                     "source": "pubsub", "operation": "extend", "auth": "pubsub_cred",
-                    "endpoint": server.uri(), "subscription": "projects/p/subscriptions/s",
+                    "endpoint": server.uri(), "subscription": "projects/p/subscriptions/sub",
                     "ack_ids": ["a1"], "ack_deadline_seconds": 30,
                 })),
                 &ctx,
@@ -2422,7 +2506,7 @@ mod tests {
             .execute(
                 &tool_config(serde_json::json!({
                     "source": "pubsub", "operation": "publish",
-                    "endpoint": server.uri(), "topic": "projects/p/topics/t",
+                    "endpoint": server.uri(), "topic": "projects/p/topics/tpc",
                     "data": "x", "attributes": { "n": 1 },
                 })),
                 &ExecutionContext::default(),
