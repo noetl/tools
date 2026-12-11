@@ -1,0 +1,202 @@
+# `subscription` tool — Google Pub/Sub
+
+`kind: subscription` with `source: pubsub` talks to the Pub/Sub REST API
+(`https://pubsub.googleapis.com/v1/...`) over the shared `reqwest` client.
+There is no gRPC dependency.  Implementation: `src/tools/subscription.rs`
+(config, validation, dispatch) and `src/tools/source/pubsub.rs` (HTTP).
+
+| operation | REST call | purpose |
+|---|---|---|
+| `poll` (default) | `subscriptions:pull` (+ `:acknowledge` per `ack`) | bounded drain |
+| `ack` / `term` | `subscriptions:acknowledge` | dispose deferred `ack_ids` |
+| `nack` (`nak`) | `subscriptions:modifyAckDeadline` (`nack_delay_ms / 1000`) | redeliver |
+| `extend` (`modify_ack_deadline`, `lease_extend`) | `subscriptions:modifyAckDeadline` | keep a lease alive |
+| `publish` | `topics:publish` | publish one message or a batch |
+
+`extend` and `publish` are only valid for `source: pubsub`.  On any other
+source they fail with a configuration error
+(`operation 'publish' is only supported for source: pubsub`).
+
+## Connection, auth and resource names
+
+These work the same way for every operation.
+
+| field | meaning |
+|---|---|
+| `endpoint` | API base override.  A bare `host:port` or `http://...` value is treated as an **emulator**: no `Authorization` header is sent unless a token is configured.  When it is unset, `PUBSUB_EMULATOR_HOST` is used, and when that is unset too, the real API. |
+| `auth` | Credential alias.  If the secret is JSON with `token` or `access_token`, that value is sent as `Authorization: Bearer ...`.  Without a token, a non-emulator endpoint uses Application Default Credentials (scope `.../auth/pubsub`). |
+| `project` | GCP project for short `subscription` / `topic` names. |
+| `subscription` | Full `projects/<p>/subscriptions/<s>`, or a short `<s>` combined with `project`.  Required for `poll` / `ack` / `nack` / `term` / `extend`, **not** for `publish`. |
+| `topic` | Full `projects/<p>/topics/<t>`, or a short `<t>` combined with `project`.  Required for `publish`. |
+| `timeout_ms` | Client deadline for `publish` / `extend`: `timeout_ms + 500` ms.  The default and the cap are both 5000 ms. |
+
+The tool validates names before it sends anything.  A full path must be
+exactly `projects/<project>/<topics|subscriptions>/<name>`.  A short name and
+the project must be non-empty and must not contain `/` or whitespace.
+
+Error messages are redacted.  Transport errors go through
+`redact::reqwest_error`.  A non-2xx response body is passed through
+`redact::redact_url`, and the literal bearer token is replaced with
+`REDACTED`, so neither the token nor a request URL query string can reach a
+step error.  Tokens are never logged.
+
+## `publish`
+
+```yaml
+# Single message: a string payload, sent as its UTF-8 bytes
+- step: emit
+  tool:
+    kind: subscription
+    source: pubsub
+    operation: publish
+    topic: projects/my-project/topics/orders
+    data: "order 42 created"
+
+# JSON payload, attributes, ordering key, short topic name
+- step: emit_json
+  tool:
+    kind: subscription
+    source: pubsub
+    operation: publish
+    auth: pubsub_token            # optional; ADC otherwise
+    project: my-project
+    topic: orders
+    data: { order_id: 42, total: 9.5 }
+    attributes: { kind: order.created, tenant: acme }
+    ordering_key: customer-7      # topic subscribers need message ordering enabled
+
+# Batch (max 1000 messages per call)
+- step: emit_batch
+  tool:
+    kind: subscription
+    source: pubsub
+    operation: publish
+    project: my-project
+    topic: orders
+    messages:
+      - data: { order_id: 1 }
+        attributes: { kind: order.created }
+        ordering_key: customer-7
+      - data: "plain text"
+      - data: "eyJyYXciOnRydWV9"   # already base64
+        data_encoding: base64
+      - attributes: { kind: heartbeat }   # attributes only, no data
+
+# Emulator
+- step: emit_local
+  tool:
+    kind: subscription
+    source: pubsub
+    operation: publish
+    endpoint: localhost:8085
+    topic: projects/noetl-test/topics/orders
+    data: { hello: world }
+```
+
+| field | type | notes |
+|---|---|---|
+| `topic` | string | required |
+| `data` | any JSON | Encoded according to `data_encoding`.  Mutually exclusive with `messages`. |
+| `data_encoding` | `utf8` (default; aliases `text`, `utf-8`) \| `json` \| `base64` | `utf8`: a string is sent as its UTF-8 bytes, and any other value as compact JSON.  `json`: always compact JSON, so `"a"` is sent as `"a"` with the quotes.  `base64`: `data` must be a string that is already valid base64, and it is sent unchanged.  At the top level this is also the default for every entry in `messages`. |
+| `attributes` | map string → string | Values that are not strings are **rejected**, not coerced. |
+| `ordering_key` | string | Sent as `orderingKey`. |
+| `messages` | array of `{data, attributes, ordering_key, data_encoding}` | Batch of 1 to 1000 entries.  Unknown keys are rejected.  With `messages`, set `attributes` and `ordering_key` on each message; the top-level forms are rejected. |
+
+Every message needs non-empty `data` or non-empty `attributes`, because
+Pub/Sub rejects a message that has neither.  If an encoded payload is empty
+(`data: ""`), the message is treated as having no data.
+
+Response:
+
+```json
+{
+  "status": "success",
+  "source": "pubsub",
+  "operation": "publish",
+  "topic": "projects/my-project/topics/orders",
+  "message_id": "1234",
+  "message_ids": ["1234"],
+  "published_count": 1,
+  "metrics": { "noetl_subscription_messages_published_total": 1, "source": "pubsub" }
+}
+```
+
+`message_ids` are in request order.  If the server returns a different number
+of ids than messages sent, the call is an error.
+
+## `extend` (lease extension)
+
+Use this after `poll` with `ack: defer` when processing may take longer than
+the subscription's ack deadline.  It resets the lease to
+`ack_deadline_seconds` from now, so the messages are not redelivered in the
+meantime.  `0` releases the messages for immediate redelivery, the same as
+`nack`.
+
+```yaml
+- step: drain
+  tool:
+    kind: subscription
+    source: pubsub
+    operation: poll
+    subscription: projects/my-project/subscriptions/orders-worker
+    ack: defer
+
+- step: keep_lease
+  tool:
+    kind: subscription
+    source: pubsub
+    operation: extend             # or modify_ack_deadline / lease_extend
+    project: my-project
+    subscription: orders-worker
+    ack_ids: "{{ drain.ack_ids }}"
+    ack_deadline_seconds: 120
+
+- step: done
+  tool:
+    kind: subscription
+    source: pubsub
+    operation: ack
+    subscription: projects/my-project/subscriptions/orders-worker
+    ack_ids: "{{ drain.ack_ids }}"
+```
+
+| field | type | notes |
+|---|---|---|
+| `subscription` | string | required (full path or short name + `project`) |
+| `ack_ids` | array of string | handles from an `ack: defer` poll |
+| `ack_id` | string | a single handle, merged with `ack_ids`; at least one id is required (`ack` / `nack` / `term` also accept it) |
+| `ack_deadline_seconds` | integer | required, `0..=600` |
+
+Response:
+
+```json
+{
+  "status": "success",
+  "source": "pubsub",
+  "operation": "extend",
+  "subscription": "projects/my-project/subscriptions/orders-worker",
+  "requested": 2,
+  "disposed": 2,
+  "extended": 2,
+  "ack_deadline_seconds": 120,
+  "errors": [],
+  "metrics": { "noetl_subscription_messages_extended_total": 2, "source": "pubsub" }
+}
+```
+
+`operation` is always `"extend"`, whichever alias was used.
+
+## Tests
+
+- `cargo test --lib subscription` and `cargo test --lib pubsub` run the
+  config validation tests and the `wiremock` local-server tests.  These check
+  request paths, base64 bodies, attributes, `orderingKey`, emulator and
+  bearer auth, and error redaction.
+- `PUBSUB_EMULATOR_HOST=localhost:8085 cargo test --lib pubsub_emulator`
+  additionally runs the live emulator tests.  One drains a message
+  (`pubsub_emulator_bounded_drain`).  The other runs publish → poll
+  (`ack: defer`) → extend → ack through the tool
+  (`pubsub_emulator_publish_extend_ack`).  Both skip when the variable is
+  unset.  To start an emulator:
+  `gcloud beta emulators pubsub start --host-port=localhost:8085`, or the
+  `gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators` image.

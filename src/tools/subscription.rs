@@ -30,10 +30,51 @@
 //!     ack: on_success               # on_success | auto | manual | none
 //! ```
 //!
-//! Pub/Sub uses `subscription: "projects/<p>/subscriptions/<s>"` (+ optional
-//! `endpoint` for the emulator); Kafka uses `brokers`, `topic`, `group`.
-//! `source: timer` (`every`, `immediate`, `payload`) emits one message per
-//! period; with `noetl subscribe` it is a scheduler (see `source::timer`).
+//! Pub/Sub uses `subscription: "projects/<p>/subscriptions/<s>"` (or a short
+//! `<s>` plus `project`, + optional `endpoint` for the emulator); Kafka uses
+//! `brokers`, `topic`, `group`.  `source: timer` (`every`, `immediate`,
+//! `payload`) emits one message per period; with `noetl subscribe` it is a
+//! scheduler (see `source::timer`).
+//!
+//! ### Operations
+//!
+//! `poll` (default), `ack` / `nack` / `term` (dispose `ack_ids` from an
+//! `ack: defer` poll), and two Pub/Sub-only operations:
+//!
+//! - `extend` (aliases `modify_ack_deadline`, `lease_extend`) — reset the
+//!   lease on deferred `ack_ids` (or a single `ack_id`) to
+//!   `ack_deadline_seconds` (`0..=600`) via `subscriptions:modifyAckDeadline`,
+//!   so a long-running consumer keeps its messages instead of having them
+//!   redelivered.
+//! - `publish` — publish one message (`data` / `attributes` / `ordering_key`)
+//!   or a batch (`messages`, max 1000) to `topic` via `topics:publish`.
+//!   `subscription` is not needed.  `data` strings are sent as UTF-8; other
+//!   JSON values as compact JSON; `data_encoding: base64` passes an
+//!   already-encoded string through (validated).
+//!
+//! ```yaml
+//! - step: emit
+//!   tool:
+//!     kind: subscription
+//!     source: pubsub
+//!     operation: publish
+//!     project: my-project
+//!     topic: orders                 # or projects/my-project/topics/orders
+//!     data: { order_id: 42 }
+//!     attributes: { kind: order.created }
+//!     ordering_key: customer-7
+//!
+//! - step: keep_lease
+//!   tool:
+//!     kind: subscription
+//!     source: pubsub
+//!     operation: extend
+//!     subscription: projects/my-project/subscriptions/orders-worker
+//!     ack_ids: "{{ drain.ack_ids }}"
+//!     ack_deadline_seconds: 120
+//! ```
+//!
+//! Full field and response reference: `docs/subscription-pubsub.md`.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -57,7 +98,9 @@ pub struct SubscriptionConfig {
     pub source: String,
 
     /// Operation: `poll` (bounded drain) — or `ack` / `nack` / `term` to
-    /// dispose durable handles from a prior `ack: defer` poll.
+    /// dispose durable handles from a prior `ack: defer` poll.  Pub/Sub
+    /// only: `extend` (aliases `modify_ack_deadline` / `lease_extend`) to
+    /// lengthen the lease on those handles, and `publish`.
     #[serde(default = "default_operation")]
     pub operation: String,
 
