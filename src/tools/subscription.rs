@@ -608,7 +608,6 @@ impl SubscriptionTool {
             "operation": "extend",
             "subscription": req.subscription,
             "requested": n,
-            "disposed": n,
             "extended": n,
             "ack_deadline_seconds": req.ack_deadline_seconds,
             "errors": Vec::<String>::new(),
@@ -709,7 +708,8 @@ mod pubsub_ops {
     use crate::context::ExecutionContext;
     use crate::error::ToolError;
     use crate::tools::source::pubsub::{
-        resolve_resource, PubSubClient, ACK_DEADLINE_MAX_SECS, PUBLISH_BATCH_MAX,
+        check_publish_size, resolve_resource, PubSubClient, ACK_DEADLINE_MAX_SECS, ATTRIBUTES_MAX,
+        ATTRIBUTE_KEY_MAX_BYTES, ATTRIBUTE_VALUE_MAX_BYTES, PUBLISH_BATCH_MAX,
     };
 
     /// Keys accepted on one entry of the `messages` batch.
@@ -883,6 +883,20 @@ mod pubsub_ops {
                         .into(),
                 ));
             }
+            // Pub/Sub requires one effective orderingKey per publish request.
+            let first_key = messages[0].get("orderingKey");
+            if let Some(i) = messages
+                .iter()
+                .position(|m| m.get("orderingKey") != first_key)
+            {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[pubsub] publish: messages[{}] has a different 'ordering_key' \
+                     than messages[0]; all messages in one publish must share the same \
+                     ordering_key (or all omit it)",
+                    i
+                )));
+            }
+            check_publish_size(&serde_json::json!({ "messages": messages }))?;
             Ok(Self { topic, messages })
         }
     }
@@ -1020,7 +1034,33 @@ mod pubsub_ops {
                 label
             ))
         })?;
+        if obj.len() > ATTRIBUTES_MAX {
+            return Err(ToolError::Configuration(format!(
+                "subscription[pubsub] {}: {} attributes exceed the Pub/Sub limit of {}",
+                label,
+                obj.len(),
+                ATTRIBUTES_MAX
+            )));
+        }
         for (k, v) in obj {
+            if k.len() > ATTRIBUTE_KEY_MAX_BYTES {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[pubsub] {}: an attribute key is {} bytes; the Pub/Sub limit \
+                     is {}",
+                    label,
+                    k.len(),
+                    ATTRIBUTE_KEY_MAX_BYTES
+                )));
+            }
+            if let Some(sv) = v.as_str().filter(|sv| sv.len() > ATTRIBUTE_VALUE_MAX_BYTES) {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[pubsub] {}: an attribute value is {} bytes; the Pub/Sub \
+                     limit is {}",
+                    label,
+                    sv.len(),
+                    ATTRIBUTE_VALUE_MAX_BYTES
+                )));
+            }
             if k.is_empty() {
                 return Err(ToolError::Configuration(format!(
                     "subscription[pubsub] {}: attribute keys must not be empty",
@@ -1382,7 +1422,7 @@ mod tests {
                 { "data": { "a": 1 } },
                 { "data": "hello", "data_encoding": "json" },
                 { "data": b64("raw"), "data_encoding": "base64" },
-                { "attributes": { "only": "attrs" }, "ordering_key": "k1" },
+                { "attributes": { "only": "attrs" } },
             ],
         }))
         .unwrap();
@@ -1394,8 +1434,167 @@ mod tests {
         assert_eq!(m[3], serde_json::json!({ "data": b64("raw") }));
         assert_eq!(
             m[4],
-            serde_json::json!({ "attributes": { "only": "attrs" }, "orderingKey": "k1" })
+            serde_json::json!({ "attributes": { "only": "attrs" } })
         );
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_batch_requires_one_ordering_key() {
+        // All the same key (empty string counts as none).
+        let req = publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "messages": [
+                { "data": "a", "ordering_key": "k1" },
+                { "attributes": { "only": "attrs" }, "ordering_key": "k1" },
+            ],
+        }))
+        .unwrap();
+        assert!(req.messages.iter().all(|m| m["orderingKey"] == "k1"));
+        assert!(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "messages": [{ "data": "a" }, { "data": "b", "ordering_key": "" }],
+        }))
+        .is_ok());
+        for msgs in [
+            serde_json::json!([{ "data": "a", "ordering_key": "k1" }, { "data": "b", "ordering_key": "k2" }]),
+            serde_json::json!([{ "data": "a", "ordering_key": "k1" }, { "data": "b" }]),
+            serde_json::json!([{ "data": "a" }, { "data": "b", "ordering_key": "k1" }]),
+        ] {
+            let e = err_text(publish_req(serde_json::json!({
+                "source": "pubsub", "topic": "projects/p/topics/t", "messages": msgs,
+            })));
+            assert!(
+                e.contains("messages[1]") && e.contains("same ordering_key"),
+                "{e}"
+            );
+        }
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_attribute_limits() {
+        use crate::tools::source::pubsub::{
+            ATTRIBUTES_MAX, ATTRIBUTE_KEY_MAX_BYTES, ATTRIBUTE_VALUE_MAX_BYTES,
+        };
+        let attrs = |n: usize| -> serde_json::Value {
+            (0..n)
+                .map(|i| (format!("k{i}"), serde_json::json!("v")))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        };
+        let req = |a: serde_json::Value| {
+            publish_req(serde_json::json!({
+                "source": "pubsub", "topic": "projects/p/topics/t", "data": "x", "attributes": a,
+            }))
+        };
+        assert!(req(attrs(ATTRIBUTES_MAX)).is_ok());
+        assert!(err_text(req(attrs(ATTRIBUTES_MAX + 1))).contains("attributes exceed"));
+
+        let key_ok = "k".repeat(ATTRIBUTE_KEY_MAX_BYTES);
+        let key_bad = "k".repeat(ATTRIBUTE_KEY_MAX_BYTES + 1);
+        assert!(req(serde_json::json!({ key_ok: "v" })).is_ok());
+        let e = err_text(req(serde_json::json!({ key_bad.clone(): "v" })));
+        assert!(e.contains("attribute key is 257 bytes"), "{e}");
+        assert!(!e.contains(&key_bad), "key echoed: {e}");
+
+        let val_ok = "v".repeat(ATTRIBUTE_VALUE_MAX_BYTES);
+        let val_bad = "v".repeat(ATTRIBUTE_VALUE_MAX_BYTES + 1);
+        assert!(req(serde_json::json!({ "k": val_ok })).is_ok());
+        let e = err_text(req(serde_json::json!({ "k": val_bad })));
+        assert!(e.contains("attribute value is 1025 bytes"), "{e}");
+        // Multi-byte chars count in bytes: 342 * 3 = 1026 bytes.
+        assert!(req(serde_json::json!({ "k": "\u{20ac}".repeat(342) })).is_err());
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_request_size_limit() {
+        use crate::tools::source::pubsub::PUBLISH_REQUEST_MAX_BYTES;
+        // Encoded body: {"messages":[{"data":"<b64>"}]} = 25 bytes + b64 len.
+        let overhead = r#"{"messages":[{"data":""}]}"#.len();
+        let b64_len = PUBLISH_REQUEST_MAX_BYTES - overhead;
+        assert_eq!(b64_len % 4, 0, "boundary must be a whole base64 block");
+        let at_limit = "A".repeat(b64_len);
+        let req = publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "data": at_limit, "data_encoding": "base64",
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&serde_json::json!({ "messages": req.messages }))
+                .unwrap()
+                .len(),
+            PUBLISH_REQUEST_MAX_BYTES
+        );
+        let over = "A".repeat(b64_len + 4);
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "data": over, "data_encoding": "base64",
+        })));
+        assert!(e.contains("the Pub/Sub limit is 10000000"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn validation_errors_do_not_echo_resource_values() {
+        let hostile = "https://user:pw-secret@host/path?token=tok-secret";
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        for (field, extra) in [
+            ("topic", serde_json::json!({ "project": "p" })),
+            ("project", serde_json::json!({ "topic": "t" })),
+        ] {
+            let mut v = serde_json::json!({
+                "source": "pubsub", "operation": "publish", "data": "x",
+            });
+            v[field] = serde_json::json!(hostile);
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            let e = err_text(publish_req(v));
+            assert!(e.contains(field), "{e}");
+            assert!(!e.contains("pw-secret") && !e.contains("tok-secret"), "{e}");
+            assert!(!e.contains("user:"), "{e}");
+        }
+        for (field, extra) in [
+            ("subscription", serde_json::json!({ "project": "p" })),
+            ("project", serde_json::json!({ "subscription": "s" })),
+        ] {
+            let mut v = serde_json::json!({ "source": "pubsub" });
+            v[field] = serde_json::json!(hostile);
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            let e = tool
+                .build_source(&cfg_from(v), &ctx)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains(field), "{e}");
+            assert!(!e.contains("pw-secret") && !e.contains("tok-secret"), "{e}");
+        }
+        // Endpoint with userinfo / query / fragment is rejected, not echoed.
+        for endpoint in [
+            hostile.to_string(),
+            "http://user:pw-secret@127.0.0.1:8085".to_string(),
+            "http://127.0.0.1:8085/?token=tok-secret".to_string(),
+            "localhost:8085#tok-secret".to_string(),
+        ] {
+            let e = tool
+                .build_source(
+                    &cfg_from(serde_json::json!({
+                        "source": "pubsub", "subscription": "projects/p/subscriptions/s",
+                        "endpoint": endpoint,
+                    })),
+                    &ctx,
+                )
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains("'endpoint' is invalid"), "{e}");
+            assert!(!e.contains("pw-secret") && !e.contains("tok-secret"), "{e}");
+        }
     }
 
     #[cfg(feature = "pubsub")]
@@ -1663,13 +1862,12 @@ mod tests {
 
     #[cfg(feature = "pubsub")]
     #[tokio::test]
-    async fn mock_publish_json_payload_short_topic_with_bearer_token() {
-        use wiremock::matchers::{header, method, path};
+    async fn mock_publish_json_payload_short_topic_emulator_ignores_token() {
+        use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/projects/proj-1/topics/events:publish"))
-            .and(header("authorization", "Bearer tok-secret-123"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({ "messageIds": ["42"] })),
@@ -1696,6 +1894,9 @@ mod tests {
         assert_eq!(data["topic"], "projects/proj-1/topics/events");
         assert_eq!(data["message_id"], "42");
         let reqs = received(&server).await;
+        // Emulator (http://) mode wins over the configured token: no
+        // credential is sent over plaintext.
+        assert!(reqs[0].headers.get("authorization").is_none());
         let sent = body_json(&reqs[0]);
         let encoded = sent["messages"][0]["data"].as_str().unwrap();
         use base64::Engine;
@@ -1732,7 +1933,7 @@ mod tests {
                     "source": "pubsub", "operation": "publish",
                     "endpoint": server.uri(), "topic": "projects/p/topics/t",
                     "messages": [
-                        { "data": "one", "ordering_key": "k" },
+                        { "data": "one" },
                         { "data": { "n": 2 }, "attributes": { "x": "y" } },
                         { "data": b64("three"), "data_encoding": "base64" },
                     ],
@@ -1749,7 +1950,7 @@ mod tests {
         assert_eq!(
             sent,
             serde_json::json!({ "messages": [
-                { "data": b64("one"), "orderingKey": "k" },
+                { "data": b64("one") },
                 { "data": b64(r#"{"n":2}"#), "attributes": { "x": "y" } },
                 { "data": b64("three") },
             ] })
@@ -1795,6 +1996,77 @@ mod tests {
 
     #[cfg(feature = "pubsub")]
     #[tokio::test]
+    async fn mock_publish_hostile_error_bodies_are_summarized() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let long_tail = "z".repeat(1000);
+        let cases: Vec<(String, Vec<&str>, Vec<&str>)> = vec![
+            // Google envelope: status + scrubbed, truncated message only.
+            (
+                serde_json::json!({ "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": format!(
+                        "denied Authorization: Basic dXNlcjpwYXNz and bearer other-tok-9 \
+                         at https://u:pw-secret@h/x?sig=query-secret {long_tail}"
+                    ),
+                    "details": [{ "private_key": "-----BEGIN PRIVATE KEY-----detail-secret" }],
+                } })
+                .to_string(),
+                vec!["PERMISSION_DENIED: denied"],
+                vec![
+                    "dXNlcjpwYXNz",
+                    "other-tok-9",
+                    "pw-secret",
+                    "query-secret",
+                    "detail-secret",
+                    "PRIVATE KEY",
+                    &long_tail,
+                ],
+            ),
+            // Not JSON: status + length only.
+            (
+                "Authorization: Basic dXNlcjpwYXNz private_key=raw-secret".to_string(),
+                vec!["non-JSON error body", "bytes"],
+                vec!["dXNlcjpwYXNz", "raw-secret", "Authorization"],
+            ),
+            // JSON but no envelope: also length only.
+            (
+                r#"{"token":"json-secret"}"#.to_string(),
+                vec!["non-JSON error body"],
+                vec!["json-secret"],
+            ),
+        ];
+        for (body, want, deny) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(403).set_body_string(body))
+                .mount(&server)
+                .await;
+            let err = SubscriptionTool::new()
+                .execute(
+                    &tool_config(serde_json::json!({
+                        "source": "pubsub", "operation": "publish",
+                        "endpoint": server.uri(), "topic": "projects/p/topics/t", "data": "x",
+                    })),
+                    &ExecutionContext::default(),
+                )
+                .await
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("publish HTTP 403"), "{text}");
+            assert!(text.len() < 600, "error not bounded: {text}");
+            for w in want {
+                assert!(text.contains(w), "missing {w:?}: {text}");
+            }
+            for d in deny {
+                assert!(!text.contains(d), "leaked {d:?}: {text}");
+            }
+        }
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
     async fn mock_publish_connect_error_is_redacted() {
         // Bind then drop a listener so the port is (very likely) closed.
         let port = {
@@ -1808,7 +2080,7 @@ mod tests {
             .execute(
                 &tool_config(serde_json::json!({
                     "source": "pubsub", "operation": "publish", "auth": "pubsub_cred",
-                    "endpoint": format!("http://user:pw-secret@127.0.0.1:{port}"),
+                    "endpoint": format!("http://127.0.0.1:{port}"),
                     "topic": "projects/p/topics/t", "data": "x", "timeout_ms": 500,
                 })),
                 &ctx,
@@ -1818,7 +2090,6 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("publish failed"), "{text}");
         assert!(!text.contains("tok-secret-123"), "{text}");
-        assert!(!text.contains("pw-secret"), "{text}");
     }
 
     #[cfg(feature = "pubsub")]
@@ -1854,7 +2125,7 @@ mod tests {
         assert_eq!(data["subscription"], "projects/p/subscriptions/s");
         assert_eq!(data["requested"], 2);
         assert_eq!(data["extended"], 2);
-        assert_eq!(data["disposed"], 2);
+        assert!(data.get("disposed").is_none(), "extend disposes nothing");
         assert_eq!(data["ack_deadline_seconds"], 120);
 
         // Short path + single ack_id, via the `lease_extend` alias.
@@ -1918,10 +2189,7 @@ mod tests {
         assert!(!text.contains("tok-secret-123"), "{text}");
         assert!(!text.contains("query-secret"), "{text}");
         let reqs = received(&server).await;
-        assert_eq!(
-            reqs[0].headers.get("authorization").unwrap(),
-            "Bearer tok-secret-123"
-        );
+        assert!(reqs[0].headers.get("authorization").is_none());
     }
 
     #[cfg(feature = "pubsub")]
@@ -2321,6 +2589,13 @@ mod tests {
         let topic = format!("projects/{}/topics/{}", project, topic_short);
         let subscription = format!("projects/{}/subscriptions/pub_{}", project, suffix);
 
+        // Best-effort cleanup on success *and* failure (assert panics).
+        let _cleanup = EmulatorCleanup {
+            urls: vec![
+                format!("{}/v1/{}", base, subscription),
+                format!("{}/v1/{}", base, topic),
+            ],
+        };
         let r = client
             .put(format!("{}/v1/{}", base, topic))
             .json(&serde_json::json!({}))
@@ -2434,11 +2709,38 @@ mod tests {
             .await
             .expect("post-ack poll");
         assert_eq!(after.data.unwrap()["count"], 0);
+    }
 
-        let _ = client
-            .delete(format!("{}/v1/{}", base, subscription))
-            .send()
-            .await;
-        let _ = client.delete(format!("{}/v1/{}", base, topic)).send().await;
+    /// Deletes emulator resources on drop (best-effort).  `Drop` cannot
+    /// await, so the deletes run on a fresh runtime in a scoped thread.
+    #[cfg(feature = "pubsub")]
+    struct EmulatorCleanup {
+        urls: Vec<String>,
+    }
+
+    #[cfg(feature = "pubsub")]
+    impl Drop for EmulatorCleanup {
+        fn drop(&mut self) {
+            let urls = std::mem::take(&mut self.urls);
+            let _ = std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async {
+                    let client = reqwest::Client::new();
+                    for url in urls {
+                        let _ = client
+                            .delete(url)
+                            .timeout(std::time::Duration::from_secs(5))
+                            .send()
+                            .await;
+                    }
+                });
+            })
+            .join();
+        }
     }
 }

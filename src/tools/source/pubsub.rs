@@ -13,9 +13,9 @@
 //! ### Emulator
 //!
 //! Set `endpoint` (or the `PUBSUB_EMULATOR_HOST` env var) to a plaintext
-//! emulator base URL to run without GCP credentials — the backend skips the
-//! `Authorization` header when pointed at an emulator endpoint.  This is the
-//! path the unit/integration tests drive.
+//! emulator base URL to run without GCP credentials — the backend never
+//! sends an `Authorization` header to an emulator endpoint, even when a
+//! token is configured.  This is the path the unit/integration tests drive.
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -45,6 +45,14 @@ enum PubSubAuth {
 
 /// Maximum messages in one `topics:publish` request (Pub/Sub API limit).
 pub const PUBLISH_BATCH_MAX: usize = 1000;
+/// Maximum encoded size of one `topics:publish` request (Pub/Sub: 10 MB).
+pub const PUBLISH_REQUEST_MAX_BYTES: usize = 10_000_000;
+/// Maximum attributes on one message.
+pub const ATTRIBUTES_MAX: usize = 100;
+/// Maximum attribute key size in bytes.
+pub const ATTRIBUTE_KEY_MAX_BYTES: usize = 256;
+/// Maximum attribute value size in bytes.
+pub const ATTRIBUTE_VALUE_MAX_BYTES: usize = 1024;
 /// Maximum `ackDeadlineSeconds` accepted by `modifyAckDeadline`.
 pub const ACK_DEADLINE_MAX_SECS: i64 = 600;
 /// Client deadline for the out-of-band `ack` / `nack` / `term` calls, so a
@@ -70,9 +78,11 @@ impl PubSubClient {
     ///
     /// `endpoint` overrides the API base (emulator); otherwise the
     /// `PUBSUB_EMULATOR_HOST` env var is honored, otherwise the real API.
-    /// `bearer_token`, when present, is used verbatim instead of ADC.  When
-    /// the endpoint is a plaintext (`http://`) emulator and no token is
-    /// supplied, auth is skipped.
+    /// `bearer_token`, when present, is used verbatim instead of ADC.
+    /// Emulator mode (a plaintext `http://` endpoint, including a bare
+    /// `PUBSUB_EMULATOR_HOST` host:port) takes precedence: no
+    /// `Authorization` header is ever sent there, even with a token.  An
+    /// endpoint carrying userinfo, a query or a fragment is rejected.
     pub(crate) fn new(
         endpoint: Option<String>,
         bearer_token: Option<String>,
@@ -82,29 +92,23 @@ impl PubSubClient {
         let emulator_host = endpoint.or_else(|| std::env::var("PUBSUB_EMULATOR_HOST").ok());
 
         let (endpoint, is_emulator) = match emulator_host {
-            Some(host) if !host.is_empty() => {
+            Some(host) if !host.trim().is_empty() => {
+                let host = host.trim();
                 let base = if host.starts_with("http://") || host.starts_with("https://") {
-                    host
+                    host.to_string()
                 } else {
                     format!("http://{}", host)
                 };
+                check_endpoint(&base)?;
                 let is_emu = base.starts_with("http://");
                 (base.trim_end_matches('/').to_string(), is_emu)
             }
             _ => ("https://pubsub.googleapis.com".to_string(), false),
         };
 
-        let auth = if let Some(token) = bearer_token {
-            PubSubAuth::Token(token)
-        } else if is_emulator {
-            PubSubAuth::Emulator
-        } else {
-            PubSubAuth::Adc(GcpAuth::new())
-        };
-
         Ok(Self {
             endpoint,
-            auth,
+            auth: select_auth(is_emulator, bearer_token),
             client: reqwest::Client::new(),
         })
     }
@@ -146,10 +150,8 @@ impl PubSubClient {
 
     /// Turn a non-2xx response into a redacted error.
     ///
-    /// The body is server-controlled text: run it through
-    /// [`redact::redact_url`] (drops query strings / userinfo of any echoed
-    /// URL) and scrub the literal bearer value, so neither the token nor a
-    /// full request URL can leak into a step error.
+    /// The body is server-controlled text and is never echoed raw: see
+    /// [`error_detail`].
     async fn http_error(
         &self,
         verb: &str,
@@ -162,7 +164,7 @@ impl PubSubClient {
             "subscription[pubsub] {} HTTP {}: {}",
             verb,
             status,
-            scrub_body(&body, bearer)
+            error_detail(&body, bearer)
         ))
     }
 
@@ -229,6 +231,7 @@ impl PubSubClient {
             )));
         }
         let body = serde_json::json!({ "messages": messages });
+        check_publish_size(&body)?;
         let resp = self.post(topic, "publish", &body, timeout).await?;
         let ids: Vec<String> = resp
             .get("messageIds")
@@ -278,8 +281,95 @@ impl PubSubClient {
     }
 }
 
-/// Redact a server-returned error body: drop echoed URL secrets and the
-/// literal bearer token (with or without its `Bearer ` prefix).
+/// Reject a `topics:publish` body whose JSON encoding exceeds
+/// [`PUBLISH_REQUEST_MAX_BYTES`].
+pub fn check_publish_size(body: &serde_json::Value) -> Result<(), ToolError> {
+    let len = serde_json::to_vec(body)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if len > PUBLISH_REQUEST_MAX_BYTES {
+        return Err(ToolError::Configuration(format!(
+            "subscription[pubsub] publish request is {} bytes encoded; the Pub/Sub limit is {}",
+            len, PUBLISH_REQUEST_MAX_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// Pick the auth mode.  Emulator mode wins over a configured token, so a
+/// credential is never sent over a plaintext emulator connection.
+fn select_auth(is_emulator: bool, bearer_token: Option<String>) -> PubSubAuth {
+    if is_emulator {
+        PubSubAuth::Emulator
+    } else if let Some(token) = bearer_token {
+        PubSubAuth::Token(token)
+    } else {
+        PubSubAuth::Adc(GcpAuth::new())
+    }
+}
+
+/// Reject an endpoint that is not a plain `http(s)://host[:port][/path]`:
+/// userinfo (which reqwest would turn into a Basic `Authorization` header),
+/// a query or a fragment.  The value itself is never echoed.
+fn check_endpoint(base: &str) -> Result<(), ToolError> {
+    let bad = || {
+        ToolError::Configuration(
+            "subscription[pubsub] 'endpoint' is invalid: expected              http(s)://host[:port][/path] (or host:port for an emulator) with no              userinfo, query or fragment"
+                .into(),
+        )
+    };
+    if base.contains(['@', '?', '#']) || base.chars().any(|c| c.is_whitespace()) {
+        return Err(bad());
+    }
+    let url = reqwest::Url::parse(base).map_err(|_| bad())?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.host_str().is_none_or(str::is_empty)
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// Maximum characters of a server error `message` kept in a step error.
+const ERROR_MESSAGE_MAX_CHARS: usize = 300;
+
+/// Summarize a non-2xx response body without echoing it raw.
+///
+/// A Google error envelope (`{"error":{"code","status","message"}}`)
+/// contributes only `status` and `message` (truncated to
+/// [`ERROR_MESSAGE_MAX_CHARS`]), both scrubbed by [`scrub_body`].  Anything
+/// else is reported by length only.
+fn error_detail(body: &str, bearer: Option<&str>) -> String {
+    let envelope = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").cloned())
+        .filter(|e| e.is_object());
+    let Some(err) = envelope else {
+        return format!("<non-JSON error body, {} bytes>", body.len());
+    };
+    let status = err
+        .get("status")
+        .and_then(|v| v.as_str())
+        .filter(|s| {
+            !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+        })
+        .unwrap_or("UNKNOWN");
+    let message: String = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(ERROR_MESSAGE_MAX_CHARS)
+        .collect();
+    format!("{}: {}", status, scrub_body(&message, bearer))
+}
+
+/// Redact server-returned error text: the literal bearer token (with or
+/// without its `Bearer ` prefix), any `Bearer` / `Basic` credential value,
+/// and echoed URL secrets (query strings / userinfo).
 fn scrub_body(body: &str, bearer: Option<&str>) -> String {
     let mut out = body.to_string();
     if let Some(auth) = bearer {
@@ -288,7 +378,29 @@ fn scrub_body(body: &str, bearer: Option<&str>) -> String {
             out = out.replace(raw, redact::REDACTED);
         }
     }
-    redact::redact_url(&out)
+    redact::redact_url(&redact_auth_schemes(&out))
+}
+
+/// Replace the credential following a `Bearer` / `Basic` scheme word
+/// (case-insensitive) with [`redact::REDACTED`].
+fn redact_auth_schemes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut redact_next = false;
+    for piece in s.split_inclusive(char::is_whitespace) {
+        let token = piece.trim_end_matches(char::is_whitespace);
+        if redact_next && !token.is_empty() {
+            out.push_str(redact::REDACTED);
+            out.push_str(&piece[token.len()..]);
+            redact_next = false;
+            continue;
+        }
+        let word = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic") {
+            redact_next = true;
+        }
+        out.push_str(piece);
+    }
+    out
 }
 
 /// Maximum length of a topic / subscription id (Pub/Sub naming rules).
@@ -320,12 +432,11 @@ fn check_resource_id(field: &str, kind: &str, id: &str) -> Result<(), ToolError>
         return Ok(());
     }
     Err(ToolError::Configuration(format!(
-        "subscription[pubsub] '{}' {} id '{}' is invalid: it must start with a letter, \
+        "subscription[pubsub] '{}' {} id is invalid: it must start with a letter, \
          be at most {} characters of [A-Za-z0-9-_.~+] ('%' is not accepted) and not start \
          with 'goog' (or pass the full 'projects/<project>/{}/<name>' path)",
         field,
         kind.trim_end_matches('s'),
-        id,
         RESOURCE_ID_MAX_LEN,
         kind
     )))
@@ -348,9 +459,9 @@ fn check_project_id(origin: &str, project: &str) -> Result<(), ToolError> {
         return Ok(());
     }
     Err(ToolError::Configuration(format!(
-        "subscription[pubsub] {} '{}' is invalid: a project id must start with a lowercase \
+        "subscription[pubsub] {} is invalid: a project id must start with a lowercase \
          letter or digit and contain only [a-z0-9-.:] (at most {} characters)",
-        origin, project, PROJECT_ID_MAX_LEN
+        origin, PROJECT_ID_MAX_LEN
     )))
 }
 
@@ -380,8 +491,8 @@ pub fn resolve_resource(
         if !ok {
             return Err(ToolError::Configuration(format!(
                 "subscription[pubsub] '{}' must be 'projects/<project>/{}/<name>' or a short \
-                 name with 'project', got '{}'",
-                field, kind, value
+                 name with 'project'",
+                field, kind
             )));
         }
         check_project_id(&format!("project in '{}'", field), parts[1])?;
@@ -391,8 +502,8 @@ pub fn resolve_resource(
     if value.contains('/') {
         return Err(ToolError::Configuration(format!(
             "subscription[pubsub] '{}' short name must not contain '/' \
-             (use the full 'projects/<project>/{}/<name>' path), got '{}'",
-            field, kind, value
+             (use the full 'projects/<project>/{}/<name>' path)",
+            field, kind
         )));
     }
     check_resource_id(field, kind, value)?;
@@ -401,9 +512,9 @@ pub fn resolve_resource(
         .filter(|p| !p.is_empty())
         .ok_or_else(|| {
             ToolError::Configuration(format!(
-                "subscription[pubsub] short '{}' name '{}' requires 'project' \
+                "subscription[pubsub] short '{}' name requires 'project' \
              (or pass the full 'projects/<project>/{}/<name>' path)",
-                field, value, kind
+                field, kind
             ))
         })?;
     check_project_id("'project'", project)?;
@@ -816,6 +927,143 @@ mod tests {
         assert!(!out.contains("abc.def"), "{out}");
         assert!(!out.contains("k1"), "{out}");
         assert_eq!(scrub_body("plain", None), "plain");
+    }
+
+    #[test]
+    fn scrub_body_redacts_auth_scheme_values() {
+        let out = scrub_body(
+            "Authorization: Basic dXNlcjpwYXNz; BEARER other.tok x-basic: keep",
+            None,
+        );
+        assert!(!out.contains("dXNlcjpwYXNz"), "{out}");
+        assert!(!out.contains("other.tok"), "{out}");
+        assert!(out.contains("keep"), "{out}");
+    }
+
+    #[test]
+    fn error_detail_uses_envelope_or_length_only() {
+        let body = serde_json::json!({ "error": {
+            "code": 404, "status": "NOT_FOUND",
+            "message": format!("Resource not found Bearer tok-x {}", "m".repeat(500)),
+        } })
+        .to_string();
+        let out = error_detail(&body, None);
+        assert!(
+            out.starts_with("NOT_FOUND: Resource not found Bearer "),
+            "{out}"
+        );
+        assert!(!out.contains("tok-x"), "{out}");
+        assert!(out.len() < ERROR_MESSAGE_MAX_CHARS + 40, "{out}");
+        // A hostile `status` is not echoed.
+        let body = r#"{"error":{"status":"x?sig=s3cret","message":"m"}}"#;
+        assert_eq!(error_detail(body, None), "UNKNOWN: m");
+        assert_eq!(
+            error_detail("token=s3cret", None),
+            "<non-JSON error body, 12 bytes>"
+        );
+        assert_eq!(
+            error_detail(r#"{"error":"s3cret"}"#, None),
+            "<non-JSON error body, 18 bytes>"
+        );
+    }
+
+    #[test]
+    fn emulator_mode_wins_over_token() {
+        let c = PubSubClient::new(Some("localhost:8085".into()), Some("tok".into())).unwrap();
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+        let c =
+            PubSubClient::new(Some("http://10.0.0.1:8085/".into()), Some("tok".into())).unwrap();
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+        assert_eq!(c.endpoint, "http://10.0.0.1:8085");
+        assert!(matches!(
+            select_auth(true, Some("t".into())),
+            PubSubAuth::Emulator
+        ));
+        assert!(matches!(
+            select_auth(false, Some("t".into())),
+            PubSubAuth::Token(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn bearer_header_selection_and_request_builder() {
+        // Emulator: no header even with a token.
+        let emu = PubSubClient::new(Some("localhost:8085".into()), Some("tok".into())).unwrap();
+        assert_eq!(emu.bearer().await.unwrap(), None);
+        // Non-emulator (https) with a token: `Bearer <token>`.
+        let real = PubSubClient::new(
+            Some("https://pubsub.example.com".into()),
+            Some("tok".into()),
+        )
+        .unwrap();
+        let bearer = real.bearer().await.unwrap();
+        assert_eq!(bearer.as_deref(), Some("Bearer tok"));
+        let req = real
+            .request(
+                &real.url("projects/p/topics/t", "publish"),
+                &serde_json::json!({}),
+                None,
+                bearer.as_deref(),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(
+            req.url().as_str(),
+            "https://pubsub.example.com/v1/projects/p/topics/t:publish"
+        );
+        assert_eq!(req.headers().get("authorization").unwrap(), "Bearer tok");
+        let req = emu
+            .request(
+                "http://localhost:8085/v1/x:pull",
+                &serde_json::json!({}),
+                None,
+                None,
+            )
+            .build()
+            .unwrap();
+        assert!(req.headers().get("authorization").is_none());
+    }
+
+    #[test]
+    fn endpoint_rejects_userinfo_query_fragment_without_echo() {
+        for bad in [
+            "http://user:pw-secret@localhost:8085",
+            "user:pw-secret@localhost:8085",
+            "https://pubsub.example.com/?token=tok-secret",
+            "http://localhost:8085#tok-secret",
+            "http://",
+            "http://exa mple",
+        ] {
+            let e = PubSubClient::new(Some(bad.into()), None)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} accepted"))
+                .to_string();
+            assert!(e.contains("'endpoint' is invalid"), "{e}");
+            assert!(!e.contains("secret"), "{e}");
+        }
+        for ok in [
+            "localhost:8085",
+            "http://127.0.0.1:8085",
+            "https://h.example.com/base",
+        ] {
+            assert!(PubSubClient::new(Some(ok.into()), None).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn validation_errors_do_not_echo_values() {
+        let hostile = "https://user:pw-secret@host/p?token=tok-secret";
+        for (value, project) in [
+            (hostile, Some("p")),
+            ("t", Some(hostile)),
+            ("projects/x?token=tok-secret/topics/t", None),
+            ("projects/p/topics/t?token=tok-secret", None),
+        ] {
+            let e = resolve_resource("topics", "topic", value, project)
+                .unwrap_err()
+                .to_string();
+            assert!(!e.contains("secret") && !e.contains("user:"), "{e}");
+        }
     }
 
     #[tokio::test]

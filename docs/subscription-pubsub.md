@@ -23,7 +23,7 @@ These work the same way for every operation.
 
 | field | meaning |
 |---|---|
-| `endpoint` | API base override.  A bare `host:port` or `http://...` value is treated as an **emulator**: no `Authorization` header is sent unless a token is configured.  When it is unset, `PUBSUB_EMULATOR_HOST` is used, and when that is unset too, the real API. |
+| `endpoint` | API base override.  A bare `host:port` or `http://...` value is treated as an **emulator**: no `Authorization` header is ever sent, even when `auth` carries a token (emulator mode takes precedence, so no credential crosses plaintext HTTP).  A value with userinfo (`user:pass@`), a query or a fragment is rejected, and the error does not echo it.  When it is unset, `PUBSUB_EMULATOR_HOST` is used, and when that is unset too, the real API. |
 | `auth` | Credential alias.  If the secret is JSON with `token` or `access_token`, that value is sent as `Authorization: Bearer ...`.  Without a token, a non-emulator endpoint uses Application Default Credentials (scope `.../auth/pubsub`). |
 | `project` | GCP project for short `subscription` / `topic` names. |
 | `subscription` | Full `projects/<p>/subscriptions/<s>`, or a short `<s>` combined with `project`.  Required for `poll` / `ack` / `nack` / `term` / `extend`, **not** for `publish`. |
@@ -45,11 +45,15 @@ checked:
   `[a-z0-9-.:]`, which also allows domain-scoped ids such as
   `example.com:my-project`.  The limit is 128 characters.
 
-Error messages are redacted.  Transport errors go through
-`redact::reqwest_error`.  A non-2xx response body is passed through
-`redact::redact_url`, and the literal bearer token is replaced with
-`REDACTED`, so neither the token nor a request URL query string can reach a
-step error.  Tokens are never logged.
+Error messages are redacted.  Validation errors name the field and the
+expected format but never echo the supplied topic / subscription / project /
+endpoint value.  Transport errors go through `redact::reqwest_error`.  A
+non-2xx response body is never echoed raw: if it is a Google error envelope
+(`{"error":{"code","status","message"}}`), only `status` and `message`
+(truncated to 300 characters) are kept, the literal bearer token and any
+`Bearer` / `Basic` credential value are replaced with `REDACTED`, and the text
+goes through `redact::redact_url`.  Any other body is reported as its length
+only.  Tokens are never logged.
 
 ## `publish`
 
@@ -85,13 +89,17 @@ step error.  Tokens are never logged.
     project: my-project
     topic: orders
     messages:
+      # one publish = one ordering key: all entries share it (or all omit it)
       - data: { order_id: 1 }
         attributes: { kind: order.created }
         ordering_key: customer-7
       - data: "plain text"
+        ordering_key: customer-7
       - data: "eyJyYXciOnRydWV9"   # already base64
         data_encoding: base64
+        ordering_key: customer-7
       - attributes: { kind: heartbeat }   # attributes only, no data
+        ordering_key: customer-7
 
 # Emulator
 - step: emit_local
@@ -109,9 +117,13 @@ step error.  Tokens are never logged.
 | `topic` | string | required |
 | `data` | any JSON | Encoded according to `data_encoding`.  Mutually exclusive with `messages`. |
 | `data_encoding` | `utf8` (default; aliases `text`, `utf-8`) \| `json` \| `base64` | `utf8`: a string is sent as its UTF-8 bytes, and any other value as compact JSON.  `json`: always compact JSON, so `"a"` is sent as `"a"` with the quotes.  `base64`: `data` must be a string that is already valid base64, and it is sent unchanged.  At the top level this is also the default for every entry in `messages`. |
-| `attributes` | map string → string | Values that are not strings are **rejected**, not coerced. |
-| `ordering_key` | string | Sent as `orderingKey`. |
-| `messages` | array of `{data, attributes, ordering_key, data_encoding}` | Batch of 1 to 1000 entries.  Unknown keys are rejected.  With `messages`, set `attributes` and `ordering_key` on each message; the top-level forms are rejected. |
+| `attributes` | map string → string | Values that are not strings are **rejected**, not coerced.  At most 100 attributes per message; keys at most 256 bytes, values at most 1024 bytes. |
+| `ordering_key` | string | Sent as `orderingKey` (an empty string means none). |
+| `messages` | array of `{data, attributes, ordering_key, data_encoding}` | Batch of 1 to 1000 entries.  Unknown keys are rejected.  With `messages`, set `attributes` and `ordering_key` on each message; the top-level forms are rejected.  Every entry must have the same effective `ordering_key` (all the same, or all none); a mixed batch is rejected, as Pub/Sub requires. |
+
+All publish limits (1000 messages, 100 attributes, 256-byte keys, 1024-byte
+values, and a 10,000,000-byte JSON-encoded request) are checked before any
+request is sent.
 
 Every message needs non-empty `data` or non-empty `attributes`, because
 Pub/Sub rejects a message that has neither.  If an encoded payload is empty
@@ -187,7 +199,6 @@ Response:
   "operation": "extend",
   "subscription": "projects/my-project/subscriptions/orders-worker",
   "requested": 2,
-  "disposed": 2,
   "extended": 2,
   "ack_deadline_seconds": 120,
   "errors": [],
@@ -195,19 +206,23 @@ Response:
 }
 ```
 
-`operation` is always `"extend"`, whichever alias was used.
+`operation` is always `"extend"`, whichever alias was used.  There is no
+`disposed` field: `modifyAckDeadline` only changes leases, it does not
+acknowledge or dispose of messages.
 
 ## Tests
 
 - `cargo test --lib subscription` and `cargo test --lib pubsub` run the
   config validation tests and the `wiremock` local-server tests.  These check
-  request paths, base64 bodies, attributes, `orderingKey`, emulator and
-  bearer auth, and error redaction.
+  request paths, base64 bodies, attributes, `orderingKey`, publish limits,
+  emulator no-auth precedence, bearer header selection, and error
+  redaction (including hostile response bodies).
 - `PUBSUB_EMULATOR_HOST=localhost:8085 cargo test --lib pubsub_emulator`
   additionally runs the live emulator tests.  One drains a message
   (`pubsub_emulator_bounded_drain`).  The other runs publish → poll
   (`ack: defer`) → extend → ack through the tool
   (`pubsub_emulator_publish_extend_ack`).  Both skip when the variable is
-  unset.  To start an emulator:
+  unset.  The publish test deletes its topic and subscription from a drop
+  guard, so cleanup is attempted even when an assertion fails.  To start an emulator:
   `gcloud beta emulators pubsub start --host-port=localhost:8085`, or the
   `gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators` image.
