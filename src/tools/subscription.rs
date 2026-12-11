@@ -301,44 +301,94 @@ const CONFIG_KEYS: &[&str] = &[
     "payload",
 ];
 
-/// For `operation: publish`, reject an unknown top-level key that looks like
-/// a misspelled publish field (`orderingKey`, `ordering_keey`,
-/// `attribute`, `dataEncoding`, `message`, ...), which serde would otherwise
-/// drop silently and so change the published message.
+/// Extra top-level keys a `publish` config may carry besides
+/// [`CONFIG_KEYS`]: fields the worker merges in verbatim from a credential
+/// (`auth_alias::apply_source_credential` injects every credential data
+/// field, for example a service-account JSON, or the NATS/Kafka prefixed
+/// names) and step-envelope keys.  They are ignored by `publish`.
+const PUBLISH_EXTRA_KEYS: &[&str] = &[
+    // Step envelope.
+    "kind",
+    "name",
+    "description",
+    "desc",
+    "spec",
+    "timeout",
+    "retry",
+    "credential",
+    "credentials",
+    // Google service-account / authorized-user / external-account JSON.
+    "type",
+    "project_id",
+    "private_key",
+    "private_key_id",
+    "client_email",
+    "client_id",
+    "client_secret",
+    "refresh_token",
+    "access_token",
+    "auth_uri",
+    "token_uri",
+    "auth_provider_x509_cert_url",
+    "client_x509_cert_url",
+    "universe_domain",
+    "quota_project_id",
+    "audience",
+    "subject_token_type",
+    "service_account_impersonation_url",
+    "credential_source",
+    "api_key",
+    "bearer_token",
+    "emulator_host",
+    // NATS (`SOURCE_FIELD_MAP` names and friends).
+    "nats_url",
+    "nats_user",
+    "nats_username",
+    "nats_password",
+    "nats_token",
+    "nats_creds",
+    "username",
+    "creds",
+    "nkey",
+    "jwt",
+    "seed",
+    // Kafka.
+    "bootstrap_servers",
+    "kafka_brokers",
+    "security_protocol",
+    "sasl_mechanism",
+    "sasl_username",
+    "sasl_password",
+    "ssl_ca",
+    "ssl_cert",
+    "ssl_key",
+];
+
+/// For `source: pubsub, operation: publish`, reject every unknown top-level
+/// key (for example a misspelled `atributes`, `ordring_key`,
+/// `data_encding` or `msgs`), which serde would otherwise drop silently and
+/// so change the published message.
 ///
-/// Not a blanket `deny_unknown_fields`: the worker merges a credential's data
-/// fields verbatim into this config (`auth_alias::apply_source_credential`,
-/// for example a service-account JSON's `client_email` / `private_key`), and
-/// those must stay accepted.  The error never echoes the key, which could be
-/// a credential-bearing value.
+/// Keys in [`CONFIG_KEYS`] and [`PUBLISH_EXTRA_KEYS`] (credential-merge and
+/// envelope fields) are accepted.  The error never echoes the key, which
+/// could be a credential-bearing value.
 fn check_publish_keys(rendered: &serde_json::Value) -> Result<(), ToolError> {
     let Some(map) = rendered.as_object() else {
         return Ok(());
     };
-    if map.get("operation").and_then(|v| v.as_str()) != Some("publish") {
+    if map.get("operation").and_then(|v| v.as_str()) != Some("publish")
+        || map.get("source").and_then(|v| v.as_str()) != Some("pubsub")
+    {
         return Ok(());
     }
-    let norm = |k: &str| -> String {
-        k.chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect::<String>()
-            .to_ascii_lowercase()
-    };
-    let suspicious = |key: &str| {
-        let n = norm(key);
-        CONFIG_KEYS.iter().any(|k| norm(k) == n)
-            || ["order", "attr", "encod", "messag", "topic"]
-                .iter()
-                .any(|f| n.contains(f))
-    };
     if map
         .keys()
-        .any(|k| !CONFIG_KEYS.contains(&k.as_str()) && suspicious(k))
+        .any(|k| !CONFIG_KEYS.contains(&k.as_str()) && !PUBLISH_EXTRA_KEYS.contains(&k.as_str()))
     {
         return Err(ToolError::Configuration(
-            "subscription[pubsub] publish: unknown top-level config key (the key is not \
-             echoed); publish fields are topic, project, data, data_encoding, attributes, \
-             ordering_key and messages"
+            "subscription[pubsub] publish: unknown top-level config key, probably a \
+             misspelled publish field (the key is not echoed); publish fields are topic, \
+             project, data, data_encoding, attributes, ordering_key and messages"
                 .into(),
         ));
     }
@@ -1510,6 +1560,12 @@ mod tests {
             "dataEncoding",
             "Message_",
             "topik_secret_topic",
+            "atributes",
+            "ordring_key",
+            "ord_key",
+            "data_encding",
+            "datencoding",
+            "msgs",
         ] {
             let mut v = serde_json::json!({
                 "source": "pubsub", "operation": "publish", "endpoint": "localhost:1",
@@ -1529,6 +1585,19 @@ mod tests {
             "source": "pubsub", "operation": "publish", "topic": "t",
             "client_email": "a@b", "private_key": "k", "type": "service_account",
             "access_token": "t", "nats_url": "x",
+        })));
+        assert!(ok(serde_json::json!({
+            "source": "pubsub", "operation": "publish", "topic": "t",
+            "project_id": "p", "private_key_id": "id", "client_id": "1",
+            "auth_uri": "u", "token_uri": "u", "auth_provider_x509_cert_url": "u",
+            "client_x509_cert_url": "u", "universe_domain": "googleapis.com",
+            "bootstrap_servers": "b", "credentials": {}, "credential": "c",
+            "auth": "a", "token": "t", "brokers": "b", "url": "u",
+            "every": "1s", "payload": {}, "group": "g",
+        })));
+        // Only `source: pubsub` publish configs are checked.
+        assert!(ok(serde_json::json!({
+            "source": "nats", "operation": "publish", "atributes": {},
         })));
         assert!(ok(serde_json::json!({
             "source": "pubsub", "operation": "poll", "orderingKey": "k",

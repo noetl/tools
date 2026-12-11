@@ -23,18 +23,23 @@ These work the same way for every operation.
 
 | field | meaning |
 |---|---|
-| `endpoint` | API base override.  The scheme must be `http` or `https` (any case; normalized to lower case); any other scheme (`ftp://...`) is rejected.  A bare `host:port` (no `://`) gets `http://`.  An `http` endpoint is treated as an **emulator**: no `Authorization` header is ever sent, even when `auth` carries a token (emulator mode takes precedence, so no credential crosses plaintext HTTP).  A value with userinfo (`user:pass@`), a query or a fragment is rejected, and the error does not echo it.  When it is unset, `PUBSUB_EMULATOR_HOST` is used, and when that is unset too, the real API. |
+| `endpoint` | API base override.  The scheme must be `http` or `https` (any case; normalized to lower case); any other scheme (`ftp://...`) is rejected.  A value that starts with any scheme prefix (`name:`) must be exactly `http://` or `https://`, so a malformed `https:/host`, `http:host` or `ftp:/host` is rejected rather than read as a host named `https` / `http` / `ftp`.  A bare `host:port[/path]` (the part after the first `:` is only digits, up to the end or `/`) gets `http://`.  An `http` endpoint is treated as an **emulator**: no `Authorization` header is ever sent, even when `auth` carries a token (emulator mode takes precedence, so no credential crosses plaintext HTTP).  A value with userinfo (`user:pass@`), a query or a fragment is rejected, and the error does not echo it.  When it is unset, `PUBSUB_EMULATOR_HOST` is used, and when that is unset too, the real API. |
 | `auth` | Credential alias.  If the secret is JSON with `token` or `access_token`, that value is sent as `Authorization: Bearer ...`.  Without a token, Application Default Credentials (scope `.../auth/pubsub`) are used **only** when the endpoint is unset (the real API) or its host is `pubsub.googleapis.com` / `*.googleapis.com`.  Any other `https` endpoint without a token is a configuration error (the endpoint is not echoed): configure `auth` with a token, so ambient credentials are never sent to a templated host.  Emulator (`http`) endpoints stay anonymous. |
 | `project` | GCP project for short `subscription` / `topic` names. |
 | `subscription` | Full `projects/<p>/subscriptions/<s>`, or a short `<s>` combined with `project`.  Required for `poll` / `ack` / `nack` / `term` / `extend`, **not** for `publish`. |
 | `topic` | Full `projects/<p>/topics/<t>`, or a short `<t>` combined with `project`.  Required for `publish`. |
 | `timeout_ms` | Client deadline for `publish` / `extend`.  Unset or `0` uses the default: 30000 ms for `publish` and 10000 ms for `extend`.  Larger values are honored up to a cap of 600000 ms (the 5000 ms cap applies only to `poll`).  The deadline covers the whole call: credential acquisition (ADC), the request and reading the response.  **If a `publish` times out, you cannot tell whether it happened:** the server may already have accepted the messages, so retrying the step can publish them twice.  Make consumers idempotent, for example by deduplicating on an attribute. |
 
-For `operation: publish`, an unknown top-level key that looks like a
-misspelled publish field (`orderingKey`, `ordering_keey`, `attribute`,
-`dataEncoding`, `message`, ...) is rejected rather than silently dropped; the
-error does not echo the key.  Other unknown keys are still ignored, because the
-worker merges a credential's data fields into the tool config.
+For `source: pubsub, operation: publish`, every unknown top-level key (for
+example a misspelled `orderingKey`, `atributes`, `ordring_key`, `data_encding`
+or `msgs`) is rejected rather than silently dropped; the error does not echo
+the key.  Accepted are the config fields above (including the NATS / Kafka /
+timer ones) plus a fixed allowlist of fields the worker merges in from a
+credential (service-account JSON fields such as `type`, `project_id`,
+`private_key`, `client_email`, `token_uri`, `universe_domain`; NATS / Kafka
+connection fields such as `nats_url`, `bootstrap_servers`) and step-envelope
+keys (`kind`, `name`, `credential`, ...).  A credential that carries some
+other field cannot be used for `publish` without removing that field.
 
 The tool validates names before it sends anything, so a templated value
 cannot inject URL syntax (`?`, `#`, `/`, `..`, percent-escapes) into the
@@ -70,7 +75,14 @@ there, which is already in the message, so it is dropped), for example
 `HTTP 403 Forbidden: PERMISSION_DENIED`.  Any other status is reported as
 `<unrecognized error status>`.  The server `message` and `details` are
 dropped.  Any other body, or one over 64 KB, is reported by length only.
-Tokens are never logged.
+Tokens are never logged.  An ADC credential failure (no credentials, an
+unreadable key file, a failed token-endpoint call) is reported only as
+`subscription[pubsub] failed to obtain GCP credentials (ADC)`: the error text
+from the GCP auth library, which can include the credential's token URI or
+the token endpoint's response, is dropped.  Logging done inside that
+dependency (`gcp_auth` emits `tracing` events of its own) is outside this
+tool's control; keep its log target below `debug` / `warn` in production if
+that matters.
 
 ## `poll`
 
@@ -183,10 +195,14 @@ Response:
 array with exactly one non-empty string per message sent; otherwise the call
 is an error that reports only the count, index or JSON type (never an id
 value) and notes that the messages may still have been published, since the
-server answered 2xx.  The same note is attached to every other `publish`
-failure after the request was sent: timeouts, transport errors (for example
-a connection reset while reading the response) and a 2xx body that is not
-valid JSON.
+server answered 2xx.  The same note is attached to the other `publish`
+failures whose outcome is unknown: timeouts, transport errors after the
+connection was made (for example a connection reset while reading the
+response), a 2xx body that is not valid JSON, and HTTP responses with status
+5xx (`500`, `502`, `503`, `504`, ...), `408` or `499`.  It is not attached to
+other 4xx responses (`400`, `401`, `403`, `404`, `413`, `429`, ...), which
+reject the request, nor to connect errors (connection refused, DNS or TLS
+handshake failure), where nothing reached the server.
 
 ## `extend` (lease extension)
 

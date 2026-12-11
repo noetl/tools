@@ -131,7 +131,13 @@ impl PubSubClient {
             PubSubAuth::Emulator => Ok(None),
             PubSubAuth::Token(t) => Ok(Some(format!("Bearer {}", t))),
             PubSubAuth::Adc(gcp) => {
-                let token = gcp.get_token(&[PUBSUB_SCOPE]).await?;
+                // Never forward the provider error text: it can carry the
+                // credential's token URI or token-endpoint response
+                // content.  Only a fixed category is reported.
+                let token = gcp
+                    .get_token(&[PUBSUB_SCOPE])
+                    .await
+                    .map_err(|_| adc_error())?;
                 Ok(Some(format!("Bearer {}", token)))
             }
         }
@@ -183,9 +189,18 @@ impl PubSubClient {
         } else {
             error_detail(&body)
         };
+        // A `publish` answered with 5xx, 408 or 499 may still have been
+        // committed; other 4xx statuses are definitive rejections.
+        let code = status.as_u16();
+        let hint = if verb == "publish" && (status.is_server_error() || code == 408 || code == 499)
+        {
+            PUBLISH_AMBIGUOUS_HINT
+        } else {
+            ""
+        };
         ToolError::ExecutionFailed(format!(
-            "subscription[pubsub] {} HTTP {}: {}",
-            verb, status, detail
+            "subscription[pubsub] {} HTTP {}: {}{}",
+            verb, status, detail, hint
         ))
     }
 
@@ -252,19 +267,24 @@ impl PubSubClient {
         // Once a `publish` request has been attempted, any transport or
         // decode failure leaves the outcome unknown.
         let hint = if verb == "publish" {
-            " (the messages may still have been published)"
+            PUBLISH_AMBIGUOUS_HINT
         } else {
             ""
         };
         let transport = |what: &str, e: reqwest::Error| match deadline {
             Some((_, budget)) if e.is_timeout() => timeout_error(verb, budget),
-            _ => ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] {} {}: {}{}",
-                verb,
-                what,
-                redact::reqwest_error_without_url(e),
-                hint
-            )),
+            _ => {
+                // A connect error (refused, DNS, TLS handshake) never
+                // reached the server: nothing can have been published.
+                let hint = if e.is_connect() { "" } else { hint };
+                ToolError::ExecutionFailed(format!(
+                    "subscription[pubsub] {} {}: {}{}",
+                    verb,
+                    what,
+                    redact::reqwest_error_without_url(e),
+                    hint
+                ))
+            }
         };
         let resp = self
             .request(&url, body, remaining, bearer)
@@ -396,7 +416,7 @@ fn timeout_error(verb: &str, budget: Duration) -> ToolError {
         verb,
         budget.as_millis(),
         if verb == "publish" {
-            " (the messages may still have been published)"
+            PUBLISH_AMBIGUOUS_HINT
         } else {
             ""
         }
@@ -492,6 +512,14 @@ fn is_google_api_host(host: &str) -> bool {
     host == "googleapis.com" || host.ends_with(".googleapis.com")
 }
 
+/// Appended to a `publish` failure whose outcome is unknown.
+const PUBLISH_AMBIGUOUS_HINT: &str = " (the messages may still have been published)";
+
+/// Fixed, category-only error for an ADC credential failure.
+fn adc_error() -> ToolError {
+    ToolError::ExecutionFailed("subscription[pubsub] failed to obtain GCP credentials (ADC)".into())
+}
+
 fn bad_endpoint() -> ToolError {
     ToolError::Configuration(
         "subscription[pubsub] 'endpoint' is invalid: expected \
@@ -505,17 +533,40 @@ fn bad_endpoint() -> ToolError {
 /// `http` or `https` (any case; normalized to lower case); a scheme-less
 /// `host[:port]` is an emulator and gets `http://`.  Any other scheme is
 /// rejected (never re-read as a host named after the scheme).
+///
+/// Anything starting with an RFC 3986 scheme prefix
+/// (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`) counts as a scheme, even
+/// a malformed one such as `https:/host` or `ftp:host`, and must be exactly
+/// `http://` or `https://`.  The exception is `host:port` (the prefix is
+/// followed only by digits, then the end or `/`), which stays scheme-less.
 fn normalize_endpoint(raw: &str) -> Result<String, ToolError> {
-    match raw.find("://") {
-        Some(i) => {
-            let scheme = raw[..i].to_ascii_lowercase();
-            if scheme != "http" && scheme != "https" {
-                return Err(bad_endpoint());
-            }
-            Ok(format!("{}{}", scheme, &raw[i..]))
-        }
-        None => Ok(format!("http://{}", raw)),
+    let Some((scheme, rest)) = scheme_prefix(raw) else {
+        return Ok(format!("http://{}", raw));
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if (scheme != "http" && scheme != "https") || !rest.starts_with("//") {
+        return Err(bad_endpoint());
     }
+    Ok(format!("{}:{}", scheme, rest))
+}
+
+/// Split `raw` into `(scheme, rest-after-colon)` if it starts with an RFC
+/// 3986 scheme prefix that is not a `host:port`.
+fn scheme_prefix(raw: &str) -> Option<(&str, &str)> {
+    let colon = raw.find(':')?;
+    let (scheme, rest) = (&raw[..colon], &raw[colon + 1..]);
+    let mut chars = scheme.chars();
+    if !chars.next()?.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let port_end = rest.find('/').unwrap_or(rest.len());
+    let port = &rest[..port_end];
+    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+        return None; // `host:port[/path]`
+    }
+    Some((scheme, rest))
 }
 
 /// Reject an endpoint that is not a plain `http(s)://host[:port][/path]`:
@@ -1258,6 +1309,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publish_hint_only_on_ambiguous_http_statuses() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (status, hinted) in [
+            (503, true),
+            (500, true),
+            (504, true),
+            (408, true),
+            (499, true),
+            (403, false),
+            (400, false),
+            (429, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+            let e = c
+                .publish(
+                    "projects/p/topics/tpc",
+                    &[serde_json::json!({ "data": "eA==" })],
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&format!("HTTP {status}")), "{e}");
+            assert_eq!(e.contains("may still have been published"), hinted, "{e}");
+            // Never on non-publish verbs.
+            let e = c
+                .modify_ack_deadline("projects/p/subscriptions/sub", &["abc".into()], 10, None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!e.contains("may still have been published"), "{e}");
+        }
+    }
+
+    #[tokio::test]
     async fn post_timeout_covers_whole_call() {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1387,6 +1479,14 @@ mod tests {
             "ftp://api-secret.example/base",
             "file:///etc/secret",
             "gopher://h-secret:70",
+            // Malformed scheme prefixes are schemes, never a host named
+            // `https` / `http` / `ftp`.
+            "https:/host-secret",
+            "http:/host-secret",
+            "ftp:/host-secret",
+            "http:host-secret",
+            "HTTPS:host-secret:443",
+            "https:",
         ] {
             let e = PubSubClient::new(Some(bad.into()), Some("tok".into()))
                 .err()
@@ -1408,6 +1508,44 @@ mod tests {
         let c = PubSubClient::new(Some("localhost:8085".into()), Some("tok".into())).unwrap();
         assert_eq!(c.endpoint, "http://localhost:8085");
         assert!(matches!(c.auth, PubSubAuth::Emulator));
+        let c = PubSubClient::new(Some("pubsub-emu:8085/base".into()), None).unwrap();
+        assert_eq!(c.endpoint, "http://pubsub-emu:8085/base");
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+    }
+
+    /// A token provider whose errors carry a token URI and a secret.
+    struct FailingProvider;
+
+    #[async_trait::async_trait]
+    impl gcp_auth::TokenProvider for FailingProvider {
+        async fn token(
+            &self,
+            _: &[&str],
+        ) -> Result<std::sync::Arc<gcp_auth::Token>, gcp_auth::Error> {
+            Err(gcp_auth::Error::Other(
+                "token request failed",
+                "https://u:pw-secret@token-secret.example/token?sig=SECRET body ya29.SECRET".into(),
+            ))
+        }
+        async fn project_id(&self) -> Result<std::sync::Arc<str>, gcp_auth::Error> {
+            Err(gcp_auth::Error::Str("no project"))
+        }
+    }
+
+    #[tokio::test]
+    async fn adc_failure_is_category_only() {
+        // A provider whose error text carries a token URI and a secret.
+        let gcp = GcpAuth::with_provider(std::sync::Arc::new(FailingProvider));
+        let c = PubSubClient {
+            endpoint: "https://pubsub.googleapis.com".into(),
+            auth: PubSubAuth::Adc(gcp),
+            client: reqwest::Client::new(),
+        };
+        let e = c.bearer().await.unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "Execution failed: subscription[pubsub] failed to obtain GCP credentials (ADC)"
+        );
     }
 
     /// An `http://127.0.0.1:<port>` endpoint nothing listens on.
@@ -1419,7 +1557,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transport_errors_omit_url_and_publish_keeps_hint() {
+    async fn transport_errors_omit_url_and_connect_errors_have_no_hint() {
         let ep = refused_endpoint("/base-secret");
         let port = ep
             .rsplit(':')
@@ -1441,7 +1579,8 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("publish failed"), "{e}");
-        assert!(e.contains("may still have been published"), "{e}");
+        // A refused connection never reached the server.
+        assert!(!e.contains("may still have been published"), "{e}");
         for leak in [
             "127.0.0.1",
             port,
