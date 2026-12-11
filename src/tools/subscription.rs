@@ -81,10 +81,21 @@ pub struct SubscriptionConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ack: Option<serde_json::Value>,
 
-    /// Durable ack handles to dispose (for the `ack` / `nack` / `term`
-    /// operations) — the `ack_ids` returned by a prior `defer` poll.
+    /// Durable ack handles to dispose (for the `ack` / `nack` / `term` /
+    /// `extend` operations) — the `ack_ids` returned by a prior `defer` poll.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ack_ids: Option<Vec<String>>,
+
+    /// A single durable ack handle; merged with `ack_ids` (for the `ack` /
+    /// `nack` / `term` / `extend` operations).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ack_id: Option<String>,
+
+    /// New lease, in seconds from now, for the `extend` operation
+    /// (Pub/Sub `modifyAckDeadline`). Required for `extend`; `0..=600`
+    /// (`0` releases the message for immediate redelivery).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ack_deadline_seconds: Option<i64>,
 
     /// Redelivery delay (ms) for the `nack` operation. Ignored otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,18 +122,42 @@ pub struct SubscriptionConfig {
     pub consumer: Option<String>,
 
     // --- Pub/Sub ---
-    /// Full subscription resource: `projects/<p>/subscriptions/<s>`.
+    /// Subscription resource: full `projects/<p>/subscriptions/<s>`, or a
+    /// short `<s>` combined with `project`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription: Option<String>,
+    /// GCP project for short `subscription` / `topic` names (Pub/Sub).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// API base override (Pub/Sub emulator host).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// `publish` payload (Pub/Sub): a string is sent as its UTF-8 bytes, any
+    /// other JSON value as compact JSON — see `data_encoding`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    /// How `data` becomes message bytes for `publish`: `utf8` (default; alias
+    /// `text`) | `json` | `base64` (the string is already base64).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_encoding: Option<String>,
+    /// `publish` message attributes (string → string map; non-string values
+    /// are rejected).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<serde_json::Value>,
+    /// `publish` ordering key (Pub/Sub `orderingKey`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordering_key: Option<String>,
+    /// `publish` batch: array of `{data, attributes, ordering_key,
+    /// data_encoding}` (max 1000). Mutually exclusive with `data`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messages: Option<serde_json::Value>,
 
     // --- Kafka ---
     /// Broker list — a comma-separated string or an array of `host:port`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brokers: Option<serde_json::Value>,
-    /// Kafka topic.
+    /// Kafka topic, or the Pub/Sub topic for `publish` (full
+    /// `projects/<p>/topics/<t>` or a short name with `project`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
     /// Kafka consumer group.
@@ -231,30 +266,11 @@ pub fn build_source(
 
         #[cfg(feature = "pubsub")]
         "pubsub" => {
-            let subscription = cfg.subscription.clone().ok_or_else(|| {
-                ToolError::Configuration(
-                    "subscription[pubsub] requires 'subscription' \
-                     (projects/<p>/subscriptions/<s>)"
-                        .into(),
-                )
-            })?;
-            // A bearer token may be carried in the credential alias.
-            let bearer = cfg.auth.as_deref().and_then(|alias| {
-                ctx.get_secret(alias).and_then(|raw| {
-                    serde_json::from_str::<serde_json::Value>(raw)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("token")
-                                .or_else(|| v.get("access_token"))
-                                .and_then(|t| t.as_str())
-                                .map(str::to_string)
-                        })
-                })
-            });
+            let subscription = pubsub_ops::resolve_subscription(cfg)?;
             Ok(Box::new(super::source::pubsub::PubSubSource::new(
                 subscription,
                 cfg.endpoint.clone(),
-                bearer,
+                pubsub_ops::bearer(cfg, ctx),
             )?))
         }
 
@@ -335,8 +351,18 @@ impl Tool for SubscriptionTool {
             // Out-of-band disposition of durable handles from a prior `defer`
             // poll — the back half of the deferred-ack capability.
             "ack" | "nack" | "nak" | "term" => self.execute_ack(&cfg, ctx, execution_id).await,
+            // Pub/Sub-only: lease extension of deferred handles, and publish.
+            "extend" | "modify_ack_deadline" | "lease_extend" => {
+                require_pubsub(&cfg, "extend")?;
+                self.execute_extend(&cfg, ctx, execution_id).await
+            }
+            "publish" => {
+                require_pubsub(&cfg, "publish")?;
+                self.execute_publish(&cfg, ctx, execution_id).await
+            }
             other => Err(ToolError::Configuration(format!(
-                "subscription: unsupported operation '{}'. Supported: poll, ack, nack, term",
+                "subscription: unsupported operation '{}'. \
+                 Supported: poll, ack, nack, term, extend, publish",
                 other
             ))),
         }
@@ -413,7 +439,7 @@ impl SubscriptionTool {
         execution_id: i64,
     ) -> Result<ToolResult, ToolError> {
         let disposition = AckDisposition::parse(&cfg.operation, cfg.nack_delay_ms)?;
-        let ack_ids = cfg.ack_ids.clone().unwrap_or_default();
+        let ack_ids = collect_ack_ids(cfg);
         let source = self.build_source(cfg, ctx)?;
         let source_name = source.source_name();
 
@@ -454,6 +480,509 @@ impl SubscriptionTool {
         });
 
         Ok(ToolResult::success(data).with_duration(duration_ms))
+    }
+}
+
+/// Merge the single `ack_id` and the `ack_ids` list (blank entries dropped).
+fn collect_ack_ids(cfg: &SubscriptionConfig) -> Vec<String> {
+    cfg.ack_ids
+        .iter()
+        .flatten()
+        .chain(cfg.ack_id.iter())
+        .filter(|id| !id.trim().is_empty())
+        .cloned()
+        .collect()
+}
+
+/// Gate a Pub/Sub-only operation on the configured source.
+fn require_pubsub(cfg: &SubscriptionConfig, operation: &str) -> Result<(), ToolError> {
+    if cfg.source != "pubsub" {
+        return Err(ToolError::Configuration(format!(
+            "subscription: operation '{}' is only supported for source: pubsub (got source: {})",
+            operation, cfg.source
+        )));
+    }
+    if !cfg!(feature = "pubsub") {
+        return Err(ToolError::Configuration(format!(
+            "subscription: operation '{}' needs the 'pubsub' feature, which this build \
+             was compiled without",
+            operation
+        )));
+    }
+    Ok(())
+}
+
+impl SubscriptionTool {
+    /// `extend` (aliases `modify_ack_deadline`, `lease_extend`): reset the
+    /// lease on deferred Pub/Sub ack handles via `modifyAckDeadline`.
+    #[cfg(feature = "pubsub")]
+    async fn execute_extend(
+        &self,
+        cfg: &SubscriptionConfig,
+        ctx: &ExecutionContext,
+        execution_id: i64,
+    ) -> Result<ToolResult, ToolError> {
+        let req = pubsub_ops::ExtendRequest::from_config(cfg)?;
+        let client = pubsub_ops::client(cfg, ctx)?;
+
+        let span = tracing::info_span!(
+            "tool.dispatch.subscription",
+            source = "pubsub",
+            operation = "extend",
+            execution_id,
+        );
+        let _guard = span.enter();
+
+        let start = std::time::Instant::now();
+        client
+            .modify_ack_deadline(
+                &req.subscription,
+                &req.ack_ids,
+                req.ack_deadline_seconds,
+                Some(pubsub_ops::request_timeout(cfg)),
+            )
+            .await?;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let n = req.ack_ids.len();
+
+        tracing::debug!(
+            source = "pubsub",
+            execution_id,
+            extended = n,
+            ack_deadline_seconds = req.ack_deadline_seconds,
+            duration_ms,
+            "subscription extend complete"
+        );
+
+        let data = serde_json::json!({
+            "status": "success",
+            "source": "pubsub",
+            "operation": "extend",
+            "subscription": req.subscription,
+            "requested": n,
+            "disposed": n,
+            "extended": n,
+            "ack_deadline_seconds": req.ack_deadline_seconds,
+            "errors": Vec::<String>::new(),
+            "metrics": {
+                "noetl_subscription_messages_extended_total": n,
+                "source": "pubsub",
+            },
+        });
+        Ok(ToolResult::success(data).with_duration(duration_ms))
+    }
+
+    #[cfg(not(feature = "pubsub"))]
+    async fn execute_extend(
+        &self,
+        _cfg: &SubscriptionConfig,
+        _ctx: &ExecutionContext,
+        _execution_id: i64,
+    ) -> Result<ToolResult, ToolError> {
+        unreachable!("require_pubsub rejects extend without the pubsub feature")
+    }
+
+    /// `publish`: send one message or a batch to a Pub/Sub topic.
+    #[cfg(feature = "pubsub")]
+    async fn execute_publish(
+        &self,
+        cfg: &SubscriptionConfig,
+        ctx: &ExecutionContext,
+        execution_id: i64,
+    ) -> Result<ToolResult, ToolError> {
+        let req = pubsub_ops::PublishRequest::from_config(cfg)?;
+        let client = pubsub_ops::client(cfg, ctx)?;
+
+        let span = tracing::info_span!(
+            "tool.dispatch.subscription",
+            source = "pubsub",
+            operation = "publish",
+            execution_id,
+        );
+        let _guard = span.enter();
+
+        let start = std::time::Instant::now();
+        let ids = client
+            .publish(
+                &req.topic,
+                &req.messages,
+                Some(pubsub_ops::request_timeout(cfg)),
+            )
+            .await?;
+        let duration_ms = start.elapsed().as_millis() as u64;
+
+        tracing::debug!(
+            source = "pubsub",
+            execution_id,
+            published = ids.len(),
+            duration_ms,
+            "subscription publish complete"
+        );
+
+        let data = serde_json::json!({
+            "status": "success",
+            "source": "pubsub",
+            "operation": "publish",
+            "topic": req.topic,
+            "message_id": ids.first(),
+            "message_ids": ids,
+            "published_count": ids.len(),
+            "metrics": {
+                "noetl_subscription_messages_published_total": ids.len(),
+                "source": "pubsub",
+            },
+        });
+        Ok(ToolResult::success(data).with_duration(duration_ms))
+    }
+
+    #[cfg(not(feature = "pubsub"))]
+    async fn execute_publish(
+        &self,
+        _cfg: &SubscriptionConfig,
+        _ctx: &ExecutionContext,
+        _execution_id: i64,
+    ) -> Result<ToolResult, ToolError> {
+        unreachable!("require_pubsub rejects publish without the pubsub feature")
+    }
+}
+
+/// Pub/Sub-specific config resolution and validation for the `poll`,
+/// `extend` and `publish` operations.  Pure (no I/O) apart from building
+/// the client, so every rule is unit-testable.
+#[cfg(feature = "pubsub")]
+mod pubsub_ops {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use std::time::Duration;
+
+    use super::SubscriptionConfig;
+    use crate::context::ExecutionContext;
+    use crate::error::ToolError;
+    use crate::tools::source::pubsub::{
+        resolve_resource, PubSubClient, ACK_DEADLINE_MAX_SECS, PUBLISH_BATCH_MAX,
+    };
+    use crate::tools::source::{clamp_timeout_ms_for, PUBSUB_POLL_TIMEOUT_DEFAULT_MS};
+
+    /// Keys accepted on one entry of the `messages` batch.
+    const MESSAGE_KEYS: &[&str] = &["data", "attributes", "ordering_key", "data_encoding"];
+
+    /// Bearer token carried in the credential alias (`token` /
+    /// `access_token`), if any.  Never logged.
+    pub(super) fn bearer(cfg: &SubscriptionConfig, ctx: &ExecutionContext) -> Option<String> {
+        cfg.auth.as_deref().and_then(|alias| {
+            ctx.get_secret(alias).and_then(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("token")
+                            .or_else(|| v.get("access_token"))
+                            .and_then(|t| t.as_str())
+                            .map(str::to_string)
+                    })
+            })
+        })
+    }
+
+    /// The shared Pub/Sub client (endpoint / emulator / auth) for `cfg`.
+    pub(super) fn client(
+        cfg: &SubscriptionConfig,
+        ctx: &ExecutionContext,
+    ) -> Result<PubSubClient, ToolError> {
+        PubSubClient::new(cfg.endpoint.clone(), bearer(cfg, ctx))
+    }
+
+    /// Client deadline for one `publish` / `modifyAckDeadline` call:
+    /// `timeout_ms` (default and cap 5000) plus the same 500 ms buffer
+    /// `poll` uses.
+    pub(super) fn request_timeout(cfg: &SubscriptionConfig) -> Duration {
+        Duration::from_millis(
+            clamp_timeout_ms_for(cfg.timeout_ms, PUBSUB_POLL_TIMEOUT_DEFAULT_MS) + 500,
+        )
+    }
+
+    /// Full subscription path from `subscription` (+ `project`).
+    pub(super) fn resolve_subscription(cfg: &SubscriptionConfig) -> Result<String, ToolError> {
+        let sub = cfg.subscription.as_deref().ok_or_else(|| {
+            ToolError::Configuration(
+                "subscription[pubsub] requires 'subscription' \
+                 (projects/<p>/subscriptions/<s>, or a short name with 'project')"
+                    .into(),
+            )
+        })?;
+        resolve_resource("subscriptions", "subscription", sub, cfg.project.as_deref())
+    }
+
+    /// A validated `extend` call.
+    #[derive(Debug)]
+    pub(super) struct ExtendRequest {
+        pub subscription: String,
+        pub ack_ids: Vec<String>,
+        pub ack_deadline_seconds: i64,
+    }
+
+    impl ExtendRequest {
+        pub(super) fn from_config(cfg: &SubscriptionConfig) -> Result<Self, ToolError> {
+            let ack_deadline_seconds = cfg.ack_deadline_seconds.ok_or_else(|| {
+                ToolError::Configuration(format!(
+                    "subscription[pubsub] extend requires 'ack_deadline_seconds' (0..={})",
+                    ACK_DEADLINE_MAX_SECS
+                ))
+            })?;
+            if !(0..=ACK_DEADLINE_MAX_SECS).contains(&ack_deadline_seconds) {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[pubsub] 'ack_deadline_seconds' must be within 0..={}, got {}",
+                    ACK_DEADLINE_MAX_SECS, ack_deadline_seconds
+                )));
+            }
+            let ack_ids = super::collect_ack_ids(cfg);
+            if ack_ids.is_empty() {
+                return Err(ToolError::Configuration(
+                    "subscription[pubsub] extend requires 'ack_ids' (or 'ack_id') from a \
+                     prior 'ack: defer' poll"
+                        .into(),
+                ));
+            }
+            Ok(Self {
+                subscription: resolve_subscription(cfg)?,
+                ack_ids,
+                ack_deadline_seconds,
+            })
+        }
+    }
+
+    /// A validated `publish` call: the full topic path and the REST
+    /// `PubsubMessage` objects (`data` already base64).
+    #[derive(Debug)]
+    pub(super) struct PublishRequest {
+        pub topic: String,
+        pub messages: Vec<serde_json::Value>,
+    }
+
+    impl PublishRequest {
+        pub(super) fn from_config(cfg: &SubscriptionConfig) -> Result<Self, ToolError> {
+            let topic = cfg.topic.as_deref().ok_or_else(|| {
+                ToolError::Configuration(
+                    "subscription[pubsub] publish requires 'topic' \
+                     (projects/<p>/topics/<t>, or a short name with 'project')"
+                        .into(),
+                )
+            })?;
+            let topic = resolve_resource("topics", "topic", topic, cfg.project.as_deref())?;
+            let default_encoding = cfg.data_encoding.as_deref();
+
+            let messages = match &cfg.messages {
+                Some(batch) => {
+                    if cfg.data.is_some() {
+                        return Err(ToolError::Configuration(
+                            "subscription[pubsub] publish: 'data' and 'messages' are mutually \
+                             exclusive"
+                                .into(),
+                        ));
+                    }
+                    if cfg.attributes.is_some() || cfg.ordering_key.is_some() {
+                        return Err(ToolError::Configuration(
+                            "subscription[pubsub] publish: with 'messages', set 'attributes' \
+                             and 'ordering_key' on each message, not at the top level"
+                                .into(),
+                        ));
+                    }
+                    let arr = batch.as_array().ok_or_else(|| {
+                        ToolError::Configuration(
+                            "subscription[pubsub] publish: 'messages' must be an array".into(),
+                        )
+                    })?;
+                    if arr.len() > PUBLISH_BATCH_MAX {
+                        return Err(ToolError::Configuration(format!(
+                            "subscription[pubsub] publish: 'messages' has {} entries; the \
+                             Pub/Sub limit is {} per request",
+                            arr.len(),
+                            PUBLISH_BATCH_MAX
+                        )));
+                    }
+                    arr.iter()
+                        .enumerate()
+                        .map(|(i, m)| batch_message(i, m, default_encoding))
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                None => vec![encode_message(
+                    "publish",
+                    cfg.data.as_ref(),
+                    default_encoding,
+                    cfg.attributes.as_ref(),
+                    cfg.ordering_key.as_deref(),
+                )?],
+            };
+            if messages.is_empty() {
+                return Err(ToolError::Configuration(
+                    "subscription[pubsub] publish requires 'data', 'attributes' or a \
+                     non-empty 'messages' array"
+                        .into(),
+                ));
+            }
+            Ok(Self { topic, messages })
+        }
+    }
+
+    /// Validate and encode one `messages[i]` entry.
+    fn batch_message(
+        i: usize,
+        m: &serde_json::Value,
+        default_encoding: Option<&str>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let label = format!("publish: messages[{}]", i);
+        let obj = m.as_object().ok_or_else(|| {
+            ToolError::Configuration(format!("subscription[pubsub] {} must be an object", label))
+        })?;
+        if let Some(k) = obj.keys().find(|k| !MESSAGE_KEYS.contains(&k.as_str())) {
+            return Err(ToolError::Configuration(format!(
+                "subscription[pubsub] {}: unknown key '{}' (allowed: {})",
+                label,
+                k,
+                MESSAGE_KEYS.join(", ")
+            )));
+        }
+        let encoding = match obj.get("data_encoding") {
+            None | Some(serde_json::Value::Null) => default_encoding,
+            Some(serde_json::Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[pubsub] {}: 'data_encoding' must be a string",
+                    label
+                )))
+            }
+        };
+        let ordering_key = match obj.get("ordering_key") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[pubsub] {}: 'ordering_key' must be a string",
+                    label
+                )))
+            }
+        };
+        encode_message(
+            &label,
+            obj.get("data"),
+            encoding,
+            obj.get("attributes"),
+            ordering_key,
+        )
+    }
+
+    /// Build one REST `PubsubMessage`. Pub/Sub rejects a message with
+    /// neither data nor attributes, so that is a configuration error here.
+    fn encode_message(
+        label: &str,
+        data: Option<&serde_json::Value>,
+        encoding: Option<&str>,
+        attributes: Option<&serde_json::Value>,
+        ordering_key: Option<&str>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let mut msg = serde_json::Map::new();
+        if let Some(data) = data.filter(|d| !d.is_null()) {
+            let b64 = encode_data(label, data, encoding)?;
+            if !b64.is_empty() {
+                msg.insert("data".into(), serde_json::Value::String(b64));
+            }
+        }
+        if let Some(attrs) = attributes.filter(|a| !a.is_null()) {
+            let attrs = validate_attributes(label, attrs)?;
+            if !attrs.is_empty() {
+                msg.insert("attributes".into(), serde_json::Value::Object(attrs));
+            }
+        }
+        if !msg.contains_key("data") && !msg.contains_key("attributes") {
+            return Err(ToolError::Configuration(format!(
+                "subscription[pubsub] {}: a message needs non-empty 'data' or 'attributes'",
+                label
+            )));
+        }
+        if let Some(key) = ordering_key.filter(|k| !k.is_empty()) {
+            msg.insert(
+                "orderingKey".into(),
+                serde_json::Value::String(key.to_string()),
+            );
+        }
+        Ok(serde_json::Value::Object(msg))
+    }
+
+    /// Encode `data` to the base64 string Pub/Sub expects.
+    fn encode_data(
+        label: &str,
+        data: &serde_json::Value,
+        encoding: Option<&str>,
+    ) -> Result<String, ToolError> {
+        let encoding = encoding.unwrap_or("utf8").to_ascii_lowercase();
+        match encoding.as_str() {
+            "utf8" | "utf-8" | "text" => Ok(match data {
+                serde_json::Value::String(s) => BASE64.encode(s.as_bytes()),
+                other => BASE64.encode(other.to_string().as_bytes()),
+            }),
+            "json" => Ok(BASE64.encode(data.to_string().as_bytes())),
+            "base64" => {
+                let s = data.as_str().ok_or_else(|| {
+                    ToolError::Configuration(format!(
+                        "subscription[pubsub] {}: data_encoding 'base64' needs a string 'data'",
+                        label
+                    ))
+                })?;
+                let s = s.trim();
+                BASE64.decode(s).map_err(|e| {
+                    ToolError::Configuration(format!(
+                        "subscription[pubsub] {}: 'data' is not valid base64: {}",
+                        label, e
+                    ))
+                })?;
+                Ok(s.to_string())
+            }
+            other => Err(ToolError::Configuration(format!(
+                "subscription[pubsub] {}: unknown data_encoding '{}' (valid: utf8, text, json, \
+                 base64)",
+                label, other
+            ))),
+        }
+    }
+
+    /// `attributes` must be a string → string map; anything else is
+    /// rejected rather than coerced.
+    fn validate_attributes(
+        label: &str,
+        attrs: &serde_json::Value,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, ToolError> {
+        let obj = attrs.as_object().ok_or_else(|| {
+            ToolError::Configuration(format!(
+                "subscription[pubsub] {}: 'attributes' must be a map of string to string",
+                label
+            ))
+        })?;
+        for (k, v) in obj {
+            if k.is_empty() {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[pubsub] {}: attribute keys must not be empty",
+                    label
+                )));
+            }
+            if !v.is_string() {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[pubsub] {}: attribute '{}' must be a string, got {}",
+                    label,
+                    k,
+                    json_type(v)
+                )));
+            }
+        }
+        Ok(obj.clone())
+    }
+
+    fn json_type(v: &serde_json::Value) -> &'static str {
+        match v {
+            serde_json::Value::Null => "null",
+            serde_json::Value::Bool(_) => "bool",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::Object(_) => "object",
+        }
     }
 }
 

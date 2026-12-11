@@ -43,33 +43,40 @@ enum PubSubAuth {
     Emulator,
 }
 
-/// A bounded Google Pub/Sub pull drain.
-pub struct PubSubSource {
-    /// Full subscription resource: `projects/<p>/subscriptions/<s>`.
-    subscription: String,
+/// Maximum messages in one `topics:publish` request (Pub/Sub API limit).
+pub const PUBLISH_BATCH_MAX: usize = 1000;
+/// Maximum `ackDeadlineSeconds` accepted by `modifyAckDeadline`.
+pub const ACK_DEADLINE_MAX_SECS: i64 = 600;
+
+/// Shared Pub/Sub REST plumbing: endpoint resolution (real API / emulator /
+/// `PUBSUB_EMULATOR_HOST`), auth (ADC / bearer token / emulator no-auth),
+/// one `reqwest` client, and redacted error mapping.
+///
+/// Every Pub/Sub HTTP call — `pull`, `acknowledge`, `modifyAckDeadline`,
+/// `publish` — goes through [`PubSubClient::post`] so a token or a full URL
+/// can never reach an error message by a path that forgot to redact.
+pub struct PubSubClient {
     /// API base URL (real or emulator), no trailing slash.
     endpoint: String,
     auth: PubSubAuth,
     client: reqwest::Client,
 }
 
-impl PubSubSource {
-    /// Build a Pub/Sub source.
+impl PubSubClient {
+    /// Resolve endpoint + auth.
     ///
-    /// `subscription` is the full resource path.  `endpoint` overrides the
-    /// API base (emulator); `bearer_token`, when present, is used verbatim
-    /// instead of ADC.  When the endpoint is a plaintext emulator and no
-    /// token is supplied, auth is skipped.
+    /// `endpoint` overrides the API base (emulator); otherwise the
+    /// `PUBSUB_EMULATOR_HOST` env var is honored, otherwise the real API.
+    /// `bearer_token`, when present, is used verbatim instead of ADC.  When
+    /// the endpoint is a plaintext (`http://`) emulator and no token is
+    /// supplied, auth is skipped.
     pub(crate) fn new(
-        subscription: String,
         endpoint: Option<String>,
         bearer_token: Option<String>,
     ) -> Result<Self, ToolError> {
         // Resolve the emulator host from explicit config or the standard env
         // var the Google SDKs honor.
-        let emulator_host = endpoint
-            .clone()
-            .or_else(|| std::env::var("PUBSUB_EMULATOR_HOST").ok());
+        let emulator_host = endpoint.or_else(|| std::env::var("PUBSUB_EMULATOR_HOST").ok());
 
         let (endpoint, is_emulator) = match emulator_host {
             Some(host) if !host.is_empty() => {
@@ -93,7 +100,6 @@ impl PubSubSource {
         };
 
         Ok(Self {
-            subscription,
             endpoint,
             auth,
             client: reqwest::Client::new(),
@@ -111,6 +117,259 @@ impl PubSubSource {
             }
         }
     }
+
+    /// `{endpoint}/v1/{resource}:{verb}`.
+    fn url(&self, resource: &str, verb: &str) -> String {
+        format!("{}/v1/{}:{}", self.endpoint, resource, verb)
+    }
+
+    /// Build a POST with the JSON body, optional timeout and auth header.
+    fn request(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        timeout: Option<Duration>,
+        bearer: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut req = self.client.post(url).json(body);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        if let Some(auth) = bearer {
+            req = req.header("Authorization", auth);
+        }
+        req
+    }
+
+    /// Turn a non-2xx response into a redacted error.
+    ///
+    /// The body is server-controlled text: run it through
+    /// [`redact::redact_url`] (drops query strings / userinfo of any echoed
+    /// URL) and scrub the literal bearer value, so neither the token nor a
+    /// full request URL can leak into a step error.
+    async fn http_error(
+        &self,
+        verb: &str,
+        resp: reqwest::Response,
+        bearer: Option<&str>,
+    ) -> ToolError {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        ToolError::ExecutionFailed(format!(
+            "subscription[pubsub] {} HTTP {}: {}",
+            verb,
+            status,
+            scrub_body(&body, bearer)
+        ))
+    }
+
+    /// POST `body` to `{resource}:{verb}` and decode the JSON response
+    /// (an empty 2xx body decodes to `{}`).
+    async fn post(
+        &self,
+        resource: &str,
+        verb: &str,
+        body: &serde_json::Value,
+        timeout: Option<Duration>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let bearer = self.bearer().await?;
+        let url = self.url(resource, verb);
+        let resp = self
+            .request(&url, body, timeout, bearer.as_deref())
+            .send()
+            .await
+            .map_err(|e| {
+                ToolError::ExecutionFailed(format!(
+                    "subscription[pubsub] {} failed: {}",
+                    verb,
+                    redact::reqwest_error(&e)
+                ))
+            })?;
+        if !resp.status().is_success() {
+            return Err(self.http_error(verb, resp, bearer.as_deref()).await);
+        }
+        let text = resp.text().await.map_err(|e| {
+            ToolError::ExecutionFailed(format!(
+                "subscription[pubsub] {} decode: {}",
+                verb,
+                redact::reqwest_error(&e)
+            ))
+        })?;
+        if text.trim().is_empty() {
+            return Ok(serde_json::json!({}));
+        }
+        serde_json::from_str(&text).map_err(|e| {
+            ToolError::ExecutionFailed(format!("subscription[pubsub] {} decode: {}", verb, e))
+        })
+    }
+
+    /// `topics:publish` — publish already-encoded REST messages
+    /// (`{data?, attributes?, orderingKey?}`, `data` base64) to `topic`
+    /// (full `projects/<p>/topics/<t>` path).  Returns the server-assigned
+    /// message ids, in request order.
+    pub(crate) async fn publish(
+        &self,
+        topic: &str,
+        messages: &[serde_json::Value],
+        timeout: Option<Duration>,
+    ) -> Result<Vec<String>, ToolError> {
+        if messages.is_empty() {
+            return Err(ToolError::Configuration(
+                "subscription[pubsub] publish requires at least one message".into(),
+            ));
+        }
+        if messages.len() > PUBLISH_BATCH_MAX {
+            return Err(ToolError::Configuration(format!(
+                "subscription[pubsub] publish batch of {} exceeds the Pub/Sub limit of {}",
+                messages.len(),
+                PUBLISH_BATCH_MAX
+            )));
+        }
+        let body = serde_json::json!({ "messages": messages });
+        let resp = self.post(topic, "publish", &body, timeout).await?;
+        let ids: Vec<String> = resp
+            .get("messageIds")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.len() != messages.len() {
+            return Err(ToolError::ExecutionFailed(format!(
+                "subscription[pubsub] publish returned {} message id(s) for {} message(s)",
+                ids.len(),
+                messages.len()
+            )));
+        }
+        Ok(ids)
+    }
+
+    /// `subscriptions:modifyAckDeadline` — set the lease of `ack_ids` on
+    /// `subscription` (full path) to `ack_deadline_seconds` from now
+    /// (`0` = release for immediate redelivery).
+    pub(crate) async fn modify_ack_deadline(
+        &self,
+        subscription: &str,
+        ack_ids: &[String],
+        ack_deadline_seconds: i64,
+        timeout: Option<Duration>,
+    ) -> Result<(), ToolError> {
+        if !(0..=ACK_DEADLINE_MAX_SECS).contains(&ack_deadline_seconds) {
+            return Err(ToolError::Configuration(format!(
+                "subscription[pubsub] ack_deadline_seconds must be within 0..={}, got {}",
+                ACK_DEADLINE_MAX_SECS, ack_deadline_seconds
+            )));
+        }
+        if ack_ids.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::json!({
+            "ackIds": ack_ids,
+            "ackDeadlineSeconds": ack_deadline_seconds,
+        });
+        self.post(subscription, "modifyAckDeadline", &body, timeout)
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Redact a server-returned error body: drop echoed URL secrets and the
+/// literal bearer token (with or without its `Bearer ` prefix).
+fn scrub_body(body: &str, bearer: Option<&str>) -> String {
+    let mut out = body.to_string();
+    if let Some(auth) = bearer {
+        let raw = auth.strip_prefix("Bearer ").unwrap_or(auth);
+        if !raw.is_empty() {
+            out = out.replace(raw, redact::REDACTED);
+        }
+    }
+    redact::redact_url(&out)
+}
+
+/// Resolve a Pub/Sub resource name to its full path.
+///
+/// `kind` is the collection (`"topics"` / `"subscriptions"`).  `value` is
+/// either the full `projects/<p>/<kind>/<name>` path (used as is once its
+/// shape is validated) or a short `<name>` combined with `project`.
+pub fn resolve_resource(
+    kind: &str,
+    field: &str,
+    value: &str,
+    project: Option<&str>,
+) -> Result<String, ToolError> {
+    let value = value.trim();
+    let bad_segment = |s: &str| s.is_empty() || s.contains('/') || s.chars().any(char::is_whitespace);
+    if value.is_empty() {
+        return Err(ToolError::Configuration(format!(
+            "subscription[pubsub] '{}' must not be empty",
+            field
+        )));
+    }
+    if value.starts_with("projects/") {
+        let parts: Vec<&str> = value.split('/').collect();
+        let ok = parts.len() == 4
+            && parts[0] == "projects"
+            && parts[2] == kind
+            && !bad_segment(parts[1])
+            && !bad_segment(parts[3]);
+        if !ok {
+            return Err(ToolError::Configuration(format!(
+                "subscription[pubsub] '{}' must be 'projects/<project>/{}/<name>' or a short \
+                 name with 'project', got '{}'",
+                field, kind, value
+            )));
+        }
+        return Ok(value.to_string());
+    }
+    if bad_segment(value) {
+        return Err(ToolError::Configuration(format!(
+            "subscription[pubsub] '{}' short name must not contain '/' or whitespace \
+             (use the full 'projects/<project>/{}/<name>' path), got '{}'",
+            field, kind, value
+        )));
+    }
+    let project = project.map(str::trim).filter(|p| !p.is_empty()).ok_or_else(|| {
+        ToolError::Configuration(format!(
+            "subscription[pubsub] short '{}' name '{}' requires 'project' \
+             (or pass the full 'projects/<project>/{}/<name>' path)",
+            field, value, kind
+        ))
+    })?;
+    if bad_segment(project) {
+        return Err(ToolError::Configuration(format!(
+            "subscription[pubsub] 'project' must not contain '/' or whitespace, got '{}'",
+            project
+        )));
+    }
+    Ok(format!("projects/{}/{}/{}", project, kind, value))
+}
+
+/// A bounded Google Pub/Sub pull drain.
+pub struct PubSubSource {
+    /// Full subscription resource: `projects/<p>/subscriptions/<s>`.
+    subscription: String,
+    http: PubSubClient,
+}
+
+impl PubSubSource {
+    /// Build a Pub/Sub source.
+    ///
+    /// `subscription` is the full resource path.  `endpoint` overrides the
+    /// API base (emulator); `bearer_token`, when present, is used verbatim
+    /// instead of ADC.  When the endpoint is a plaintext emulator and no
+    /// token is supplied, auth is skipped.
+    pub(crate) fn new(
+        subscription: String,
+        endpoint: Option<String>,
+        bearer_token: Option<String>,
+    ) -> Result<Self, ToolError> {
+        Ok(Self {
+            subscription,
+            http: PubSubClient::new(endpoint, bearer_token)?,
+        })
+    }
 }
 
 #[async_trait]
@@ -120,20 +379,19 @@ impl SourceClient for PubSubSource {
     }
 
     async fn poll(&self, opts: &PollOptions) -> Result<PollOutcome, ToolError> {
-        let bearer = self.bearer().await?;
-        let pull_url = format!("{}/v1/{}:pull", self.endpoint, self.subscription);
+        let http = &self.http;
+        let bearer = http.bearer().await?;
+        let pull_url = http.url(&self.subscription, "pull");
 
         // Synchronous pull; the client deadline bounds the wait so the call
         // never blocks past the worker-slot cap.  A small buffer over
         // `timeout_ms` lets the server's own short wait return first.
-        let mut req = self
-            .client
-            .post(&pull_url)
-            .timeout(Duration::from_millis(opts.timeout_ms + 500))
-            .json(&serde_json::json!({ "maxMessages": opts.batch }));
-        if let Some(ref auth) = bearer {
-            req = req.header("Authorization", auth);
-        }
+        let req = http.request(
+            &pull_url,
+            &serde_json::json!({ "maxMessages": opts.batch }),
+            Some(Duration::from_millis(opts.timeout_ms + 500)),
+            bearer.as_deref(),
+        );
 
         let resp = match req.send().await {
             Ok(r) => r,
@@ -155,12 +413,7 @@ impl SourceClient for PubSubSource {
         };
 
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] pull HTTP {}: {}",
-                status, body
-            )));
+            return Err(http.http_error("pull", resp, bearer.as_deref()).await);
         }
 
         let body: serde_json::Value = resp.json().await.map_err(|e| {
@@ -240,29 +493,13 @@ impl SourceClient for PubSubSource {
 
         // Ack within the drain when requested and there's something to ack.
         let acked = if opts.ack.should_ack() && !ack_ids.is_empty() {
-            let ack_url = format!("{}/v1/{}:acknowledge", self.endpoint, self.subscription);
-            let mut areq = self
-                .client
-                .post(&ack_url)
-                .timeout(Duration::from_millis(opts.timeout_ms + 500))
-                .json(&serde_json::json!({ "ackIds": ack_ids }));
-            if let Some(ref auth) = bearer {
-                areq = areq.header("Authorization", auth);
-            }
-            let aresp = areq.send().await.map_err(|e| {
-                ToolError::ExecutionFailed(format!(
-                    "subscription[pubsub] acknowledge failed: {}",
-                    redact::reqwest_error(&e)
-                ))
-            })?;
-            if !aresp.status().is_success() {
-                let status = aresp.status();
-                let body = aresp.text().await.unwrap_or_default();
-                return Err(ToolError::ExecutionFailed(format!(
-                    "subscription[pubsub] acknowledge HTTP {}: {}",
-                    status, body
-                )));
-            }
+            http.post(
+                &self.subscription,
+                "acknowledge",
+                &serde_json::json!({ "ackIds": ack_ids }),
+                Some(Duration::from_millis(opts.timeout_ms + 500)),
+            )
+            .await?;
             true
         } else {
             false
@@ -294,8 +531,6 @@ impl SourceClient for PubSubSource {
         if ack_ids.is_empty() {
             return Ok(AckReport::default());
         }
-        let bearer = self.bearer().await?;
-
         let (verb, payload): (&str, serde_json::Value) = match disposition {
             AckDisposition::Ack | AckDisposition::Term => (
                 "acknowledge",
@@ -310,26 +545,9 @@ impl SourceClient for PubSubSource {
             }
         };
 
-        let url = format!("{}/v1/{}:{}", self.endpoint, self.subscription, verb);
-        let mut req = self.client.post(&url).json(&payload);
-        if let Some(ref auth) = bearer {
-            req = req.header("Authorization", auth);
-        }
-        let resp = req.send().await.map_err(|e| {
-            ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] {} failed: {}",
-                verb,
-                redact::reqwest_error(&e)
-            ))
-        })?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] {} HTTP {}: {}",
-                verb, status, body
-            )));
-        }
+        self.http
+            .post(&self.subscription, verb, &payload, None)
+            .await?;
         Ok(AckReport {
             disposed: ack_ids.len(),
             errors: Vec::new(),
@@ -349,8 +567,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(src.endpoint, "http://localhost:8085");
-        assert!(matches!(src.auth, PubSubAuth::Emulator));
+        assert_eq!(src.http.endpoint, "http://localhost:8085");
+        assert!(matches!(src.http.auth, PubSubAuth::Emulator));
     }
 
     #[test]
@@ -361,8 +579,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(src.endpoint, "https://pubsub.example.com");
-        assert!(matches!(src.auth, PubSubAuth::Adc(_)));
+        assert_eq!(src.http.endpoint, "https://pubsub.example.com");
+        assert!(matches!(src.http.auth, PubSubAuth::Adc(_)));
     }
 
     #[test]
@@ -370,8 +588,8 @@ mod tests {
         let src = PubSubSource::new("projects/p/subscriptions/s".into(), None, None).unwrap();
         // With no emulator env var the default is the real API + ADC.
         if std::env::var("PUBSUB_EMULATOR_HOST").is_err() {
-            assert_eq!(src.endpoint, "https://pubsub.googleapis.com");
-            assert!(matches!(src.auth, PubSubAuth::Adc(_)));
+            assert_eq!(src.http.endpoint, "https://pubsub.googleapis.com");
+            assert!(matches!(src.http.auth, PubSubAuth::Adc(_)));
         }
     }
 
@@ -383,6 +601,6 @@ mod tests {
             Some("tok123".into()),
         )
         .unwrap();
-        assert!(matches!(src.auth, PubSubAuth::Token(_)));
+        assert!(matches!(src.http.auth, PubSubAuth::Token(_)));
     }
 }
