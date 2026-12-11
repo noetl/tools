@@ -406,53 +406,98 @@ fn normalize_key(key: &str) -> String {
 
 /// Optimal-string-alignment (restricted Damerau-Levenshtein) distance:
 /// insertions, deletions, substitutions and adjacent transpositions.
+/// Uses three rolling rows (`O(len(b))` memory, no per-row allocation).
 fn damerau_levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let (n, m) = (a.len(), b.len());
-    let mut d = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in d[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=n {
+    let m = b.len();
+    let mut prev2: Vec<usize> = vec![0; m + 1];
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut cur: Vec<usize> = vec![0; m + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
         for j in 1..=m {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut v = (d[i - 1][j] + 1)
-                .min(d[i][j - 1] + 1)
-                .min(d[i - 1][j - 1] + cost);
+            let mut v = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                v = v.min(d[i - 2][j - 2] + 1);
+                v = v.min(prev2[j - 2] + 1);
             }
-            d[i][j] = v;
+            cur[j] = v;
         }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
     }
-    d[n][m]
+    prev[m]
 }
 
 /// `abbr` is an abbreviation of `full`: same first character, at least 3
-/// characters, and an in-order subsequence of `full` (`msgs` / `messages`,
-/// `attrs` / `attributes`, `ordkey` / `orderingkey`).
+/// characters, shorter than `full` but covering about half of it
+/// (`2 * len(abbr) + 1 >= len(full)`), and an in-order subsequence of `full`
+/// (`msgs` / `messages`, `attrs` / `attributes`, `ordkey` / `orderingkey`;
+/// not `org` / `orderingkey` or `date` / `dataencoding`).
 fn is_abbreviation(abbr: &str, full: &str) -> bool {
-    if abbr.chars().count() < 3 || abbr.chars().next() != full.chars().next() {
+    let (a_len, f_len) = (abbr.chars().count(), full.chars().count());
+    if a_len < 3 || a_len >= f_len || 2 * a_len + 1 < f_len {
+        return false;
+    }
+    if abbr.chars().next() != full.chars().next() {
         return false;
     }
     let mut rest = full.chars();
     abbr.chars().all(|c| rest.any(|f| f == c))
 }
 
+/// Whether normalized `k` is within typo distance of normalized field `f`.
+///
+/// * A field of at most 4 characters (`data`) matches a case / separator
+///   variant, one insertion / deletion (`dta`) or one adjacent transposition
+///   (`dtaa`), but not a same-length substitution (`date`).
+/// * A field of at most 8 characters (`topic`, `message`, `messages`), or a
+///   key of at most 4 characters, matches within distance 1 (so `topic_id`
+///   and `message_id` are not misspellings).
+/// * Longer fields match within distance 2.
+///
+/// The distance is only computed when the lengths differ by at most 2.
+fn within_typo_distance(k: &str, f: &str) -> bool {
+    let (k_len, f_len) = (k.chars().count(), f.chars().count());
+    if k_len.abs_diff(f_len) > 2 {
+        return false;
+    }
+    let d = damerau_levenshtein(k, f);
+    if f_len <= 4 {
+        if d == 0 {
+            return true;
+        }
+        if d != 1 {
+            return false;
+        }
+        if k_len != f_len {
+            return true;
+        }
+        let (mut ks, mut fs): (Vec<char>, Vec<char>) = (k.chars().collect(), f.chars().collect());
+        ks.sort_unstable();
+        fs.sort_unstable();
+        return ks == fs; // transposition, not substitution
+    }
+    let max = if f_len <= 8 || k_len <= 4 { 1 } else { 2 };
+    d <= max
+}
+
 /// Whether an unknown key is a plausible misspelling of a publish field: its
-/// normalized form is within Damerau-Levenshtein distance 2 of a publish
-/// field's normalized form (this includes a case / separator variant such as
-/// `orderingKey`, distance 0), or is an abbreviation of one.
+/// normalized form is within typo distance of a publish field's normalized
+/// form (see [`within_typo_distance`]; this includes a case / separator
+/// variant such as `orderingKey`, distance 0), or is an abbreviation of one.
 fn looks_like_publish_field(key: &str) -> bool {
     let k = normalize_key(key);
     PUBLISH_FIELD_FORMS
         .iter()
-        .any(|f| damerau_levenshtein(&k, f) <= 2 || is_abbreviation(&k, f))
+        .any(|f| within_typo_distance(&k, f) || is_abbreviation(&k, f))
 }
+
+/// Top-level keys rejected outright for a Pub/Sub publish: they look like an
+/// intended payload (`payload`, `body`) or message envelope (`headers`) that
+/// serde would otherwise drop silently, publishing a different message.
+const PUBLISH_REJECTED_KEYS: &[&str] = &["payload", "body", "headers"];
 
 /// For `source: pubsub, operation: publish`, reject a top-level key that is
 /// a plausible misspelling of a publish field (for example `atributes`,
@@ -472,6 +517,16 @@ fn check_publish_keys(rendered: &serde_json::Value) -> Result<(), ToolError> {
         || map.get("source").and_then(|v| v.as_str()) != Some("pubsub")
     {
         return Ok(());
+    }
+    if map
+        .keys()
+        .any(|k| PUBLISH_REJECTED_KEYS.contains(&normalize_key(k).as_str()))
+    {
+        return Err(ToolError::Configuration(
+            "subscription[pubsub] publish: top-level 'payload', 'body' and 'headers' are not \
+             publish fields (put the message in 'data', 'attributes' or 'messages')"
+                .into(),
+        ));
     }
     if map.keys().any(|k| {
         !CONFIG_KEYS.contains(&k.as_str())
@@ -1698,7 +1753,7 @@ mod tests {
             "client_x509_cert_url": "u", "universe_domain": "googleapis.com",
             "bootstrap_servers": "b", "credentials": {}, "credential": "c",
             "auth": "a", "token": "t", "brokers": "b", "url": "u",
-            "every": "1s", "payload": {}, "group": "g",
+            "every": "1s", "group": "g",
         })));
         assert!(ok(serde_json::json!({
             "source": "pubsub", "operation": "publish", "topic": "t",
@@ -1724,6 +1779,62 @@ mod tests {
         assert_eq!(damerau_levenshtein("", "abc"), 3);
         assert!(damerau_levenshtein("args", "data") > 2);
         assert!(damerau_levenshtein("sink", "data") > 2);
+    }
+
+    /// Codex R8 P2-2: a huge unknown key is skipped by the length check
+    /// (no quadratic distance matrix) and is not a misspelling.
+    #[test]
+    fn long_unknown_key_is_cheap_and_ignored() {
+        let key = "x".repeat(1_000_000);
+        let mut v = serde_json::json!({
+            "source": "pubsub", "operation": "publish", "topic": "t", "data": "d",
+        });
+        v[key.as_str()] = serde_json::json!(1);
+        let start = std::time::Instant::now();
+        assert!(check_publish_keys(&v).is_ok());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!looks_like_publish_field(&"a".repeat(100_000)));
+        assert_eq!(damerau_levenshtein("ab", "ba"), 1);
+        assert_eq!(damerau_levenshtein("kitten", "sitting"), 3);
+    }
+
+    /// Codex R8 P2-3: `payload` / `body` / `headers` are rejected for a
+    /// Pub/Sub publish (they would be silently dropped), while short or
+    /// suffixed credential / envelope keys are not misspellings.
+    #[test]
+    fn publish_rejects_payload_like_keys_but_not_short_envelope_keys() {
+        let base = || {
+            serde_json::json!({
+                "source": "pubsub", "operation": "publish", "topic": "t",
+                "attributes": { "a": "b" },
+            })
+        };
+        for key in ["payload", "body", "headers", "Body", "Headers"] {
+            let mut v = base();
+            v[key] = serde_json::json!("customer-7");
+            let e = check_publish_keys(&v).unwrap_err();
+            assert!(matches!(e, ToolError::Configuration(_)), "{key}: {e}");
+            assert!(!e.to_string().contains("customer-7"), "{e}");
+        }
+        for key in [
+            "date",
+            "org",
+            "message_id",
+            "topic_id",
+            "messageId",
+            "topicId",
+            "dates",
+            "orgs",
+        ] {
+            let mut v = base();
+            v[key] = serde_json::json!("x");
+            assert!(check_publish_keys(&v).is_ok(), "{key}");
+        }
+        // Not a Pub/Sub publish: `payload` is the timer field.
+        assert!(check_publish_keys(&serde_json::json!({
+            "source": "timer", "operation": "poll", "payload": {},
+        }))
+        .is_ok());
     }
 
     /// Claude R7 P1-1: the worker injects `args` (always, from

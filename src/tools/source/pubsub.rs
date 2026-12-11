@@ -60,6 +60,14 @@ pub const ORDERING_KEY_MAX_BYTES: usize = 1024;
 pub const ACK_REQUEST_MAX_BYTES: usize = 512 * 1024;
 /// Maximum bytes of a non-2xx response body read to summarize it.
 const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+
+/// Longest accepted server-assigned message id (real ids are short).
+const MESSAGE_ID_MAX_BYTES: usize = 1024;
+
+/// Cap on a 2xx `topics:publish` response body: room for
+/// `PUBLISH_BATCH_MAX` ids of [`MESSAGE_ID_MAX_BYTES`] plus JSON overhead.
+const PUBLISH_RESPONSE_MAX_BYTES: usize =
+    PUBLISH_BATCH_MAX * (MESSAGE_ID_MAX_BYTES + 8) + 64 * 1024;
 /// Maximum `ackDeadlineSeconds` accepted by `modifyAckDeadline`.
 pub const ACK_DEADLINE_MAX_SECS: i64 = 600;
 /// Budget added after the pull for the in-drain `acknowledge`: the pull (and
@@ -308,11 +316,22 @@ impl PubSubClient {
         if verb != "publish" {
             return Ok(serde_json::json!({}));
         }
-        let text = resp.text().await.map_err(|e| transport("decode", e))?;
-        if text.trim().is_empty() {
+        // Read the server-controlled body incrementally, within a fixed cap.
+        let mut resp = resp;
+        let mut text: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| transport("decode", e))? {
+            if chunk.len() > PUBLISH_RESPONSE_MAX_BYTES - text.len() {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "subscription[pubsub] {} decode: response body over {} bytes{}",
+                    verb, PUBLISH_RESPONSE_MAX_BYTES, hint
+                )));
+            }
+            text.extend_from_slice(&chunk);
+        }
+        if text.trim_ascii().is_empty() {
             return Ok(serde_json::json!({}));
         }
-        serde_json::from_str(&text).map_err(|e| {
+        let value: serde_json::Value = serde_json::from_slice(&text).map_err(|e| {
             ToolError::ExecutionFailed(format!(
                 "subscription[pubsub] {} decode: invalid JSON response ({} error at line {} \
                  column {}){}",
@@ -327,7 +346,16 @@ impl PubSubClient {
                 e.column(),
                 hint
             ))
-        })
+        })?;
+        // A returned id must never reflect the credential we sent.
+        if let Some(i) = reflected_token_index(&value, bearer) {
+            return Err(ToolError::ExecutionFailed(format!(
+                "subscription[pubsub] publish response messageIds[{}] is not a \
+                 plausible message id (not echoed){}",
+                i, hint
+            )));
+        }
+        Ok(value)
     }
 
     /// `topics:publish` — publish already-encoded REST messages
@@ -475,8 +503,14 @@ fn parse_message_ids(resp: &serde_json::Value, expected: usize) -> Result<Vec<St
     let mut ids = Vec::with_capacity(arr.len());
     for (i, v) in arr.iter().enumerate() {
         match v.as_str() {
-            Some(id) if !id.is_empty() => ids.push(id.to_string()),
-            Some(_) => return fail(format!("messageIds[{}] is empty", i)),
+            Some(id) if id.is_empty() => return fail(format!("messageIds[{}] is empty", i)),
+            Some(id) if !plausible_message_id(id) => {
+                return fail(format!(
+                    "messageIds[{}] is not a plausible message id (not echoed)",
+                    i
+                ))
+            }
+            Some(id) => ids.push(id.to_string()),
             None => {
                 return fail(format!(
                     "messageIds[{}] is {}, expected string",
@@ -487,6 +521,36 @@ fn parse_message_ids(resp: &serde_json::Value, expected: usize) -> Result<Vec<St
         }
     }
     Ok(ids)
+}
+
+/// Index of the first `messageIds` string that contains the bearer token
+/// (`bearer` is the `Authorization` header value that was sent).
+fn reflected_token_index(resp: &serde_json::Value, bearer: Option<&str>) -> Option<usize> {
+    let token = bearer.map(|b| b.strip_prefix("Bearer ").unwrap_or(b))?;
+    if token.is_empty() {
+        return None;
+    }
+    resp.get("messageIds")?
+        .as_array()?
+        .iter()
+        .position(|v| v.as_str().is_some_and(|id| id.contains(token)))
+}
+
+/// Whether a server-returned message id is plausible output.  Ids are
+/// opaque strings (normally short digit strings) and are not required to be
+/// numeric, but one that is long, URL-like, credential-shaped or contains
+/// whitespace / control characters is refused, so a hostile or broken
+/// endpoint cannot reflect a URL or token into tool output.
+fn plausible_message_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    id.len() <= MESSAGE_ID_MAX_BYTES
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !id.contains("://")
+        && !(id.contains('@') && id.contains(':'))
+        && reqwest::Url::parse(id).is_err()
+        && !lower.starts_with("ya29.")
+        && !lower.starts_with("bearer")
+        && !lower.starts_with("eyj") // JWT header
 }
 
 /// Pick the auth mode.  Emulator mode wins over a configured token, so a
@@ -547,7 +611,8 @@ fn bad_endpoint() -> ToolError {
 /// (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`) counts as a scheme, even
 /// a malformed one such as `https:/host` or `ftp:host`, and must be exactly
 /// `http://` or `https://`.  The exception is `host:port` (the prefix is
-/// followed only by digits, then the end or `/`), which stays scheme-less.
+/// followed only by digits, then the end or `/`), which stays scheme-less,
+/// unless the prefix is `http` / `https` (`https:443` is rejected).
 fn normalize_endpoint(raw: &str) -> Result<String, ToolError> {
     let Some((scheme, rest)) = scheme_prefix(raw) else {
         return Ok(format!("http://{}", raw));
@@ -569,6 +634,9 @@ fn scheme_prefix(raw: &str) -> Option<(&str, &str)> {
         || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     {
         return None;
+    }
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        return Some((scheme, rest)); // `https:443` is a (malformed) scheme
     }
     let port_end = rest.find('/').unwrap_or(rest.len());
     let port = &rest[..port_end];
@@ -1508,6 +1576,8 @@ mod tests {
             "ftp:/host-secret",
             "http:host-secret",
             "HTTPS:host-secret:443",
+            "https:443",
+            "HTTP:8085/x",
             "https:",
         ] {
             let e = PubSubClient::new(Some(bad.into()), Some("tok".into()))
@@ -1664,6 +1734,91 @@ mod tests {
         assert!(e.contains("publish decode"), "{e}");
         assert!(e.contains("may still have been published"), "{e}");
         assert!(!e.contains("s3cret"), "{e}");
+    }
+
+    /// Codex R8 P1-1: a hostile success response cannot reflect the bearer
+    /// token, a URL or a credential-shaped value as a message id.
+    #[tokio::test]
+    async fn publish_rejects_hostile_message_ids_without_echo() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let long = "9".repeat(MESSAGE_ID_MAX_BYTES + 1);
+        for id in [
+            "https://user:pw-secret@host/p",
+            "user:pw-secret@host",
+            "host-secret://x",
+            "mailto:secret",
+            "ya29.secret",
+            "Bearer secret",
+            "eyJsecret.x.y",
+            "id\nsecret",
+            long.as_str(),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "messageIds": [id] })),
+                )
+                .mount(&server)
+                .await;
+            let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+            let e = c
+                .publish(
+                    "projects/p/topics/tpc",
+                    &[serde_json::json!({ "data": "eA==" })],
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not a plausible message id"), "{e}");
+            assert!(e.contains("may still have been published"), "{e}");
+            assert!(!e.contains("secret") && !e.contains(&long), "{e}");
+        }
+        // Opaque, non-numeric ids remain accepted.
+        for id in ["123456789", "m1", "abc-DEF_123", "x.y"] {
+            assert!(plausible_message_id(id), "{id}");
+        }
+        // An id containing the bearer token that was sent is refused.
+        let resp = serde_json::json!({ "messageIds": ["1", "xx-tok-secret-xx"] });
+        assert_eq!(
+            reflected_token_index(&resp, Some("Bearer tok-secret")),
+            Some(1)
+        );
+        assert_eq!(reflected_token_index(&resp, Some("Bearer other")), None);
+        assert_eq!(reflected_token_index(&resp, None), None);
+        assert_eq!(reflected_token_index(&resp, Some("Bearer ")), None);
+    }
+
+    /// Codex R8 P2-1: an oversized 2xx publish body is refused with a fixed
+    /// error and the ambiguity hint.
+    #[tokio::test]
+    async fn publish_oversized_2xx_body_is_bounded() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let big = format!(
+            "{{\"messageIds\": [\"{}\"]}}",
+            "7".repeat(PUBLISH_RESPONSE_MAX_BYTES)
+        );
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(big))
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        let e = c
+            .publish(
+                "projects/p/topics/tpc",
+                &[serde_json::json!({ "data": "eA==" })],
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("response body over"), "{e}");
+        assert!(e.contains("may still have been published"), "{e}");
+        assert!(e.len() < 300, "{e}");
     }
 
     #[test]
