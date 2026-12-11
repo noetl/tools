@@ -23,23 +23,27 @@ These work the same way for every operation.
 
 | field | meaning |
 |---|---|
-| `endpoint` | API base override.  The scheme must be `http` or `https` (any case; normalized to lower case); any other scheme (`ftp://...`) is rejected.  A value that starts with any scheme prefix (`name:`) must be exactly `http://` or `https://`, so a malformed `https:/host`, `http:host` or `ftp:/host` is rejected rather than read as a host named `https` / `http` / `ftp`.  A bare `host:port[/path]` (the part after the first `:` is only digits, up to the end or `/`) gets `http://`.  An `http` endpoint is treated as an **emulator**: no `Authorization` header is ever sent, even when `auth` carries a token (emulator mode takes precedence, so no credential crosses plaintext HTTP).  A value with userinfo (`user:pass@`), a query or a fragment is rejected, and the error does not echo it.  When it is unset, `PUBSUB_EMULATOR_HOST` is used, and when that is unset too, the real API. |
+| `endpoint` | API base override.  The scheme must be `http` or `https` (any case; normalized to lower case); any other scheme (`ftp://...`) is rejected.  A value that starts with any scheme prefix (`name:`) must be exactly `http://` or `https://`, so a malformed `https:/host`, `http:host` or `ftp:/host` is rejected rather than read as a host named `https` / `http` / `ftp`.  A bare `host:port[/path]` (the part after the first `:` is only digits, up to the end or `/`) gets `http://`.  An `http` endpoint is treated as an **emulator**: no `Authorization` header is ever sent, even when `auth` carries a token (emulator mode takes precedence, so no credential crosses plaintext HTTP).  A value with userinfo (`user:pass@`), a query or a fragment is rejected, and the error does not echo it.  An explicit blank or whitespace-only `endpoint` (for example an empty templated value) is a configuration error, not a fallback.  Only when `endpoint` is absent is `PUBSUB_EMULATOR_HOST` used, and when that is unset or blank too, the real API. |
 | `auth` | Credential alias.  If the secret is JSON with `token` or `access_token`, that value is sent as `Authorization: Bearer ...`.  Without a token, Application Default Credentials (scope `.../auth/pubsub`) are used **only** when the endpoint is unset (the real API) or its host is `pubsub.googleapis.com` / `*.googleapis.com`.  Any other `https` endpoint without a token is a configuration error (the endpoint is not echoed): configure `auth` with a token, so ambient credentials are never sent to a templated host.  Emulator (`http`) endpoints stay anonymous. |
 | `project` | GCP project for short `subscription` / `topic` names. |
 | `subscription` | Full `projects/<p>/subscriptions/<s>`, or a short `<s>` combined with `project`.  Required for `poll` / `ack` / `nack` / `term` / `extend`, **not** for `publish`. |
 | `topic` | Full `projects/<p>/topics/<t>`, or a short `<t>` combined with `project`.  Required for `publish`. |
 | `timeout_ms` | Client deadline for `publish` / `extend`.  Unset or `0` uses the default: 30000 ms for `publish` and 10000 ms for `extend`.  Larger values are honored up to a cap of 600000 ms (the 5000 ms cap applies only to `poll`).  The deadline covers the whole call: credential acquisition (ADC), the request and reading the response.  **If a `publish` times out, you cannot tell whether it happened:** the server may already have accepted the messages, so retrying the step can publish them twice.  Make consumers idempotent, for example by deduplicating on an attribute. |
 
-For `source: pubsub, operation: publish`, every unknown top-level key (for
-example a misspelled `orderingKey`, `atributes`, `ordring_key`, `data_encding`
-or `msgs`) is rejected rather than silently dropped; the error does not echo
-the key.  Accepted are the config fields above (including the NATS / Kafka /
-timer ones) plus a fixed allowlist of fields the worker merges in from a
-credential (service-account JSON fields such as `type`, `project_id`,
-`private_key`, `client_email`, `token_uri`, `universe_domain`; NATS / Kafka
-connection fields such as `nats_url`, `bootstrap_servers`) and step-envelope
-keys (`kind`, `name`, `credential`, ...).  A credential that carries some
-other field cannot be used for `publish` without removing that field.
+For `source: pubsub, operation: publish`, a top-level key that looks like a
+misspelled publish field is rejected rather than silently dropped; the error
+does not echo the key.  A key counts as a misspelling when its normalized form
+(lower case, `_` / `-` / `.` removed) is within Damerau-Levenshtein distance 2
+of `data`, `attributes`, `ordering_key`, `data_encoding`, `messages`,
+`message` or `topic`, or is an abbreviation of one of them (for example
+`orderingKey`, `atributes`, `atribues`, `ordring_key`, `data_encding`,
+`msgs`).  Every other unknown key is ignored, as for every other operation:
+step-envelope keys the worker injects (`args`, `sink`, `kind`, `name`, ...)
+and fields it merges in from a credential (`scopes`,
+`service_account_json`, service-account JSON fields such as `type`,
+`private_key`, `token_uri`; NATS / Kafka connection fields) never cause a
+failure.  The config fields above and these known envelope / credential keys
+are never treated as misspellings.
 
 The tool validates names before it sends anything, so a templated value
 cannot inject URL syntax (`?`, `#`, `/`, `..`, percent-escapes) into the

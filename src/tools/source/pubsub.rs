@@ -90,7 +90,8 @@ pub struct PubSubClient {
 impl PubSubClient {
     /// Resolve endpoint + auth.
     ///
-    /// `endpoint` overrides the API base (emulator); otherwise the
+    /// `endpoint` overrides the API base (emulator); an explicit blank
+    /// `endpoint` is rejected.  When `endpoint` is absent the
     /// `PUBSUB_EMULATOR_HOST` env var is honored, otherwise the real API.
     /// `bearer_token`, when present, is used verbatim instead of ADC.
     /// Emulator mode (a plaintext `http://` endpoint, including a bare
@@ -103,7 +104,15 @@ impl PubSubClient {
     ) -> Result<Self, ToolError> {
         // Resolve the emulator host from explicit config or the standard env
         // var the Google SDKs honor.
-        let emulator_host = endpoint.or_else(|| std::env::var("PUBSUB_EMULATOR_HOST").ok());
+        // An explicit but blank `endpoint` (for example an empty templated
+        // value) is a configuration error: it must never fall through to
+        // production or to `PUBSUB_EMULATOR_HOST`.  Only an absent endpoint
+        // uses the env var (a blank env var means production).
+        let emulator_host = match endpoint {
+            Some(e) if e.trim().is_empty() => return Err(bad_endpoint()),
+            Some(e) => Some(e),
+            None => std::env::var("PUBSUB_EMULATOR_HOST").ok(),
+        };
 
         let (endpoint, is_emulator, host) = match emulator_host {
             Some(host) if !host.trim().is_empty() => {
@@ -1089,6 +1098,19 @@ mod tests {
         // HTTP emulator endpoints stay anonymous.
         let c = PubSubClient::new(Some("http://pubsub.example.com:8085".into()), None).unwrap();
         assert!(matches!(c.auth, PubSubAuth::Emulator));
+    }
+
+    #[test]
+    fn explicit_blank_endpoint_is_a_config_error() {
+        for blank in ["", "  ", "\t\n"] {
+            for tok in [None, Some("tok".to_string())] {
+                let e = PubSubClient::new(Some(blank.into()), tok.clone())
+                    .err()
+                    .unwrap_or_else(|| panic!("{blank:?} accepted"));
+                assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+                assert!(e.to_string().contains("'endpoint' is invalid"), "{e}");
+            }
+        }
     }
 
     #[test]

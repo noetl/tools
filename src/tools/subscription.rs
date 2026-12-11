@@ -301,13 +301,32 @@ const CONFIG_KEYS: &[&str] = &[
     "payload",
 ];
 
-/// Extra top-level keys a `publish` config may carry besides
-/// [`CONFIG_KEYS`]: fields the worker merges in verbatim from a credential
-/// (`auth_alias::apply_source_credential` injects every credential data
-/// field, for example a service-account JSON, or the NATS/Kafka prefixed
-/// names) and step-envelope keys.  They are ignored by `publish`.
+/// Extra top-level keys a `publish` config may legitimately carry besides
+/// [`CONFIG_KEYS`]: step-envelope keys the worker / server inject into the
+/// tool config (`args`, `sink`, ...) and fields the worker merges in
+/// verbatim from a credential (`auth_alias::apply_source_credential`
+/// injects every credential data field, for example a service-account JSON,
+/// or the NATS/Kafka prefixed names).  They are ignored by `publish` and are
+/// never treated as misspellings, even when they look close to a publish
+/// field.
 const PUBLISH_EXTRA_KEYS: &[&str] = &[
-    // Step envelope.
+    // Step envelope (worker / server injected).
+    "args",
+    "sink",
+    "meta",
+    "metadata",
+    "path",
+    "input",
+    "output",
+    "vars",
+    "env",
+    "set",
+    "when",
+    "next",
+    "loop",
+    "result",
+    "step",
+    "tool",
     "kind",
     "name",
     "description",
@@ -364,14 +383,87 @@ const PUBLISH_EXTRA_KEYS: &[&str] = &[
     "ssl_key",
 ];
 
-/// For `source: pubsub, operation: publish`, reject every unknown top-level
-/// key (for example a misspelled `atributes`, `ordring_key`,
-/// `data_encding` or `msgs`), which serde would otherwise drop silently and
-/// so change the published message.
+/// Normalized (lower case, no `_` / `-` / `.` / space) publish field names an
+/// unknown key is compared against.
+const PUBLISH_FIELD_FORMS: &[&str] = &[
+    "data",
+    "attributes",
+    "orderingkey",
+    "dataencoding",
+    "messages",
+    "message",
+    "topic",
+];
+
+/// Lower-case `key` and drop separators, so `orderingKey`, `Ordering-Key`
+/// and `ordering_key` share one form.
+fn normalize_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| !matches!(c, '_' | '-' | '.' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Optimal-string-alignment (restricted Damerau-Levenshtein) distance:
+/// insertions, deletions, substitutions and adjacent transpositions.
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (n, m) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=m {
+        d[0][j] = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = v;
+        }
+    }
+    d[n][m]
+}
+
+/// `abbr` is an abbreviation of `full`: same first character, at least 3
+/// characters, and an in-order subsequence of `full` (`msgs` / `messages`,
+/// `attrs` / `attributes`, `ordkey` / `orderingkey`).
+fn is_abbreviation(abbr: &str, full: &str) -> bool {
+    if abbr.chars().count() < 3 || abbr.chars().next() != full.chars().next() {
+        return false;
+    }
+    let mut rest = full.chars();
+    abbr.chars().all(|c| rest.any(|f| f == c))
+}
+
+/// Whether an unknown key is a plausible misspelling of a publish field: its
+/// normalized form is within Damerau-Levenshtein distance 2 of a publish
+/// field's normalized form (this includes a case / separator variant such as
+/// `orderingKey`, distance 0), or is an abbreviation of one.
+fn looks_like_publish_field(key: &str) -> bool {
+    let k = normalize_key(key);
+    PUBLISH_FIELD_FORMS
+        .iter()
+        .any(|f| damerau_levenshtein(&k, f) <= 2 || is_abbreviation(&k, f))
+}
+
+/// For `source: pubsub, operation: publish`, reject a top-level key that is
+/// a plausible misspelling of a publish field (for example `atributes`,
+/// `ordring_key`, `orderingKey`, `data_encding` or `msgs`), which serde
+/// would otherwise drop silently and so change the published message.
 ///
-/// Keys in [`CONFIG_KEYS`] and [`PUBLISH_EXTRA_KEYS`] (credential-merge and
-/// envelope fields) are accepted.  The error never echoes the key, which
-/// could be a credential-bearing value.
+/// Any other unknown key is ignored, as for every other operation (the
+/// worker injects step-envelope keys such as `args` and `sink`, and merges
+/// in every credential field).  Keys in [`CONFIG_KEYS`] and
+/// [`PUBLISH_EXTRA_KEYS`] are never rejected.  The error never echoes the
+/// key, which could be a credential-bearing value.
 fn check_publish_keys(rendered: &serde_json::Value) -> Result<(), ToolError> {
     let Some(map) = rendered.as_object() else {
         return Ok(());
@@ -381,14 +473,16 @@ fn check_publish_keys(rendered: &serde_json::Value) -> Result<(), ToolError> {
     {
         return Ok(());
     }
-    if map
-        .keys()
-        .any(|k| !CONFIG_KEYS.contains(&k.as_str()) && !PUBLISH_EXTRA_KEYS.contains(&k.as_str()))
-    {
+    if map.keys().any(|k| {
+        !CONFIG_KEYS.contains(&k.as_str())
+            && !PUBLISH_EXTRA_KEYS.contains(&k.as_str())
+            && looks_like_publish_field(k)
+    }) {
         return Err(ToolError::Configuration(
-            "subscription[pubsub] publish: unknown top-level config key, probably a \
-             misspelled publish field (the key is not echoed); publish fields are topic, \
-             project, data, data_encoding, attributes, ordering_key and messages"
+            "subscription[pubsub] publish: a top-level config key looks like a \
+             misspelled publish field (the key is not echoed; check the step and its \
+             credential); publish fields are topic, project, data, data_encoding, \
+             attributes, ordering_key and messages"
                 .into(),
         ));
     }
@@ -580,9 +674,12 @@ impl SubscriptionTool {
         execution_id: i64,
     ) -> Result<ToolResult, ToolError> {
         let ack = super::source::AckMode::parse(cfg.ack.as_ref())?;
-        let opts = PollOptions::for_kind(&cfg.source, cfg.batch, cfg.timeout_ms, ack);
+        // Validate the source first, so only the backend's static name (never
+        // the raw, possibly templated `source` value) reaches the
+        // timeout-truncation warning.
         let source = self.build_source(cfg, ctx)?;
         let source_name = source.source_name();
+        let opts = PollOptions::for_kind(source_name, cfg.batch, cfg.timeout_ms, ack);
 
         // Observability triad (agents/rules/observability.md):
         // span `tool.dispatch.subscription`, the
@@ -1556,16 +1653,23 @@ mod tests {
             "orderingKey",
             "ordering_keey",
             "Ordering_Key",
+            "ordering-key",
             "attribs",
+            "attrs",
             "dataEncoding",
             "Message_",
-            "topik_secret_topic",
             "atributes",
+            "atribues",
             "ordring_key",
             "ord_key",
             "data_encding",
             "datencoding",
             "msgs",
+            "msg",
+            "Data",
+            "dta",
+            "topik",
+            "topics",
         ] {
             let mut v = serde_json::json!({
                 "source": "pubsub", "operation": "publish", "endpoint": "localhost:1",
@@ -1575,16 +1679,17 @@ mod tests {
             let e = tool.execute(&tool_config(v), &ctx).await.unwrap_err();
             assert!(matches!(e, ToolError::Configuration(_)), "{key}: {e}");
             let e = e.to_string();
-            assert!(e.contains("unknown top-level config key"), "{key}: {e}");
+            assert!(e.contains("misspelled publish field"), "{key}: {e}");
             assert!(!e.contains(key) && !e.contains("customer-7"), "{e}");
         }
-        // Unrelated extra keys (for example credential fields the worker
-        // merges in) and non-publish operations are unaffected.
+        // Unrelated extra keys (step-envelope keys, credential fields the
+        // worker merges in, arbitrary unknown keys) and non-publish
+        // operations are unaffected.
         let ok = |v: serde_json::Value| check_publish_keys(&v).is_ok();
         assert!(ok(serde_json::json!({
             "source": "pubsub", "operation": "publish", "topic": "t",
             "client_email": "a@b", "private_key": "k", "type": "service_account",
-            "access_token": "t", "nats_url": "x",
+            "access_token": "t", "nats_url": "x", "args": {}, "sink": true,
         })));
         assert!(ok(serde_json::json!({
             "source": "pubsub", "operation": "publish", "topic": "t",
@@ -1595,6 +1700,13 @@ mod tests {
             "auth": "a", "token": "t", "brokers": "b", "url": "u",
             "every": "1s", "payload": {}, "group": "g",
         })));
+        assert!(ok(serde_json::json!({
+            "source": "pubsub", "operation": "publish", "topic": "t",
+            "scopes": ["s"], "service_account_json": "{}", "notes": "n",
+            "pubsub_x": "x", "key_json": "{}", "sa_key": "k", "host": "h",
+            "port": 1, "emulator": true, "tags": [], "topik_secret_topic": "x",
+            "metadata": {}, "meta": {}, "path": "/p", "id": "i",
+        })));
         // Only `source: pubsub` publish configs are checked.
         assert!(ok(serde_json::json!({
             "source": "nats", "operation": "publish", "atributes": {},
@@ -1602,6 +1714,68 @@ mod tests {
         assert!(ok(serde_json::json!({
             "source": "pubsub", "operation": "poll", "orderingKey": "k",
         })));
+    }
+
+    #[test]
+    fn damerau_levenshtein_distances() {
+        assert_eq!(damerau_levenshtein("data", "data"), 0);
+        assert_eq!(damerau_levenshtein("dtaa", "data"), 1);
+        assert_eq!(damerau_levenshtein("atribues", "attributes"), 2);
+        assert_eq!(damerau_levenshtein("", "abc"), 3);
+        assert!(damerau_levenshtein("args", "data") > 2);
+        assert!(damerau_levenshtein("sink", "data") > 2);
+    }
+
+    /// Claude R7 P1-1: the worker injects `args` (always, from
+    /// `command.input.args`) and a step-level `sink` into the tool config.
+    /// Deserialized through `ToolConfig` exactly as the worker does, a
+    /// publish with those keys and with credential fields must succeed.
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn publish_with_worker_injected_keys_succeeds() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/topics/tpc:publish"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "messageIds": ["m1"] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config: ToolConfig = serde_json::from_value(serde_json::json!({
+            "kind": "subscription",
+            "args": {},
+            "sink": true,
+            "source": "pubsub",
+            "operation": "publish",
+            "endpoint": server.uri(),
+            "topic": "projects/p/topics/tpc",
+            "data": "hello",
+            "scopes": ["https://www.googleapis.com/auth/pubsub"],
+            "service_account_json": "{}",
+            "notes": "ops",
+            "pubsub_x": "y",
+        }))
+        .unwrap();
+        assert_eq!(config.config["args"], serde_json::json!({}));
+        assert_eq!(config.config["sink"], serde_json::json!(true));
+        let tool = SubscriptionTool::new();
+        let out = tool
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .unwrap();
+        let data = out.data.unwrap();
+        assert_eq!(data["status"], "success");
+        assert_eq!(data["message_id"], "m1");
+        let reqs = received(&server).await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            body_json(&reqs[0]),
+            serde_json::json!({ "messages": [{ "data": "aGVsbG8=" }] })
+        );
     }
 
     #[cfg(feature = "pubsub")]

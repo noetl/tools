@@ -85,6 +85,20 @@ pub fn clamp_batch(requested: Option<u32>) -> u32 {
 /// success — it is a silent failure.
 pub const PUBSUB_POLL_TIMEOUT_DEFAULT_MS: u64 = POLL_TIMEOUT_MAX_MS;
 
+/// Map a (possibly unvalidated, templated) source name to a static label
+/// safe to log: a known backend name, `""`, or `"unknown"`.  The raw value
+/// is never logged — it could carry a credential-bearing URL.
+fn static_source_kind(kind: &str) -> &'static str {
+    match kind {
+        "pubsub" => "pubsub",
+        "nats" => "nats",
+        "kafka" => "kafka",
+        "timer" => "timer",
+        "" => "",
+        _ => "unknown",
+    }
+}
+
 /// The default poll wait for a given source kind.
 pub fn default_timeout_ms_for(kind: &str) -> u64 {
     match kind {
@@ -337,7 +351,7 @@ impl PollOptions {
             clamp_timeout_ms_reported(timeout_ms, default_timeout_ms_for(kind));
         if let Some(requested) = truncated {
             tracing::warn!(
-                source_kind = kind,
+                source_kind = static_source_kind(kind),
                 requested_timeout_ms = requested,
                 effective_timeout_ms = effective,
                 cap_ms = POLL_TIMEOUT_MAX_MS,
@@ -494,6 +508,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex R7 P1-2: the truncation warning logs only a static label, never
+    /// a raw (possibly credential-bearing) `source` value.
+    #[test]
+    fn truncation_log_source_kind_is_static() {
+        for k in ["pubsub", "nats", "kafka", "timer", ""] {
+            assert_eq!(static_source_kind(k), k);
+        }
+        for hostile in [
+            "https://user:password@host/?token=secret",
+            "PubSub",
+            "pubsub ",
+            "nats://u:p@h",
+        ] {
+            assert_eq!(static_source_kind(hostile), "unknown");
+        }
+        // Still builds (and clamps) for a hostile kind.
+        let opts = PollOptions::for_kind(
+            "https://user:password@host/?token=secret",
+            None,
+            Some(60_000),
+            AckMode::Auto,
+        );
+        assert_eq!(opts.timeout_ms, POLL_TIMEOUT_MAX_MS);
+    }
 
     #[test]
     fn clamp_batch_bounds() {
