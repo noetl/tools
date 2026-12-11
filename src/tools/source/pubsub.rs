@@ -62,9 +62,10 @@ pub const ACK_REQUEST_MAX_BYTES: usize = 512 * 1024;
 const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 /// Maximum `ackDeadlineSeconds` accepted by `modifyAckDeadline`.
 pub const ACK_DEADLINE_MAX_SECS: i64 = 600;
-/// Part of the poll budget kept back for the in-drain `acknowledge`: the
-/// pull (and credential lookup) is bounded by `deadline - ACK_RESERVE`, so the
-/// acknowledge always gets at least this much before the overall deadline.
+/// Budget added after the pull for the in-drain `acknowledge`: the pull (and
+/// credential lookup) is bounded by `timeout_ms + 500` ms and the whole poll
+/// by that plus `ACK_RESERVE`, so the acknowledge always gets at least this
+/// much.
 const ACK_RESERVE: Duration = Duration::from_millis(500);
 /// Maximum `nack_delay_ms` (Pub/Sub's 600 s ack-deadline ceiling).
 pub const NACK_DELAY_MAX_MS: u64 = 600_000;
@@ -106,14 +107,8 @@ impl PubSubClient {
 
         let (endpoint, is_emulator, host) = match emulator_host {
             Some(host) if !host.trim().is_empty() => {
-                let host = host.trim();
-                let base = if host.starts_with("http://") || host.starts_with("https://") {
-                    host.to_string()
-                } else {
-                    format!("http://{}", host)
-                };
-                let host = check_endpoint(&base)?;
-                let is_emu = base.starts_with("http://");
+                let base = normalize_endpoint(host.trim())?;
+                let (host, is_emu) = check_endpoint(&base)?;
                 (base.trim_end_matches('/').to_string(), is_emu, host)
             }
             _ => (
@@ -254,13 +249,21 @@ impl PubSubClient {
         let remaining = deadline.map(|(d, _)| d.saturating_duration_since(Instant::now()));
         // A reqwest timeout can win the race with the outer deadline; report
         // it the same way (keeping the may-have-been-published hint).
+        // Once a `publish` request has been attempted, any transport or
+        // decode failure leaves the outcome unknown.
+        let hint = if verb == "publish" {
+            " (the messages may still have been published)"
+        } else {
+            ""
+        };
         let transport = |what: &str, e: reqwest::Error| match deadline {
             Some((_, budget)) if e.is_timeout() => timeout_error(verb, budget),
             _ => ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] {} {}: {}",
+                "subscription[pubsub] {} {}: {}{}",
                 verb,
                 what,
-                redact::reqwest_error(&e)
+                redact::reqwest_error_without_url(e),
+                hint
             )),
         };
         let resp = self
@@ -281,7 +284,20 @@ impl PubSubClient {
             return Ok(serde_json::json!({}));
         }
         serde_json::from_str(&text).map_err(|e| {
-            ToolError::ExecutionFailed(format!("subscription[pubsub] {} decode: {}", verb, e))
+            ToolError::ExecutionFailed(format!(
+                "subscription[pubsub] {} decode: invalid JSON response ({} error at line {} \
+                 column {}){}",
+                verb,
+                match e.classify() {
+                    serde_json::error::Category::Io => "io",
+                    serde_json::error::Category::Syntax => "syntax",
+                    serde_json::error::Category::Data => "data",
+                    serde_json::error::Category::Eof => "eof",
+                },
+                e.line(),
+                e.column(),
+                hint
+            ))
         })
     }
 
@@ -476,19 +492,38 @@ fn is_google_api_host(host: &str) -> bool {
     host == "googleapis.com" || host.ends_with(".googleapis.com")
 }
 
+fn bad_endpoint() -> ToolError {
+    ToolError::Configuration(
+        "subscription[pubsub] 'endpoint' is invalid: expected \
+         http(s)://host[:port][/path] (or host:port for an emulator) with no \
+         userinfo, query or fragment"
+            .into(),
+    )
+}
+
+/// Give an endpoint an explicit scheme.  A value with `://` must use
+/// `http` or `https` (any case; normalized to lower case); a scheme-less
+/// `host[:port]` is an emulator and gets `http://`.  Any other scheme is
+/// rejected (never re-read as a host named after the scheme).
+fn normalize_endpoint(raw: &str) -> Result<String, ToolError> {
+    match raw.find("://") {
+        Some(i) => {
+            let scheme = raw[..i].to_ascii_lowercase();
+            if scheme != "http" && scheme != "https" {
+                return Err(bad_endpoint());
+            }
+            Ok(format!("{}{}", scheme, &raw[i..]))
+        }
+        None => Ok(format!("http://{}", raw)),
+    }
+}
+
 /// Reject an endpoint that is not a plain `http(s)://host[:port][/path]`:
 /// userinfo (which reqwest would turn into a Basic `Authorization` header),
 /// a query or a fragment.  The value itself is never echoed.  Returns the
-/// host.
-fn check_endpoint(base: &str) -> Result<String, ToolError> {
-    let bad = || {
-        ToolError::Configuration(
-            "subscription[pubsub] 'endpoint' is invalid: expected \
-             http(s)://host[:port][/path] (or host:port for an emulator) with no \
-             userinfo, query or fragment"
-                .into(),
-        )
-    };
+/// host and whether it is a plaintext (`http`, emulator) endpoint.
+fn check_endpoint(base: &str) -> Result<(String, bool), ToolError> {
+    let bad = bad_endpoint;
     if base.contains(['@', '?', '#']) || base.chars().any(|c| c.is_whitespace()) {
         return Err(bad());
     }
@@ -501,15 +536,42 @@ fn check_endpoint(base: &str) -> Result<String, ToolError> {
     {
         return Err(bad());
     }
-    Ok(url.host_str().unwrap_or_default().to_string())
+    let is_emulator = match url.scheme() {
+        "http" => true,
+        "https" => false,
+        _ => return Err(bad()),
+    };
+    Ok((url.host_str().unwrap_or_default().to_string(), is_emulator))
 }
+
+/// Canonical `google.rpc.Code` names — the only `status` values ever reported.
+const GRPC_CODE_NAMES: [&str; 17] = [
+    "OK",
+    "CANCELLED",
+    "UNKNOWN",
+    "INVALID_ARGUMENT",
+    "DEADLINE_EXCEEDED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "OUT_OF_RANGE",
+    "UNIMPLEMENTED",
+    "INTERNAL",
+    "UNAVAILABLE",
+    "DATA_LOSS",
+    "UNAUTHENTICATED",
+];
 
 /// Summarize a non-2xx response body without echoing any server text.
 ///
 /// Fail closed: a Google error envelope (`{"error":{"code","status",...}}`)
-/// contributes only its validated `status` (`[A-Z_]`, at most 64 chars) and
-/// numeric `code`; `message` and `details` are never kept.  Anything else is
-/// reported by length only.
+/// contributes only its `status` when it is exactly one of the canonical
+/// `google.rpc.Code` names (emitted as our own static string, never the
+/// server's), and its numeric `code` when it is `0..=16`; `message` and
+/// `details` are never kept.  Anything else is reported by length only.
 fn error_detail(body: &[u8]) -> String {
     let envelope = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -521,17 +583,16 @@ fn error_detail(body: &[u8]) -> String {
     let status = err
         .get("status")
         .and_then(|v| v.as_str())
-        .filter(|s| {
-            !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_uppercase() || c == '_')
-        })
-        .unwrap_or("UNKNOWN");
-    match err
+        .and_then(|s| GRPC_CODE_NAMES.iter().copied().find(|c| *c == s));
+    let code = err
         .get("code")
         .and_then(|v| v.as_u64())
-        .filter(|c| *c <= 999)
-    {
-        Some(code) => format!("{} (code {})", status, code),
-        None => status.to_string(),
+        .filter(|c| *c <= 16);
+    match (status, code) {
+        (Some(s), Some(c)) => format!("{} (code {})", s, c),
+        (Some(s), None) => s.to_string(),
+        (None, Some(c)) => format!("code {}", c),
+        (None, None) => "<unrecognized error status>".to_string(),
     }
 }
 
@@ -690,11 +751,14 @@ impl SourceClient for PubSubSource {
     async fn poll(&self, opts: &PollOptions) -> Result<PollOutcome, ToolError> {
         let http = &self.http;
         // One absolute deadline bounds the whole poll: credential
-        // acquisition, the pull and the in-drain acknowledge.  The pull side
-        // stops ACK_RESERVE early so the acknowledge always has that long.
-        let poll_budget = Duration::from_millis(opts.timeout_ms.saturating_add(500));
-        let deadline = Instant::now() + poll_budget;
-        let pull_deadline = deadline - ACK_RESERVE.min(poll_budget);
+        // acquisition, the pull and the in-drain acknowledge.  The pull
+        // (with credential lookup) gets `timeout_ms + 500` ms — the buffer
+        // lets the server's own short wait return first, and keeps
+        // `timeout_ms: 0` a usable pull — and ACK_RESERVE is added on top for
+        // the acknowledge (whole poll: `timeout_ms + 1000` ms).
+        let pull_budget = Duration::from_millis(opts.timeout_ms.saturating_add(500));
+        let pull_deadline = Instant::now() + pull_budget;
+        let deadline = pull_deadline + ACK_RESERVE;
         let bearer = tokio::time::timeout_at(pull_deadline.into(), http.bearer())
             .await
             .map_err(|_| {
@@ -704,9 +768,8 @@ impl SourceClient for PubSubSource {
             })??;
         let pull_url = http.url(&self.subscription, "pull");
 
-        // Synchronous pull; the client deadline bounds the wait so the call
-        // never blocks past the worker-slot cap.  A small buffer over
-        // `timeout_ms` lets the server's own short wait return first.
+        // Synchronous pull; the client deadline (`pull_deadline`, above)
+        // bounds the wait so the call never blocks past the worker-slot cap.
         let req = http.request(
             &pull_url,
             &serde_json::json!({ "maxMessages": opts.batch }),
@@ -729,7 +792,7 @@ impl SourceClient for PubSubSource {
             Err(e) => {
                 return Err(ToolError::ExecutionFailed(format!(
                     "subscription[pubsub] pull failed: {}",
-                    redact::reqwest_error(&e)
+                    redact::reqwest_error_without_url(e)
                 )));
             }
         };
@@ -741,7 +804,7 @@ impl SourceClient for PubSubSource {
         let body: serde_json::Value = resp.json().await.map_err(|e| {
             ToolError::ExecutionFailed(format!(
                 "subscription[pubsub] decode: {}",
-                redact::reqwest_error(&e)
+                redact::reqwest_error_without_url(e)
             ))
         })?;
 
@@ -1142,12 +1205,21 @@ mod tests {
             "details": [{ "k": "s3cret" }],
         } })
         .to_string();
-        assert_eq!(error_detail(body.as_bytes()), "NOT_FOUND (code 404)");
+        assert_eq!(error_detail(body.as_bytes()), "NOT_FOUND");
         // A hostile `status` / `code` is not echoed.
         let body = r#"{"error":{"status":"x?sig=s3cret","code":"s3cret","message":"m"}}"#;
-        assert_eq!(error_detail(body.as_bytes()), "UNKNOWN");
+        assert_eq!(error_detail(body.as_bytes()), "<unrecognized error status>");
         let body = r#"{"error":{"status":"DENIED","code":123456}}"#;
-        assert_eq!(error_detail(body.as_bytes()), "DENIED");
+        assert_eq!(error_detail(body.as_bytes()), "<unrecognized error status>");
+        // An uppercase, token-shaped status (e.g. an echoed bearer token) is
+        // not a canonical google.rpc.Code name, so it is dropped; an
+        // out-of-range code is dropped too.
+        let body = r#"{"error":{"status":"TOKENSECRET","code":403}}"#;
+        assert_eq!(error_detail(body.as_bytes()), "<unrecognized error status>");
+        let body = r#"{"error":{"status":"YA29_TOKEN_SECRET","code":7}}"#;
+        assert_eq!(error_detail(body.as_bytes()), "code 7");
+        let body = r#"{"error":{"status":"PERMISSION_DENIED","code":7}}"#;
+        assert_eq!(error_detail(body.as_bytes()), "PERMISSION_DENIED (code 7)");
         assert_eq!(
             error_detail(b"token=s3cret"),
             "<non-JSON error body, 12 bytes>"
@@ -1307,6 +1379,122 @@ mod tests {
             .build()
             .unwrap();
         assert!(req.headers().get("authorization").is_none());
+    }
+
+    #[test]
+    fn endpoint_scheme_must_be_http_or_https() {
+        for bad in [
+            "ftp://api-secret.example/base",
+            "file:///etc/secret",
+            "gopher://h-secret:70",
+        ] {
+            let e = PubSubClient::new(Some(bad.into()), Some("tok".into()))
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} accepted"))
+                .to_string();
+            assert!(e.contains("'endpoint' is invalid"), "{e}");
+            assert!(!e.contains("secret"), "{e}");
+        }
+        // Mixed-case http(s) schemes are normalized, not read as a host.
+        let c =
+            PubSubClient::new(Some("HTTPS://api.example.com/".into()), Some("tok".into())).unwrap();
+        assert_eq!(c.endpoint, "https://api.example.com");
+        assert!(matches!(c.auth, PubSubAuth::Token(_)));
+        let c =
+            PubSubClient::new(Some("HtTp://localhost:8085".into()), Some("tok".into())).unwrap();
+        assert_eq!(c.endpoint, "http://localhost:8085");
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+        // A scheme-less host:port is an emulator.
+        let c = PubSubClient::new(Some("localhost:8085".into()), Some("tok".into())).unwrap();
+        assert_eq!(c.endpoint, "http://localhost:8085");
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+    }
+
+    /// An `http://127.0.0.1:<port>` endpoint nothing listens on.
+    fn refused_endpoint(path: &str) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        format!("http://127.0.0.1:{port}{path}")
+    }
+
+    #[tokio::test]
+    async fn transport_errors_omit_url_and_publish_keeps_hint() {
+        let ep = refused_endpoint("/base-secret");
+        let port = ep.rsplit(':').next().unwrap().split('/').next().unwrap();
+        let c = PubSubClient::new(Some(ep.clone()), None).unwrap();
+        let e = c
+            .publish(
+                "projects/prj/topics/topic-secret",
+                &[serde_json::json!({ "data": "eA==" })],
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("publish failed"), "{e}");
+        assert!(e.contains("may still have been published"), "{e}");
+        for leak in [
+            "127.0.0.1",
+            port,
+            "base-secret",
+            "topic-secret",
+            "prj",
+            "http",
+        ] {
+            assert!(!e.contains(leak), "{leak} in {e}");
+        }
+        // Non-publish transport errors: no URL, no publish hint.
+        let e = c
+            .modify_ack_deadline(
+                "projects/prj/subscriptions/sub-secret",
+                &["a".into()],
+                10,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("may still have been published"), "{e}");
+        for leak in ["127.0.0.1", port, "base-secret", "sub-secret", "http"] {
+            assert!(!e.contains(leak), "{leak} in {e}");
+        }
+        // The pull path too.
+        let src = PubSubSource::new(
+            "projects/prj/subscriptions/sub-secret".into(),
+            Some(ep),
+            None,
+        )
+        .unwrap();
+        let e = src.poll(&on_success(100)).await.unwrap_err().to_string();
+        assert!(e.contains("pull failed"), "{e}");
+        for leak in ["127.0.0.1", port, "base-secret", "sub-secret", "http"] {
+            assert!(!e.contains(leak), "{leak} in {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_non_json_2xx_body_keeps_hint() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{\"messageIds\": [s3cret"))
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        let e = c
+            .publish(
+                "projects/p/topics/tpc",
+                &[serde_json::json!({ "data": "eA==" })],
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("publish decode"), "{e}");
+        assert!(e.contains("may still have been published"), "{e}");
+        assert!(!e.contains("s3cret"), "{e}");
     }
 
     #[test]
@@ -1498,11 +1686,12 @@ mod tests {
     #[tokio::test]
     async fn late_pull_still_acks_within_reserve() {
         use wiremock::ResponseTemplate;
-        // Budget = 400 + 500 = 900 ms; the pull side gets 400 ms.  A pull
-        // answering at ~350 ms still leaves the ack >= ACK_RESERVE; a 2xx ack
-        // with a non-JSON body counts as success.
+        // The pull gets timeout_ms + 500 = 900 ms and the whole poll 1400 ms.
+        // A pull answering at ~timeout_ms + 300 (700 ms) still returns its
+        // messages, and the ack keeps >= ACK_RESERVE; a 2xx ack with a
+        // non-JSON body counts as success.
         let (server, src) = poll_server(
-            Duration::from_millis(350),
+            Duration::from_millis(700),
             ResponseTemplate::new(200)
                 .set_body_string("not json")
                 .set_delay(Duration::from_millis(300)),
@@ -1516,21 +1705,32 @@ mod tests {
         assert!(out.ack_ids.is_empty());
         assert_eq!(out.messages.len(), 1);
         assert_eq!(ack_requests(&server).await, 1);
-        assert!(took < Duration::from_millis(1500), "{took:?}");
+        assert!(took < Duration::from_millis(2500), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_still_gets_a_usable_pull() {
+        use wiremock::ResponseTemplate;
+        // `timeout_ms: 0` keeps the 500 ms pull buffer.
+        let (_server, src) =
+            poll_server(Duration::from_millis(150), ResponseTemplate::new(200)).await;
+        let out = src.poll(&on_success(0)).await.unwrap();
+        assert_eq!(out.messages.len(), 1);
+        assert!(out.acked, "{:?}", out.ack_error);
     }
 
     #[tokio::test]
     async fn pull_side_stops_before_the_ack_reserve() {
         use wiremock::ResponseTemplate;
-        // A pull slower than timeout_ms is cut at `deadline - ACK_RESERVE`
-        // (an empty drain), never eating into the ack's reserve.
+        // A pull slower than timeout_ms + 500 is cut there (an empty drain),
+        // never eating into the ack's reserve.
         let (_server, src) =
             poll_server(Duration::from_millis(2000), ResponseTemplate::new(200)).await;
         let start = Instant::now();
         let out = src.poll(&on_success(100)).await.unwrap();
         let took = start.elapsed();
         assert!(out.messages.is_empty());
-        assert!(took < Duration::from_millis(500), "{took:?}");
+        assert!(took < Duration::from_millis(1100), "{took:?}");
     }
 
     #[tokio::test]
@@ -1550,7 +1750,7 @@ mod tests {
         assert_eq!(out.ack_ids, vec!["a1"]);
         let e = out.ack_error.unwrap();
         assert!(e.contains("acknowledge timed out"), "{e}");
-        assert!(took < Duration::from_millis(1200), "{took:?}");
+        assert!(took < Duration::from_millis(2000), "{took:?}");
 
         // HTTP error ack: redacted, batch still returned.
         let body =

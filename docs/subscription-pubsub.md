@@ -23,12 +23,18 @@ These work the same way for every operation.
 
 | field | meaning |
 |---|---|
-| `endpoint` | API base override.  A bare `host:port` or `http://...` value is treated as an **emulator**: no `Authorization` header is ever sent, even when `auth` carries a token (emulator mode takes precedence, so no credential crosses plaintext HTTP).  A value with userinfo (`user:pass@`), a query or a fragment is rejected, and the error does not echo it.  When it is unset, `PUBSUB_EMULATOR_HOST` is used, and when that is unset too, the real API. |
+| `endpoint` | API base override.  The scheme must be `http` or `https` (any case; normalized to lower case); any other scheme (`ftp://...`) is rejected.  A bare `host:port` (no `://`) gets `http://`.  An `http` endpoint is treated as an **emulator**: no `Authorization` header is ever sent, even when `auth` carries a token (emulator mode takes precedence, so no credential crosses plaintext HTTP).  A value with userinfo (`user:pass@`), a query or a fragment is rejected, and the error does not echo it.  When it is unset, `PUBSUB_EMULATOR_HOST` is used, and when that is unset too, the real API. |
 | `auth` | Credential alias.  If the secret is JSON with `token` or `access_token`, that value is sent as `Authorization: Bearer ...`.  Without a token, Application Default Credentials (scope `.../auth/pubsub`) are used **only** when the endpoint is unset (the real API) or its host is `pubsub.googleapis.com` / `*.googleapis.com`.  Any other `https` endpoint without a token is a configuration error (the endpoint is not echoed): configure `auth` with a token, so ambient credentials are never sent to a templated host.  Emulator (`http`) endpoints stay anonymous. |
 | `project` | GCP project for short `subscription` / `topic` names. |
 | `subscription` | Full `projects/<p>/subscriptions/<s>`, or a short `<s>` combined with `project`.  Required for `poll` / `ack` / `nack` / `term` / `extend`, **not** for `publish`. |
 | `topic` | Full `projects/<p>/topics/<t>`, or a short `<t>` combined with `project`.  Required for `publish`. |
 | `timeout_ms` | Client deadline for `publish` / `extend`.  Unset or `0` uses the default: 30000 ms for `publish` and 10000 ms for `extend`.  Larger values are honored up to a cap of 600000 ms (the 5000 ms cap applies only to `poll`).  The deadline covers the whole call: credential acquisition (ADC), the request and reading the response.  **If a `publish` times out, you cannot tell whether it happened:** the server may already have accepted the messages, so retrying the step can publish them twice.  Make consumers idempotent, for example by deduplicating on an attribute. |
+
+For `operation: publish`, an unknown top-level key that looks like a
+misspelled publish field (`orderingKey`, `ordering_keey`, `attribute`,
+`dataEncoding`, `message`, ...) is rejected rather than silently dropped; the
+error does not echo the key.  Other unknown keys are still ignored, because the
+worker merges a credential's data fields into the tool config.
 
 The tool validates names before it sends anything, so a templated value
 cannot inject URL syntax (`?`, `#`, `/`, `..`, percent-escapes) into the
@@ -53,27 +59,33 @@ in `ack_deadline_seconds`, `timeout_ms`, `batch` or `ack_ids`) is reported as
 `Invalid subscription config (data error: ...)` with only the serde error
 category (and line / column when known); the serde message, which can
 contain the rejected value, is dropped.  Transport errors go through
-`redact::reqwest_error`.  A non-2xx response body is never echoed: at most
-64 KB of it is read, and if it is a Google error envelope
-(`{"error":{"code","status",...}}`) only the validated `status`
-(`[A-Z_]`, at most 64 characters) and numeric `code` are kept, for example
-`PERMISSION_DENIED (code 403)`.  The server `message` and `details` are
+`redact::reqwest_error` and are then rendered with no URL at all (no
+endpoint, host, port or resource path).  A non-2xx response body is never
+echoed: at most 64 KB of it is read, and if it is a Google error envelope
+(`{"error":{"code","status",...}}`) only a `status` that is exactly one of the
+17 canonical `google.rpc.Code` names (`PERMISSION_DENIED`, `NOT_FOUND`, ...)
+is kept, emitted as the tool's own string, plus a numeric `code` only when it
+is a gRPC code `0..=16` (Google's REST envelope usually carries the HTTP status
+there, which is already in the message, so it is dropped), for example
+`HTTP 403 Forbidden: PERMISSION_DENIED`.  Any other status is reported as
+`<unrecognized error status>`.  The server `message` and `details` are
 dropped.  Any other body, or one over 64 KB, is reported by length only.
 Tokens are never logged.
 
 ## `poll`
 
-One deadline of `timeout_ms + 500` ms bounds the whole poll.  Credential
-lookup and the `pull` stop 500 ms before it (so the pull itself is bounded
-by `timeout_ms`), which reserves at least 500 ms for the in-drain
-`acknowledge` under `ack: on_success` / `auto`.  Any 2xx acknowledge counts
+Credential lookup and the `pull` are bounded by `timeout_ms + 500` ms (the
+buffer lets the server's own short wait return first, so `timeout_ms: 0` is
+still a usable 500 ms pull).  The whole poll is bounded by `timeout_ms + 1000`
+ms, which reserves at least 500 ms for the in-drain `acknowledge` under
+`ack: on_success` / `auto`.  Any 2xx acknowledge counts
 as success, whatever its body.
 
 If the in-drain acknowledge fails or times out, the batch is **not**
 discarded: the result still has `messages`, with `acked: false`, the
 `ack_ids` filled in, and an `ack_error` string carrying the redacted reason
 (for example `acknowledge timed out after 512 ms` or
-`acknowledge HTTP 403 Forbidden: PERMISSION_DENIED (code 403)`).  A timed-out
+`acknowledge HTTP 403 Forbidden: PERMISSION_DENIED`).  A timed-out
 acknowledge may still have reached the server.  Ack the ids out of band
 (`operation: ack`) or let them redeliver, and keep consumers idempotent.
 `ack_error` is present only when the in-drain acknowledge failed.
@@ -171,7 +183,10 @@ Response:
 array with exactly one non-empty string per message sent; otherwise the call
 is an error that reports only the count, index or JSON type (never an id
 value) and notes that the messages may still have been published, since the
-server answered 2xx.
+server answered 2xx.  The same note is attached to every other `publish`
+failure after the request was sent: timeouts, transport errors (for example
+a connection reset while reading the response) and a 2xx body that is not
+valid JSON.
 
 ## `extend` (lease extension)
 

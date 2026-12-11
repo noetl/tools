@@ -49,8 +49,9 @@
 //! - `publish` — publish one message (`data` / `attributes` / `ordering_key`)
 //!   or a batch (`messages`, max 1000) to `topic` via `topics:publish`.
 //!   `subscription` is not needed.  `data` strings are sent as UTF-8; other
-//!   JSON values as compact JSON; `data_encoding: base64` passes an
-//!   already-encoded string through (validated).
+//!   JSON values as compact JSON; `data_encoding: base64` takes an
+//!   already-encoded string (standard or URL-safe alphabet, padded or not),
+//!   validates and decodes it, and re-encodes it as standard padded base64.
 //!
 //! ```yaml
 //! - step: emit
@@ -251,6 +252,7 @@ impl SubscriptionTool {
         let rendered = self
             .template_engine
             .render_value(&config.config, &template_ctx)?;
+        check_publish_keys(&rendered)?;
         serde_json::from_value(rendered).map_err(|e| config_error(&e))
     }
 
@@ -263,6 +265,84 @@ impl SubscriptionTool {
     ) -> Result<Box<dyn SourceClient>, ToolError> {
         build_source(cfg, ctx)
     }
+}
+
+/// Every top-level key [`SubscriptionConfig`] reads.
+const CONFIG_KEYS: &[&str] = &[
+    "source",
+    "operation",
+    "auth",
+    "batch",
+    "timeout_ms",
+    "ack",
+    "ack_ids",
+    "ack_id",
+    "ack_deadline_seconds",
+    "nack_delay_ms",
+    "url",
+    "user",
+    "password",
+    "token",
+    "stream",
+    "consumer",
+    "subscription",
+    "project",
+    "endpoint",
+    "data",
+    "data_encoding",
+    "attributes",
+    "ordering_key",
+    "messages",
+    "brokers",
+    "topic",
+    "group",
+    "every",
+    "immediate",
+    "payload",
+];
+
+/// For `operation: publish`, reject an unknown top-level key that looks like
+/// a misspelled publish field (`orderingKey`, `ordering_keey`,
+/// `attribute`, `dataEncoding`, `message`, ...), which serde would otherwise
+/// drop silently and so change the published message.
+///
+/// Not a blanket `deny_unknown_fields`: the worker merges a credential's data
+/// fields verbatim into this config (`auth_alias::apply_source_credential`,
+/// for example a service-account JSON's `client_email` / `private_key`), and
+/// those must stay accepted.  The error never echoes the key, which could be
+/// a credential-bearing value.
+fn check_publish_keys(rendered: &serde_json::Value) -> Result<(), ToolError> {
+    let Some(map) = rendered.as_object() else {
+        return Ok(());
+    };
+    if map.get("operation").and_then(|v| v.as_str()) != Some("publish") {
+        return Ok(());
+    }
+    let norm = |k: &str| -> String {
+        k.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let suspicious = |key: &str| {
+        let n = norm(key);
+        CONFIG_KEYS.iter().any(|k| norm(k) == n)
+            || ["order", "attr", "encod", "messag", "topic"]
+                .iter()
+                .any(|f| n.contains(f))
+    };
+    if map
+        .keys()
+        .any(|k| !CONFIG_KEYS.contains(&k.as_str()) && suspicious(k))
+    {
+        return Err(ToolError::Configuration(
+            "subscription[pubsub] publish: unknown top-level config key (the key is not \
+             echoed); publish fields are topic, project, data, data_encoding, attributes, \
+             ordering_key and messages"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Map a config deserialization error to a redacted message.
@@ -1419,6 +1499,44 @@ mod tests {
 
     #[cfg(feature = "pubsub")]
     #[tokio::test]
+    async fn publish_rejects_misspelled_top_level_keys_without_echo() {
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        for key in [
+            "orderingKey",
+            "ordering_keey",
+            "Ordering_Key",
+            "attribute",
+            "dataEncoding",
+            "message",
+            "topik_secret_topic",
+        ] {
+            let mut v = serde_json::json!({
+                "source": "pubsub", "operation": "publish", "endpoint": "localhost:1",
+                "topic": "projects/p/topics/tpc", "data": "x",
+            });
+            v[key] = serde_json::json!("customer-7");
+            let e = tool.execute(&tool_config(v), &ctx).await.unwrap_err();
+            assert!(matches!(e, ToolError::Configuration(_)), "{key}: {e}");
+            let e = e.to_string();
+            assert!(e.contains("unknown top-level config key"), "{key}: {e}");
+            assert!(!e.contains(key) && !e.contains("customer-7"), "{e}");
+        }
+        // Unrelated extra keys (for example credential fields the worker
+        // merges in) and non-publish operations are unaffected.
+        let ok = |v: serde_json::Value| check_publish_keys(&v).is_ok();
+        assert!(ok(serde_json::json!({
+            "source": "pubsub", "operation": "publish", "topic": "t",
+            "client_email": "a@b", "private_key": "k", "type": "service_account",
+            "access_token": "t", "nats_url": "x",
+        })));
+        assert!(ok(serde_json::json!({
+            "source": "pubsub", "operation": "poll", "orderingKey": "k",
+        })));
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
     async fn invalid_ack_value_is_never_echoed() {
         let h = "https://user:pw-secret@host/p?token=tok-secret";
         let tool = SubscriptionTool::new();
@@ -2316,7 +2434,7 @@ mod tests {
                     "details": [{ "private_key": "-----BEGIN PRIVATE KEY-----detail-secret" }],
                 } })
                 .to_string(),
-                vec!["PERMISSION_DENIED (code 403)"],
+                vec!["PERMISSION_DENIED"],
                 vec![
                     "denied",
                     "dXNlcjpwYXNz",

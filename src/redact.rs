@@ -46,6 +46,30 @@ pub fn reqwest_error(e: &reqwest::Error) -> String {
     }
 }
 
+/// [`reqwest_error`] with no URL at all: not even the redacted scheme, host
+/// or path.  For callers whose request URL itself is sensitive (a templated
+/// endpoint path, resource names).
+pub fn reqwest_error_without_url(e: reqwest::Error) -> String {
+    let text = reqwest_error(&e);
+    let text = match text.find(" for url (") {
+        Some(i) => text[..i].to_string(),
+        None => text,
+    };
+    // Fail closed: if any part of the URL survived, use the kind alone.
+    match e.url() {
+        Some(url)
+            if text.contains(url.as_str())
+                || url
+                    .host_str()
+                    .is_some_and(|h| !h.is_empty() && text.contains(h))
+                || (url.path().len() > 1 && text.contains(url.path())) =>
+        {
+            reqwest_kind(&e)
+        }
+        _ => text,
+    }
+}
+
 /// Core of [`reqwest_error`], separated so the fail-closed branches are
 /// testable without forging a `reqwest::Error`.
 fn redact_error_text(text: &str, raw_url: &str, kind: impl FnOnce() -> String) -> String {
