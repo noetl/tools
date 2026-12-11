@@ -1055,7 +1055,9 @@ mod tests {
         assert!(matches!(e, ToolError::Configuration(_)), "{e}");
         assert!(e.to_string().contains("modifyAckDeadline"), "{e}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
-        // The shared helper also guards acknowledge.
+        // The shared helper also guards acknowledge (whose body has no
+        // `ackDeadlineSeconds`, so use a clearly oversized id).
+        let over = vec!["a".repeat(ACK_REQUEST_MAX_BYTES)];
         let ack = serde_json::json!({ "ackIds": over });
         assert!(check_ack_request_size("acknowledge", &ack).is_err());
         let src = PubSubSource::new(
