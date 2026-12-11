@@ -503,7 +503,7 @@ fn parse_message_ids(resp: &serde_json::Value, expected: usize) -> Result<Vec<St
     let mut ids = Vec::with_capacity(arr.len());
     for (i, v) in arr.iter().enumerate() {
         match v.as_str() {
-            Some(id) if id.is_empty() => return fail(format!("messageIds[{}] is empty", i)),
+            Some("") => return fail(format!("messageIds[{}] is empty", i)),
             Some(id) if !plausible_message_id(id) => {
                 return fail(format!(
                     "messageIds[{}] is not a plausible message id (not echoed)",
