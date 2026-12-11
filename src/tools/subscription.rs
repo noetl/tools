@@ -1145,6 +1145,696 @@ mod tests {
         assert!(format!("{err}").contains("topic"));
     }
 
+    // --- Pub/Sub publish / extend: config validation ---
+
+    #[cfg(feature = "pubsub")]
+    fn tool_config(value: serde_json::Value) -> ToolConfig {
+        ToolConfig {
+            kind: "subscription".to_string(),
+            config: value,
+            timeout: None,
+            retry: None,
+            auth: None,
+        }
+    }
+
+    #[cfg(feature = "pubsub")]
+    fn publish_req(value: serde_json::Value) -> Result<pubsub_ops::PublishRequest, ToolError> {
+        pubsub_ops::PublishRequest::from_config(&cfg_from(value))
+    }
+
+    #[cfg(feature = "pubsub")]
+    fn extend_req(value: serde_json::Value) -> Result<pubsub_ops::ExtendRequest, ToolError> {
+        pubsub_ops::ExtendRequest::from_config(&cfg_from(value))
+    }
+
+    #[cfg(feature = "pubsub")]
+    fn b64(s: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(s)
+    }
+
+    #[cfg(feature = "pubsub")]
+    fn err_text<T: std::fmt::Debug>(r: Result<T, ToolError>) -> String {
+        let e = r.expect_err("expected a configuration error");
+        assert!(matches!(e, ToolError::Configuration(_)), "{e:?}");
+        e.to_string()
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_requires_topic() {
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "operation": "publish", "data": "x",
+        })));
+        assert!(e.contains("topic"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_requires_data_or_messages() {
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "operation": "publish", "topic": "projects/p/topics/t",
+        })));
+        assert!(e.contains("'data' or 'attributes'"), "{e}");
+
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t", "messages": [],
+        })));
+        assert!(e.contains("non-empty 'messages'"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_data_and_messages_are_exclusive() {
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "data": "x", "messages": [{ "data": "y" }],
+        })));
+        assert!(e.contains("mutually exclusive"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_rejects_non_string_attributes() {
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "data": "x", "attributes": { "n": 1 },
+        })));
+        assert!(
+            e.contains("attribute 'n' must be a string, got number"),
+            "{e}"
+        );
+
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "messages": [{ "data": "x", "attributes": { "ok": "y", "flag": true } }],
+        })));
+        assert!(e.contains("messages[0]") && e.contains("'flag'"), "{e}");
+
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "data": "x", "attributes": ["a"],
+        })));
+        assert!(e.contains("map of string to string"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_rejects_bad_base64() {
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "data": "not base64!!", "data_encoding": "base64",
+        })));
+        assert!(e.contains("not valid base64"), "{e}");
+
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "data": {"a": 1}, "data_encoding": "base64",
+        })));
+        assert!(e.contains("needs a string"), "{e}");
+
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "data": "x", "data_encoding": "hex",
+        })));
+        assert!(e.contains("unknown data_encoding"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_batch_over_1000_rejected() {
+        let msgs: Vec<serde_json::Value> = (0..1001)
+            .map(|i| serde_json::json!({ "data": i.to_string() }))
+            .collect();
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t", "messages": msgs,
+        })));
+        assert!(e.contains("1001") && e.contains("1000"), "{e}");
+
+        let ok: Vec<serde_json::Value> = (0..1000)
+            .map(|i| serde_json::json!({ "data": i.to_string() }))
+            .collect();
+        let req = publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t", "messages": ok,
+        }))
+        .unwrap();
+        assert_eq!(req.messages.len(), 1000);
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_batch_message_needs_data_or_attributes_and_known_keys() {
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "messages": [{ "data": "a" }, { "ordering_key": "k" }],
+        })));
+        assert!(
+            e.contains("messages[1]") && e.contains("'data' or 'attributes'"),
+            "{e}"
+        );
+
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "messages": [{ "data": "a", "attribute": { "k": "v" } }],
+        })));
+        assert!(e.contains("unknown key 'attribute'"), "{e}");
+
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "projects/p/topics/t",
+            "messages": [{ "data": "a" }], "attributes": { "k": "v" },
+        })));
+        assert!(e.contains("on each message"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_encodes_data_per_encoding() {
+        let req = publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "t", "project": "p",
+            "messages": [
+                { "data": "hello" },
+                { "data": { "a": 1 } },
+                { "data": "hello", "data_encoding": "json" },
+                { "data": b64("raw"), "data_encoding": "base64" },
+                { "attributes": { "only": "attrs" }, "ordering_key": "k1" },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(req.topic, "projects/p/topics/t");
+        let m = &req.messages;
+        assert_eq!(m[0], serde_json::json!({ "data": b64("hello") }));
+        assert_eq!(m[1], serde_json::json!({ "data": b64(r#"{"a":1}"#) }));
+        assert_eq!(m[2], serde_json::json!({ "data": b64(r#""hello""#) }));
+        assert_eq!(m[3], serde_json::json!({ "data": b64("raw") }));
+        assert_eq!(
+            m[4],
+            serde_json::json!({ "attributes": { "only": "attrs" }, "orderingKey": "k1" })
+        );
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_does_not_require_subscription() {
+        let req = publish_req(serde_json::json!({
+            "source": "pubsub", "operation": "publish",
+            "topic": "projects/p/topics/t", "data": "x",
+        }))
+        .unwrap();
+        assert_eq!(req.topic, "projects/p/topics/t");
+        assert_eq!(req.messages.len(), 1);
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn publish_topic_path_validation() {
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "t", "data": "x",
+        })));
+        assert!(e.contains("requires 'project'"), "{e}");
+
+        for bad in [
+            "a/b",
+            "projects/p/subscriptions/s",
+            "projects/p/topics/",
+            "projects//topics/t",
+        ] {
+            let e = err_text(publish_req(serde_json::json!({
+                "source": "pubsub", "topic": bad, "project": "p", "data": "x",
+            })));
+            assert!(e.contains("topic"), "{bad}: {e}");
+        }
+        let e = err_text(publish_req(serde_json::json!({
+            "source": "pubsub", "topic": "t", "project": "p/q", "data": "x",
+        })));
+        assert!(e.contains("'project'"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn extend_ack_deadline_bounds() {
+        let base = |secs: serde_json::Value| {
+            serde_json::json!({
+                "source": "pubsub", "operation": "extend",
+                "subscription": "projects/p/subscriptions/s",
+                "ack_ids": ["a1"], "ack_deadline_seconds": secs,
+            })
+        };
+        for bad in [601, -1] {
+            let e = err_text(extend_req(base(serde_json::json!(bad))));
+            assert!(e.contains("0..=600"), "{bad}: {e}");
+        }
+        for ok in [0, 600] {
+            let req = extend_req(base(serde_json::json!(ok))).unwrap();
+            assert_eq!(req.ack_deadline_seconds, ok);
+        }
+        let e = err_text(extend_req(serde_json::json!({
+            "source": "pubsub", "subscription": "projects/p/subscriptions/s",
+            "ack_ids": ["a1"],
+        })));
+        assert!(e.contains("requires 'ack_deadline_seconds'"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn extend_requires_ack_ids() {
+        let e = err_text(extend_req(serde_json::json!({
+            "source": "pubsub", "subscription": "projects/p/subscriptions/s",
+            "ack_deadline_seconds": 30,
+        })));
+        assert!(e.contains("'ack_ids'"), "{e}");
+        let e = err_text(extend_req(serde_json::json!({
+            "source": "pubsub", "subscription": "projects/p/subscriptions/s",
+            "ack_deadline_seconds": 30, "ack_ids": [""],
+        })));
+        assert!(e.contains("'ack_ids'"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn extend_merges_ack_id_and_resolves_short_subscription() {
+        let req = extend_req(serde_json::json!({
+            "source": "pubsub", "subscription": "s", "project": "p",
+            "ack_ids": ["a1", "a2"], "ack_id": "a3", "ack_deadline_seconds": 30,
+        }))
+        .unwrap();
+        assert_eq!(req.subscription, "projects/p/subscriptions/s");
+        assert_eq!(req.ack_ids, vec!["a1", "a2", "a3"]);
+    }
+
+    #[tokio::test]
+    async fn publish_and_extend_rejected_for_non_pubsub_sources() {
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        for source in ["nats", "kafka", "timer"] {
+            for op in ["publish", "extend", "modify_ack_deadline", "lease_extend"] {
+                let config = ToolConfig {
+                    kind: "subscription".to_string(),
+                    config: serde_json::json!({
+                        "source": source, "operation": op,
+                        "topic": "t", "data": "x", "ack_ids": ["a"],
+                        "ack_deadline_seconds": 10,
+                        "url": "nats://localhost:4222", "stream": "S", "consumer": "C",
+                        "brokers": "localhost:9092", "group": "g",
+                    }),
+                    timeout: None,
+                    retry: None,
+                    auth: None,
+                };
+                let err = tool.execute(&config, &ctx).await.unwrap_err();
+                let text = err.to_string();
+                assert!(matches!(err, ToolError::Configuration(_)), "{text}");
+                assert!(
+                    text.contains("only supported for source: pubsub"),
+                    "{source}/{op}: {text}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_operation_lists_every_operation() {
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        let config = ToolConfig {
+            kind: "subscription".to_string(),
+            config: serde_json::json!({ "source": "pubsub", "operation": "subscribe" }),
+            timeout: None,
+            retry: None,
+            auth: None,
+        };
+        let text = tool.execute(&config, &ctx).await.unwrap_err().to_string();
+        assert!(
+            text.contains("Supported: poll, ack, nack, term, extend, publish"),
+            "{text}"
+        );
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn pubsub_poll_accepts_short_subscription_with_project() {
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        let cfg = cfg_from(serde_json::json!({
+            "source": "pubsub", "subscription": "s", "project": "p",
+            "endpoint": "localhost:8085",
+        }));
+        assert!(tool.build_source(&cfg, &ctx).is_ok());
+        let cfg = cfg_from(serde_json::json!({
+            "source": "pubsub", "subscription": "s", "endpoint": "localhost:8085",
+        }));
+        let e = tool.build_source(&cfg, &ctx).err().unwrap().to_string();
+        assert!(e.contains("requires 'project'"), "{e}");
+    }
+
+    // --- Pub/Sub publish / extend: local mock HTTP server ---
+
+    #[cfg(feature = "pubsub")]
+    async fn received(server: &wiremock::MockServer) -> Vec<wiremock::Request> {
+        server.received_requests().await.unwrap_or_default()
+    }
+
+    #[cfg(feature = "pubsub")]
+    fn body_json(req: &wiremock::Request) -> serde_json::Value {
+        serde_json::from_slice(&req.body).unwrap()
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn mock_publish_single_string_with_attributes_and_ordering_key() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/topics/t:publish"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "messageIds": ["m1"] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = SubscriptionTool::new();
+        let out = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "publish",
+                    "endpoint": server.uri(), "topic": "projects/p/topics/t",
+                    "data": "hello", "attributes": { "kind": "greeting" },
+                    "ordering_key": "order-1",
+                })),
+                &ExecutionContext::default(),
+            )
+            .await
+            .unwrap();
+        let data = out.data.unwrap();
+        assert_eq!(data["status"], "success");
+        assert_eq!(data["operation"], "publish");
+        assert_eq!(data["source"], "pubsub");
+        assert_eq!(data["topic"], "projects/p/topics/t");
+        assert_eq!(data["message_id"], "m1");
+        assert_eq!(data["message_ids"], serde_json::json!(["m1"]));
+        assert_eq!(data["published_count"], 1);
+
+        let reqs = received(&server).await;
+        assert_eq!(reqs.len(), 1);
+        // Emulator (http://) endpoint, no token configured → no auth header.
+        assert!(reqs[0].headers.get("authorization").is_none());
+        assert_eq!(
+            body_json(&reqs[0]),
+            serde_json::json!({ "messages": [{
+                "data": b64("hello"),
+                "attributes": { "kind": "greeting" },
+                "orderingKey": "order-1",
+            }] })
+        );
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn mock_publish_json_payload_short_topic_with_bearer_token() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/proj-1/topics/events:publish"))
+            .and(header("authorization", "Bearer tok-secret-123"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "messageIds": ["42"] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tool = SubscriptionTool::new();
+        let mut ctx = ExecutionContext::default();
+        ctx.set_secret("pubsub_cred", r#"{"token":"tok-secret-123"}"#);
+        let out = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "publish", "auth": "pubsub_cred",
+                    "endpoint": server.uri(), "project": "proj-1", "topic": "events",
+                    "data": { "order": 7, "ok": true },
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let data = out.data.unwrap();
+        assert_eq!(data["topic"], "projects/proj-1/topics/events");
+        assert_eq!(data["message_id"], "42");
+        let reqs = received(&server).await;
+        let sent = body_json(&reqs[0]);
+        let encoded = sent["messages"][0]["data"].as_str().unwrap();
+        use base64::Engine;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&decoded).unwrap(),
+            serde_json::json!({ "order": 7, "ok": true })
+        );
+        // Compact JSON, no whitespace.
+        assert!(!String::from_utf8(decoded).unwrap().contains(' '));
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn mock_publish_batch() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/topics/t:publish"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "messageIds": ["a", "b", "c"] })),
+            )
+            .mount(&server)
+            .await;
+
+        let tool = SubscriptionTool::new();
+        let out = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "publish",
+                    "endpoint": server.uri(), "topic": "projects/p/topics/t",
+                    "messages": [
+                        { "data": "one", "ordering_key": "k" },
+                        { "data": { "n": 2 }, "attributes": { "x": "y" } },
+                        { "data": b64("three"), "data_encoding": "base64" },
+                    ],
+                })),
+                &ExecutionContext::default(),
+            )
+            .await
+            .unwrap();
+        let data = out.data.unwrap();
+        assert_eq!(data["published_count"], 3);
+        assert_eq!(data["message_ids"], serde_json::json!(["a", "b", "c"]));
+        assert_eq!(data["message_id"], "a");
+        let sent = body_json(&received(&server).await[0]);
+        assert_eq!(
+            sent,
+            serde_json::json!({ "messages": [
+                { "data": b64("one"), "orderingKey": "k" },
+                { "data": b64(r#"{"n":2}"#), "attributes": { "x": "y" } },
+                { "data": b64("three") },
+            ] })
+        );
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn mock_publish_http_errors_do_not_leak_token_or_url_query() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for status in [403u16, 503] {
+            let server = MockServer::start().await;
+            // A hostile/echoing server reflects the auth header and a URL
+            // with a secret query string back in the error body.
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(format!(
+                    "denied: Authorization: Bearer tok-secret-123 for {}/v1/x?key=query-secret",
+                    server.uri()
+                )))
+                .mount(&server)
+                .await;
+            let tool = SubscriptionTool::new();
+            let mut ctx = ExecutionContext::default();
+            ctx.set_secret("pubsub_cred", r#"{"access_token":"tok-secret-123"}"#);
+            let err = tool
+                .execute(
+                    &tool_config(serde_json::json!({
+                        "source": "pubsub", "operation": "publish", "auth": "pubsub_cred",
+                        "endpoint": server.uri(), "topic": "projects/p/topics/t", "data": "x",
+                    })),
+                    &ctx,
+                )
+                .await
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(matches!(err, ToolError::ExecutionFailed(_)), "{text}");
+            assert!(text.contains(&format!("publish HTTP {}", status)), "{text}");
+            assert!(!text.contains("tok-secret-123"), "token leaked: {text}");
+            assert!(!text.contains("query-secret"), "URL query leaked: {text}");
+        }
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn mock_publish_connect_error_is_redacted() {
+        // Bind then drop a listener so the port is (very likely) closed.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let tool = SubscriptionTool::new();
+        let mut ctx = ExecutionContext::default();
+        ctx.set_secret("pubsub_cred", r#"{"token":"tok-secret-123"}"#);
+        let err = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "publish", "auth": "pubsub_cred",
+                    "endpoint": format!("http://user:pw-secret@127.0.0.1:{port}"),
+                    "topic": "projects/p/topics/t", "data": "x", "timeout_ms": 500,
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("publish failed"), "{text}");
+        assert!(!text.contains("tok-secret-123"), "{text}");
+        assert!(!text.contains("pw-secret"), "{text}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn mock_extend_with_ack_ids_and_ack_id() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/subscriptions/s:modifyAckDeadline"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        // Full path + ack_ids, via the `modify_ack_deadline` alias.
+        let out = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "modify_ack_deadline",
+                    "endpoint": server.uri(), "subscription": "projects/p/subscriptions/s",
+                    "ack_ids": ["a1", "a2"], "ack_deadline_seconds": 120,
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let data = out.data.unwrap();
+        assert_eq!(data["status"], "success");
+        assert_eq!(data["operation"], "extend");
+        assert_eq!(data["source"], "pubsub");
+        assert_eq!(data["subscription"], "projects/p/subscriptions/s");
+        assert_eq!(data["requested"], 2);
+        assert_eq!(data["extended"], 2);
+        assert_eq!(data["disposed"], 2);
+        assert_eq!(data["ack_deadline_seconds"], 120);
+
+        // Short path + single ack_id, via the `lease_extend` alias.
+        let out = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "lease_extend",
+                    "endpoint": server.uri(), "subscription": "s", "project": "p",
+                    "ack_id": "only", "ack_deadline_seconds": 0,
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.data.unwrap()["extended"], 1);
+
+        let reqs = received(&server).await;
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            body_json(&reqs[0]),
+            serde_json::json!({ "ackIds": ["a1", "a2"], "ackDeadlineSeconds": 120 })
+        );
+        assert_eq!(
+            body_json(&reqs[1]),
+            serde_json::json!({ "ackIds": ["only"], "ackDeadlineSeconds": 0 })
+        );
+        assert!(reqs
+            .iter()
+            .all(|r| r.headers.get("authorization").is_none()));
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn mock_extend_http_error_is_redacted() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("bad ack id; token tok-secret-123 ?sig=query-secret"),
+            )
+            .mount(&server)
+            .await;
+        let tool = SubscriptionTool::new();
+        let mut ctx = ExecutionContext::default();
+        ctx.set_secret("pubsub_cred", r#"{"token":"tok-secret-123"}"#);
+        let err = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "extend", "auth": "pubsub_cred",
+                    "endpoint": server.uri(), "subscription": "projects/p/subscriptions/s",
+                    "ack_ids": ["a1"], "ack_deadline_seconds": 30,
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("modifyAckDeadline HTTP 400"), "{text}");
+        assert!(!text.contains("tok-secret-123"), "{text}");
+        assert!(!text.contains("query-secret"), "{text}");
+        let reqs = received(&server).await;
+        assert_eq!(
+            reqs[0].headers.get("authorization").unwrap(),
+            "Bearer tok-secret-123"
+        );
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn mock_publish_validation_happens_before_any_request() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let tool = SubscriptionTool::new();
+        let err = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "publish",
+                    "endpoint": server.uri(), "topic": "projects/p/topics/t",
+                    "data": "x", "attributes": { "n": 1 },
+                })),
+                &ExecutionContext::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Configuration(_)));
+        assert!(received(&server).await.is_empty());
+    }
+
     // --- Integration tests (gated behind env vars) ---
 
     /// Live NATS JetStream bounded-drain proof.  Set
@@ -1495,5 +2185,150 @@ mod tests {
         let msg = &data["messages"][0];
         assert_eq!(msg["data"]["hello"], "world");
         assert_eq!(msg["headers"]["x-kind"], "greeting");
+    }
+
+    /// Live Pub/Sub emulator proof of `publish` → `poll` (defer) → `extend`
+    /// → `ack`.  Same env gate as `pubsub_emulator_bounded_drain`
+    /// (`PUBSUB_EMULATOR_HOST=localhost:8085`); skips cleanly when unset.
+    /// Only the topic/subscription setup uses raw REST; every message step
+    /// goes through the tool.
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn pubsub_emulator_publish_extend_ack() {
+        let host = match std::env::var("PUBSUB_EMULATOR_HOST") {
+            Ok(h) if !h.is_empty() => h,
+            _ => return, // skip when no emulator available
+        };
+        let base = if host.starts_with("http") {
+            host.clone()
+        } else {
+            format!("http://{}", host)
+        };
+        let client = reqwest::Client::new();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let project = "noetl-test";
+        let topic_short = format!("pub_{}", suffix);
+        let topic = format!("projects/{}/topics/{}", project, topic_short);
+        let subscription = format!("projects/{}/subscriptions/pub_{}", project, suffix);
+
+        let r = client
+            .put(format!("{}/v1/{}", base, topic))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("create topic");
+        assert!(r.status().is_success(), "create topic: {}", r.status());
+        let r = client
+            .put(format!("{}/v1/{}", base, subscription))
+            .json(&serde_json::json!({ "topic": topic, "ackDeadlineSeconds": 10 }))
+            .send()
+            .await
+            .expect("create subscription");
+        assert!(
+            r.status().is_success(),
+            "create subscription: {}",
+            r.status()
+        );
+
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+
+        // 1. publish (short topic + project, batch of two).
+        let published = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "publish", "endpoint": base,
+                    "project": project, "topic": topic_short,
+                    "messages": [
+                        { "data": { "hello": "world" }, "attributes": { "x-kind": "greeting" } },
+                        { "data": "plain text" },
+                    ],
+                })),
+                &ctx,
+            )
+            .await
+            .expect("publish");
+        let p = published.data.unwrap();
+        assert_eq!(p["operation"], "publish");
+        assert_eq!(p["topic"], topic);
+        assert_eq!(p["published_count"], 2);
+        assert_eq!(p["message_ids"].as_array().unwrap().len(), 2);
+
+        // 2. poll with ack: defer — handles surfaced, nothing acked.
+        let poll = tool_config(serde_json::json!({
+            "source": "pubsub", "operation": "poll", "endpoint": base,
+            "subscription": subscription, "batch": 10, "timeout_ms": 3000, "ack": "defer",
+        }));
+        let mut data = serde_json::Value::Null;
+        let mut got: Vec<serde_json::Value> = Vec::new();
+        for _ in 0..5 {
+            data = tool.execute(&poll, &ctx).await.expect("poll").data.unwrap();
+            got.extend(data["messages"].as_array().cloned().unwrap_or_default());
+            if got.len() >= 2 {
+                break;
+            }
+        }
+        assert_eq!(data["acked"], false);
+        assert_eq!(got.len(), 2, "both published messages delivered: {data}");
+        assert!(got
+            .iter()
+            .any(|m| m["data"]["hello"] == "world" && m["headers"]["x-kind"] == "greeting"));
+        assert!(got.iter().any(|m| m["data"] == "plain text"));
+        let ack_ids: Vec<String> = got
+            .iter()
+            .map(|m| m["ack_id"].as_str().expect("ack_id").to_string())
+            .collect();
+
+        // 3. extend the lease.
+        let extended = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "extend", "endpoint": base,
+                    "subscription": subscription, "ack_ids": ack_ids,
+                    "ack_deadline_seconds": 30,
+                })),
+                &ctx,
+            )
+            .await
+            .expect("extend");
+        let e = extended.data.unwrap();
+        assert_eq!(e["operation"], "extend");
+        assert_eq!(e["extended"], 2);
+        assert_eq!(e["ack_deadline_seconds"], 30);
+
+        // 4. ack.
+        let acked = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "ack", "endpoint": base,
+                    "subscription": subscription, "ack_ids": ack_ids,
+                })),
+                &ctx,
+            )
+            .await
+            .expect("ack");
+        let a = acked.data.unwrap();
+        assert_eq!(a["operation"], "ack");
+        assert_eq!(a["disposed"], 2);
+
+        // Nothing left to deliver.
+        let after = tool
+            .execute(
+                &tool_config(serde_json::json!({
+                    "source": "pubsub", "operation": "poll", "endpoint": base,
+                    "subscription": subscription, "batch": 10, "timeout_ms": 1000,
+                    "ack": "on_success",
+                })),
+                &ctx,
+            )
+            .await
+            .expect("post-ack poll");
+        assert_eq!(after.data.unwrap()["count"], 0);
+
+        let _ = client
+            .delete(format!("{}/v1/{}", base, subscription))
+            .send()
+            .await;
+        let _ = client.delete(format!("{}/v1/{}", base, topic)).send().await;
     }
 }

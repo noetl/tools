@@ -300,7 +300,8 @@ pub fn resolve_resource(
     project: Option<&str>,
 ) -> Result<String, ToolError> {
     let value = value.trim();
-    let bad_segment = |s: &str| s.is_empty() || s.contains('/') || s.chars().any(char::is_whitespace);
+    let bad_segment =
+        |s: &str| s.is_empty() || s.contains('/') || s.chars().any(char::is_whitespace);
     if value.is_empty() {
         return Err(ToolError::Configuration(format!(
             "subscription[pubsub] '{}' must not be empty",
@@ -330,13 +331,16 @@ pub fn resolve_resource(
             field, kind, value
         )));
     }
-    let project = project.map(str::trim).filter(|p| !p.is_empty()).ok_or_else(|| {
-        ToolError::Configuration(format!(
-            "subscription[pubsub] short '{}' name '{}' requires 'project' \
+    let project = project
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| {
+            ToolError::Configuration(format!(
+                "subscription[pubsub] short '{}' name '{}' requires 'project' \
              (or pass the full 'projects/<project>/{}/<name>' path)",
-            field, value, kind
-        ))
-    })?;
+                field, value, kind
+            ))
+        })?;
     if bad_segment(project) {
         return Err(ToolError::Configuration(format!(
             "subscription[pubsub] 'project' must not contain '/' or whitespace, got '{}'",
