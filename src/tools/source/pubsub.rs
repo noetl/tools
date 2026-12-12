@@ -13,13 +13,13 @@
 //! ### Emulator
 //!
 //! Set `endpoint` (or the `PUBSUB_EMULATOR_HOST` env var) to a plaintext
-//! emulator base URL to run without GCP credentials — the backend skips the
-//! `Authorization` header when pointed at an emulator endpoint.  This is the
-//! path the unit/integration tests drive.
+//! emulator base URL to run without GCP credentials — the backend never
+//! sends an `Authorization` header to an emulator endpoint, even when a
+//! token is configured.  This is the path the unit/integration tests drive.
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::auth::GcpAuth;
 use crate::error::ToolError;
@@ -43,59 +43,101 @@ enum PubSubAuth {
     Emulator,
 }
 
-/// A bounded Google Pub/Sub pull drain.
-pub struct PubSubSource {
-    /// Full subscription resource: `projects/<p>/subscriptions/<s>`.
-    subscription: String,
+/// Maximum messages in one `topics:publish` request (Pub/Sub API limit).
+pub const PUBLISH_BATCH_MAX: usize = 1000;
+/// Maximum encoded size of one `topics:publish` request (Pub/Sub: 10 MB).
+pub const PUBLISH_REQUEST_MAX_BYTES: usize = 10_000_000;
+/// Maximum attributes on one message.
+pub const ATTRIBUTES_MAX: usize = 100;
+/// Maximum attribute key size in bytes.
+pub const ATTRIBUTE_KEY_MAX_BYTES: usize = 256;
+/// Maximum attribute value size in bytes.
+pub const ATTRIBUTE_VALUE_MAX_BYTES: usize = 1024;
+/// Maximum ordering key size in bytes (Pub/Sub: 1 KB).
+pub const ORDERING_KEY_MAX_BYTES: usize = 1024;
+/// Maximum encoded size of one `acknowledge` / `modifyAckDeadline` request
+/// (Pub/Sub: 512 KB).
+pub const ACK_REQUEST_MAX_BYTES: usize = 512 * 1024;
+/// Maximum bytes of a non-2xx response body read to summarize it.
+const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+
+/// Longest accepted server-assigned message id (real ids are short).
+const MESSAGE_ID_MAX_BYTES: usize = 1024;
+
+/// Cap on a 2xx `topics:publish` response body: room for
+/// `PUBLISH_BATCH_MAX` ids of [`MESSAGE_ID_MAX_BYTES`] plus JSON overhead.
+const PUBLISH_RESPONSE_MAX_BYTES: usize =
+    PUBLISH_BATCH_MAX * (MESSAGE_ID_MAX_BYTES + 8) + 64 * 1024;
+/// Maximum `ackDeadlineSeconds` accepted by `modifyAckDeadline`.
+pub const ACK_DEADLINE_MAX_SECS: i64 = 600;
+/// Budget added after the pull for the in-drain `acknowledge`: the pull (and
+/// credential lookup) is bounded by `timeout_ms + 500` ms and the whole poll
+/// by that plus `ACK_RESERVE`, so the acknowledge always gets at least this
+/// much.
+const ACK_RESERVE: Duration = Duration::from_millis(500);
+/// Maximum `nack_delay_ms` (Pub/Sub's 600 s ack-deadline ceiling).
+pub const NACK_DELAY_MAX_MS: u64 = 600_000;
+/// Client deadline for the out-of-band `ack` / `nack` / `term` calls, so a
+/// stalled connection cannot hold the worker slot forever.
+const DISPOSE_TIMEOUT_SECS: u64 = 10;
+
+/// Shared Pub/Sub REST plumbing: endpoint resolution (real API / emulator /
+/// `PUBSUB_EMULATOR_HOST`), auth (ADC / bearer token / emulator no-auth),
+/// one `reqwest` client, and redacted error mapping.
+///
+/// Every Pub/Sub HTTP call — `pull`, `acknowledge`, `modifyAckDeadline`,
+/// `publish` — goes through [`PubSubClient::post`] so a token or a full URL
+/// can never reach an error message by a path that forgot to redact.
+pub struct PubSubClient {
     /// API base URL (real or emulator), no trailing slash.
     endpoint: String,
     auth: PubSubAuth,
     client: reqwest::Client,
 }
 
-impl PubSubSource {
-    /// Build a Pub/Sub source.
+impl PubSubClient {
+    /// Resolve endpoint + auth.
     ///
-    /// `subscription` is the full resource path.  `endpoint` overrides the
-    /// API base (emulator); `bearer_token`, when present, is used verbatim
-    /// instead of ADC.  When the endpoint is a plaintext emulator and no
-    /// token is supplied, auth is skipped.
+    /// `endpoint` overrides the API base (emulator); an explicit blank
+    /// `endpoint` is rejected.  When `endpoint` is absent the
+    /// `PUBSUB_EMULATOR_HOST` env var is honored, otherwise the real API.
+    /// `bearer_token`, when present, is used verbatim instead of ADC.
+    /// Emulator mode (a plaintext `http://` endpoint, including a bare
+    /// `PUBSUB_EMULATOR_HOST` host:port) takes precedence: no
+    /// `Authorization` header is ever sent there, even with a token.  An
+    /// endpoint carrying userinfo, a query or a fragment is rejected.
     pub(crate) fn new(
-        subscription: String,
         endpoint: Option<String>,
         bearer_token: Option<String>,
     ) -> Result<Self, ToolError> {
         // Resolve the emulator host from explicit config or the standard env
         // var the Google SDKs honor.
-        let emulator_host = endpoint
-            .clone()
-            .or_else(|| std::env::var("PUBSUB_EMULATOR_HOST").ok());
-
-        let (endpoint, is_emulator) = match emulator_host {
-            Some(host) if !host.is_empty() => {
-                let base = if host.starts_with("http://") || host.starts_with("https://") {
-                    host
-                } else {
-                    format!("http://{}", host)
-                };
-                let is_emu = base.starts_with("http://");
-                (base.trim_end_matches('/').to_string(), is_emu)
-            }
-            _ => ("https://pubsub.googleapis.com".to_string(), false),
+        // An explicit but blank `endpoint` (for example an empty templated
+        // value) is a configuration error: it must never fall through to
+        // production or to `PUBSUB_EMULATOR_HOST`.  Only an absent endpoint
+        // uses the env var (a blank env var means production).
+        let emulator_host = match endpoint {
+            Some(e) if e.trim().is_empty() => return Err(bad_endpoint()),
+            Some(e) => Some(e),
+            None => std::env::var("PUBSUB_EMULATOR_HOST").ok(),
         };
 
-        let auth = if let Some(token) = bearer_token {
-            PubSubAuth::Token(token)
-        } else if is_emulator {
-            PubSubAuth::Emulator
-        } else {
-            PubSubAuth::Adc(GcpAuth::new())
+        let (endpoint, is_emulator, host) = match emulator_host {
+            Some(host) if !host.trim().is_empty() => {
+                let base = normalize_endpoint(host.trim())?;
+                let (host, is_emu) = check_endpoint(&base)?;
+                (base.trim_end_matches('/').to_string(), is_emu, host)
+            }
+            _ => (
+                "https://pubsub.googleapis.com".to_string(),
+                false,
+                "pubsub.googleapis.com".to_string(),
+            ),
         };
 
         Ok(Self {
-            subscription,
             endpoint,
-            auth,
+            auth: select_auth(is_emulator, bearer_token, &host)?,
             client: reqwest::Client::new(),
         })
     }
@@ -106,10 +148,792 @@ impl PubSubSource {
             PubSubAuth::Emulator => Ok(None),
             PubSubAuth::Token(t) => Ok(Some(format!("Bearer {}", t))),
             PubSubAuth::Adc(gcp) => {
-                let token = gcp.get_token(&[PUBSUB_SCOPE]).await?;
+                // Never forward the provider error text: it can carry the
+                // credential's token URI or token-endpoint response
+                // content.  Only a fixed category is reported.
+                let token = gcp
+                    .get_token(&[PUBSUB_SCOPE])
+                    .await
+                    .map_err(|_| adc_error())?;
                 Ok(Some(format!("Bearer {}", token)))
             }
         }
+    }
+
+    /// `{endpoint}/v1/{resource}:{verb}`.
+    fn url(&self, resource: &str, verb: &str) -> String {
+        format!("{}/v1/{}:{}", self.endpoint, resource, verb)
+    }
+
+    /// Build a POST with the JSON body, optional timeout and auth header.
+    fn request(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        timeout: Option<Duration>,
+        bearer: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut req = self.client.post(url).json(body);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        if let Some(auth) = bearer {
+            req = req.header("Authorization", auth);
+        }
+        req
+    }
+
+    /// Turn a non-2xx response into a redacted error.
+    ///
+    /// The body is server-controlled text and is never echoed raw: see
+    /// [`error_detail`].
+    async fn http_error(&self, verb: &str, mut resp: reqwest::Response) -> ToolError {
+        let status = resp.status();
+        // Read at most a bounded prefix; a truncated body is length-only.
+        let mut body: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let room = ERROR_BODY_MAX_BYTES - body.len();
+            if chunk.len() > room {
+                body.extend_from_slice(&chunk[..room]);
+                truncated = true;
+                break;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let detail = if truncated {
+            format!("<error body over {} bytes>", ERROR_BODY_MAX_BYTES)
+        } else {
+            error_detail(&body)
+        };
+        // A `publish` answered with 5xx, 408 or 499 may still have been
+        // committed; other 4xx statuses are definitive rejections.
+        let code = status.as_u16();
+        let hint = if verb == "publish" && (status.is_server_error() || code == 408 || code == 499)
+        {
+            PUBLISH_AMBIGUOUS_HINT
+        } else {
+            ""
+        };
+        publish_error(
+            !hint.is_empty(),
+            format!(
+                "subscription[pubsub] {} HTTP {}: {}{}",
+                verb, status, detail, hint
+            ),
+        )
+    }
+
+    /// POST `body` to `{resource}:{verb}` and decode the JSON response
+    /// (an empty 2xx body decodes to `{}`).
+    ///
+    /// `timeout` is one deadline over credential acquisition (ADC), the
+    /// request and the response body.  A timed-out `publish` may still have
+    /// been accepted by the server.
+    async fn post(
+        &self,
+        resource: &str,
+        verb: &str,
+        body: &serde_json::Value,
+        timeout: Option<Duration>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        self.post_until(resource, verb, body, deadline, None).await
+    }
+
+    /// [`Self::post`] against an absolute `deadline`.  `bearer` is an
+    /// already-resolved `Authorization` header (`Some`), or `None` to
+    /// resolve it now (inside the deadline).
+    async fn post_until(
+        &self,
+        resource: &str,
+        verb: &str,
+        body: &serde_json::Value,
+        deadline: Option<Instant>,
+        bearer: Option<Option<&str>>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let Some(deadline) = deadline else {
+            return self.post_inner(resource, verb, body, None, bearer).await;
+        };
+        let budget = deadline.saturating_duration_since(Instant::now());
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.post_inner(resource, verb, body, Some((deadline, budget)), bearer),
+        )
+        .await
+        .unwrap_or_else(|_| Err(timeout_error(verb, budget)))
+    }
+
+    async fn post_inner(
+        &self,
+        resource: &str,
+        verb: &str,
+        body: &serde_json::Value,
+        deadline: Option<(Instant, Duration)>,
+        bearer: Option<Option<&str>>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let resolved;
+        let bearer = match bearer {
+            Some(b) => b,
+            None => {
+                resolved = self.bearer().await?;
+                resolved.as_deref()
+            }
+        };
+        let url = self.url(resource, verb);
+        let remaining = deadline.map(|(d, _)| d.saturating_duration_since(Instant::now()));
+        // A reqwest timeout can win the race with the outer deadline; report
+        // it the same way (keeping the may-have-been-published hint).
+        // Once a `publish` request has been attempted, any transport or
+        // decode failure leaves the outcome unknown.
+        let hint = if verb == "publish" {
+            PUBLISH_AMBIGUOUS_HINT
+        } else {
+            ""
+        };
+        let transport = |what: &str, e: reqwest::Error| match deadline {
+            Some((_, budget)) if e.is_timeout() => timeout_error(verb, budget),
+            _ => {
+                // A connect error (refused, DNS, TLS handshake) never
+                // reached the server: nothing can have been published.
+                let hint = if e.is_connect() { "" } else { hint };
+                publish_error(
+                    !hint.is_empty(),
+                    format!(
+                        "subscription[pubsub] {} {}: {}{}",
+                        verb,
+                        what,
+                        redact::reqwest_error_without_url(e),
+                        hint
+                    ),
+                )
+            }
+        };
+        let resp = self
+            .request(&url, body, remaining, bearer)
+            .send()
+            .await
+            .map_err(|e| transport("failed", e))?;
+        if !resp.status().is_success() {
+            return Err(self.http_error(verb, resp).await);
+        }
+        // Only `publish` returns data we use; any 2xx `acknowledge` /
+        // `modifyAckDeadline` is a success, whatever (or no) body it has.
+        if verb != "publish" {
+            return Ok(serde_json::json!({}));
+        }
+        // Read the server-controlled body incrementally, within a fixed cap.
+        let mut resp = resp;
+        let mut text: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| transport("decode", e))? {
+            if chunk.len() > PUBLISH_RESPONSE_MAX_BYTES - text.len() {
+                return Err(ToolError::AmbiguousSideEffect(format!(
+                    "subscription[pubsub] {} decode: response body over {} bytes{}",
+                    verb, PUBLISH_RESPONSE_MAX_BYTES, hint
+                )));
+            }
+            text.extend_from_slice(&chunk);
+        }
+        if text.trim_ascii().is_empty() {
+            return Ok(serde_json::json!({}));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&text).map_err(|e| {
+            ToolError::AmbiguousSideEffect(format!(
+                "subscription[pubsub] {} decode: invalid JSON response ({} error at line {} \
+                 column {}){}",
+                verb,
+                match e.classify() {
+                    serde_json::error::Category::Io => "io",
+                    serde_json::error::Category::Syntax => "syntax",
+                    serde_json::error::Category::Data => "data",
+                    serde_json::error::Category::Eof => "eof",
+                },
+                e.line(),
+                e.column(),
+                hint
+            ))
+        })?;
+        // A returned id must never reflect the credential we sent.
+        if let Some(i) = reflected_token_index(&value, bearer) {
+            return Err(ToolError::AmbiguousSideEffect(format!(
+                "subscription[pubsub] publish response messageIds[{}] is not a \
+                 plausible message id (not echoed){}",
+                i, hint
+            )));
+        }
+        Ok(value)
+    }
+
+    /// `topics:publish` — publish already-encoded REST messages
+    /// (`{data?, attributes?, orderingKey?}`, `data` base64) to `topic`
+    /// (full `projects/<p>/topics/<t>` path).  Returns the server-assigned
+    /// message ids, in request order.
+    pub(crate) async fn publish(
+        &self,
+        topic: &str,
+        messages: &[serde_json::Value],
+        timeout: Option<Duration>,
+    ) -> Result<Vec<String>, ToolError> {
+        if messages.is_empty() {
+            return Err(ToolError::Configuration(
+                "subscription[pubsub] publish requires at least one message".into(),
+            ));
+        }
+        if messages.len() > PUBLISH_BATCH_MAX {
+            return Err(ToolError::Configuration(format!(
+                "subscription[pubsub] publish batch of {} exceeds the Pub/Sub limit of {}",
+                messages.len(),
+                PUBLISH_BATCH_MAX
+            )));
+        }
+        let body = serde_json::json!({ "messages": messages });
+        check_publish_size(&body)?;
+        let resp = self.post(topic, "publish", &body, timeout).await?;
+        parse_message_ids(&resp, messages.len())
+    }
+
+    /// `subscriptions:modifyAckDeadline` — set the lease of `ack_ids` on
+    /// `subscription` (full path) to `ack_deadline_seconds` from now
+    /// (`0` = release for immediate redelivery).
+    pub(crate) async fn modify_ack_deadline(
+        &self,
+        subscription: &str,
+        ack_ids: &[String],
+        ack_deadline_seconds: i64,
+        timeout: Option<Duration>,
+    ) -> Result<(), ToolError> {
+        if !(0..=ACK_DEADLINE_MAX_SECS).contains(&ack_deadline_seconds) {
+            return Err(ToolError::Configuration(format!(
+                "subscription[pubsub] ack_deadline_seconds must be within 0..={}",
+                ACK_DEADLINE_MAX_SECS
+            )));
+        }
+        if ack_ids.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::json!({
+            "ackIds": ack_ids,
+            "ackDeadlineSeconds": ack_deadline_seconds,
+        });
+        check_ack_request_size("modifyAckDeadline", &body)?;
+        self.post(subscription, "modifyAckDeadline", &body, timeout)
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Reject a `topics:publish` body whose JSON encoding exceeds
+/// [`PUBLISH_REQUEST_MAX_BYTES`].
+pub fn check_publish_size(body: &serde_json::Value) -> Result<(), ToolError> {
+    let len = serde_json::to_vec(body)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if len > PUBLISH_REQUEST_MAX_BYTES {
+        return Err(ToolError::Configuration(format!(
+            "subscription[pubsub] publish request is {} bytes encoded; the Pub/Sub limit is {}",
+            len, PUBLISH_REQUEST_MAX_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// Reject an `acknowledge` / `modifyAckDeadline` body whose JSON encoding
+/// exceeds [`ACK_REQUEST_MAX_BYTES`], before any I/O.
+pub fn check_ack_request_size(verb: &str, body: &serde_json::Value) -> Result<(), ToolError> {
+    let len = serde_json::to_vec(body)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if len > ACK_REQUEST_MAX_BYTES {
+        return Err(ToolError::Configuration(format!(
+            "subscription[pubsub] {} request is {} bytes encoded; the Pub/Sub limit is {}",
+            verb, len, ACK_REQUEST_MAX_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// Timeout error for `verb`; a `publish` may still have been accepted.
+fn timeout_error(verb: &str, budget: Duration) -> ToolError {
+    let publish = verb == "publish";
+    publish_error(
+        publish,
+        format!(
+            "subscription[pubsub] {} timed out after {} ms{}",
+            verb,
+            budget.as_millis(),
+            if publish { PUBLISH_AMBIGUOUS_HINT } else { "" }
+        ),
+    )
+}
+
+/// A failure whose outcome is unknown (`ambiguous`: a `publish` that may
+/// already have been committed) is a non-retryable
+/// [`ToolError::AmbiguousSideEffect`], so a step `retry:` block cannot
+/// republish; anything else stays a retryable `ExecutionFailed`.
+fn publish_error(ambiguous: bool, msg: String) -> ToolError {
+    if ambiguous {
+        ToolError::AmbiguousSideEffect(msg)
+    } else {
+        ToolError::ExecutionFailed(msg)
+    }
+}
+
+/// JSON type name of `v`, for errors that must not echo the value.
+fn json_type(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Validate a 2xx `topics:publish` response: `messageIds` must be an array
+/// with exactly one non-empty string per message, in request order.  Errors
+/// report only counts, the index and the JSON type, never an id value.
+fn parse_message_ids(resp: &serde_json::Value, expected: usize) -> Result<Vec<String>, ToolError> {
+    const HINT: &str = "(the messages may still have been published)";
+    let fail = |what: String| {
+        Err(ToolError::AmbiguousSideEffect(format!(
+            "subscription[pubsub] publish response {} {}",
+            what, HINT
+        )))
+    };
+    let arr = match resp.get("messageIds") {
+        Some(serde_json::Value::Array(a)) => a,
+        Some(other) => {
+            return fail(format!(
+                "messageIds is {}, expected array",
+                json_type(other)
+            ))
+        }
+        None => return fail("has no messageIds".into()),
+    };
+    if arr.len() != expected {
+        return fail(format!(
+            "returned {} message id(s) for {} message(s)",
+            arr.len(),
+            expected
+        ));
+    }
+    let mut ids = Vec::with_capacity(arr.len());
+    for (i, v) in arr.iter().enumerate() {
+        match v.as_str() {
+            Some("") => return fail(format!("messageIds[{}] is empty", i)),
+            Some(id) if !plausible_message_id(id) => {
+                return fail(format!(
+                    "messageIds[{}] is not a plausible message id (not echoed)",
+                    i
+                ))
+            }
+            Some(id) => ids.push(id.to_string()),
+            None => {
+                return fail(format!(
+                    "messageIds[{}] is {}, expected string",
+                    i,
+                    json_type(v)
+                ))
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Index of the first `messageIds` string that contains the bearer token
+/// (`bearer` is the `Authorization` header value that was sent).
+fn reflected_token_index(resp: &serde_json::Value, bearer: Option<&str>) -> Option<usize> {
+    let token = bearer.map(|b| b.strip_prefix("Bearer ").unwrap_or(b))?;
+    if token.is_empty() {
+        return None;
+    }
+    resp.get("messageIds")?
+        .as_array()?
+        .iter()
+        .position(|v| v.as_str().is_some_and(|id| id.contains(token)))
+}
+
+/// Whether a server-returned message id is plausible output.  Ids are
+/// opaque strings (normally short digit strings) and are not required to be
+/// numeric, but one that is long, URL-like, credential-shaped or contains
+/// whitespace / control characters is refused, so a hostile or broken
+/// endpoint cannot reflect a URL or token into tool output.
+fn plausible_message_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    id.len() <= MESSAGE_ID_MAX_BYTES
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !id.contains("://")
+        && !(id.contains('@') && id.contains(':'))
+        && reqwest::Url::parse(id).is_err()
+        && !lower.starts_with("ya29.")
+        && !lower.starts_with("bearer")
+        && !lower.starts_with("eyj") // JWT header
+}
+
+/// Largest server-returned `ackId` copied into output / acknowledge bodies.
+const ACK_ID_MAX_BYTES: usize = 4096;
+
+/// Whether a server-assigned poll id (`ackId` / `messageId`) is safe to put
+/// into tool output: bounded, no whitespace / control characters, not
+/// URL-shaped and not containing the bearer token that was sent.  Opaque
+/// ackId characters (`-_+/=:`) are allowed — the emulator uses
+/// `projects/p/subscriptions/s:1`.
+fn safe_server_id(id: &str, max: usize, bearer: Option<&str>) -> bool {
+    let token = bearer.map(|b| b.strip_prefix("Bearer ").unwrap_or(b));
+    id.len() <= max
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !id.contains("://")
+        && reqwest::Url::parse(id).is_err()
+        && token.is_none_or(|t| t.is_empty() || !id.contains(t))
+}
+
+/// Validate every string `ackId` / `message.messageId` in a pull response.
+/// Errors carry only the index, never a value.
+fn validate_pulled_ids(
+    received: &[serde_json::Value],
+    bearer: Option<&str>,
+) -> Result<(), ToolError> {
+    for (i, rm) in received.iter().enumerate() {
+        let bad = |what: &str| {
+            Err(ToolError::ExecutionFailed(format!(
+                "subscription[pubsub] pull response receivedMessages[{}] has an implausible \
+                 {} (not echoed); nothing was acknowledged",
+                i, what
+            )))
+        };
+        if let Some(a) = rm.get("ackId").and_then(|v| v.as_str()) {
+            if !safe_server_id(a, ACK_ID_MAX_BYTES, bearer) {
+                return bad("ackId");
+            }
+        }
+        if let Some(m) = rm
+            .get("message")
+            .and_then(|m| m.get("messageId"))
+            .and_then(|v| v.as_str())
+        {
+            if !(safe_server_id(m, MESSAGE_ID_MAX_BYTES, bearer) && plausible_message_id(m)) {
+                return bad("messageId");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pick the auth mode.  Emulator mode wins over a configured token, so a
+/// credential is never sent over a plaintext emulator connection.  Ambient
+/// ADC credentials are used only for a Google API host
+/// (`pubsub.googleapis.com` / `*.googleapis.com`); any other `https` endpoint
+/// needs an explicit token, so ADC can never be sent to a templated host.
+fn select_auth(
+    is_emulator: bool,
+    bearer_token: Option<String>,
+    host: &str,
+) -> Result<PubSubAuth, ToolError> {
+    if is_emulator {
+        Ok(PubSubAuth::Emulator)
+    } else if let Some(token) = bearer_token {
+        Ok(PubSubAuth::Token(token))
+    } else if is_google_api_host(host) {
+        Ok(PubSubAuth::Adc(GcpAuth::new()))
+    } else {
+        Err(ToolError::Configuration(
+            "subscription[pubsub] a custom https 'endpoint' that is not a Google API host \
+             (*.googleapis.com) requires an explicit auth token (configure 'auth'); \
+             Application Default Credentials are only sent to Google API hosts"
+                .into(),
+        ))
+    }
+}
+
+/// `pubsub.googleapis.com` or any `*.googleapis.com` host.
+fn is_google_api_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "googleapis.com" || host.ends_with(".googleapis.com")
+}
+
+/// Appended to a `publish` failure whose outcome is unknown.
+const PUBLISH_AMBIGUOUS_HINT: &str = " (the messages may still have been published)";
+
+/// Fixed, category-only error for an ADC credential failure.
+fn adc_error() -> ToolError {
+    ToolError::ExecutionFailed("subscription[pubsub] failed to obtain GCP credentials (ADC)".into())
+}
+
+fn bad_endpoint() -> ToolError {
+    ToolError::Configuration(
+        "subscription[pubsub] 'endpoint' is invalid: expected \
+         http(s)://host[:port][/path] (or host:port for an emulator) with no \
+         userinfo, query or fragment"
+            .into(),
+    )
+}
+
+/// Give an endpoint an explicit scheme.  A value with `://` must use
+/// `http` or `https` (any case; normalized to lower case); a scheme-less
+/// `host[:port]` is an emulator and gets `http://`.  Any other scheme is
+/// rejected (never re-read as a host named after the scheme).
+///
+/// Anything starting with an RFC 3986 scheme prefix
+/// (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`) counts as a scheme, even
+/// a malformed one such as `https:/host` or `ftp:host`, and must be exactly
+/// `http://` or `https://`.  The exception is `host:port` (the prefix is
+/// followed only by digits, then the end or `/`), which stays scheme-less,
+/// unless the prefix is `http` / `https` (`https:443` is rejected).
+fn normalize_endpoint(raw: &str) -> Result<String, ToolError> {
+    let Some((scheme, rest)) = scheme_prefix(raw) else {
+        return Ok(format!("http://{}", raw));
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if (scheme != "http" && scheme != "https") || !rest.starts_with("//") {
+        return Err(bad_endpoint());
+    }
+    Ok(format!("{}:{}", scheme, rest))
+}
+
+/// Split `raw` into `(scheme, rest-after-colon)` if it starts with an RFC
+/// 3986 scheme prefix that is not a `host:port`.
+fn scheme_prefix(raw: &str) -> Option<(&str, &str)> {
+    let colon = raw.find(':')?;
+    let (scheme, rest) = (&raw[..colon], &raw[colon + 1..]);
+    let mut chars = scheme.chars();
+    if !chars.next()?.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        return Some((scheme, rest)); // `https:443` is a (malformed) scheme
+    }
+    let port_end = rest.find('/').unwrap_or(rest.len());
+    let port = &rest[..port_end];
+    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+        return None; // `host:port[/path]`
+    }
+    Some((scheme, rest))
+}
+
+/// Reject an endpoint that is not a plain `http(s)://host[:port][/path]`:
+/// userinfo (which reqwest would turn into a Basic `Authorization` header),
+/// a query or a fragment.  The value itself is never echoed.  Returns the
+/// host and whether it is a plaintext (`http`, emulator) endpoint.
+fn check_endpoint(base: &str) -> Result<(String, bool), ToolError> {
+    let bad = bad_endpoint;
+    if base.contains(['@', '?', '#']) || base.chars().any(|c| c.is_whitespace()) {
+        return Err(bad());
+    }
+    let url = reqwest::Url::parse(base).map_err(|_| bad())?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.host_str().is_none_or(str::is_empty)
+    {
+        return Err(bad());
+    }
+    let is_emulator = match url.scheme() {
+        "http" => true,
+        "https" => false,
+        _ => return Err(bad()),
+    };
+    Ok((url.host_str().unwrap_or_default().to_string(), is_emulator))
+}
+
+/// Canonical `google.rpc.Code` names — the only `status` values ever reported.
+const GRPC_CODE_NAMES: [&str; 17] = [
+    "OK",
+    "CANCELLED",
+    "UNKNOWN",
+    "INVALID_ARGUMENT",
+    "DEADLINE_EXCEEDED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "OUT_OF_RANGE",
+    "UNIMPLEMENTED",
+    "INTERNAL",
+    "UNAVAILABLE",
+    "DATA_LOSS",
+    "UNAUTHENTICATED",
+];
+
+/// Summarize a non-2xx response body without echoing any server text.
+///
+/// Fail closed: a Google error envelope (`{"error":{"code","status",...}}`)
+/// contributes only its `status` when it is exactly one of the canonical
+/// `google.rpc.Code` names (emitted as our own static string, never the
+/// server's), and its numeric `code` when it is `0..=16`; `message` and
+/// `details` are never kept.  Anything else is reported by length only.
+fn error_detail(body: &[u8]) -> String {
+    let envelope = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").cloned())
+        .filter(|e| e.is_object());
+    let Some(err) = envelope else {
+        return format!("<non-JSON error body, {} bytes>", body.len());
+    };
+    let status = err
+        .get("status")
+        .and_then(|v| v.as_str())
+        .and_then(|s| GRPC_CODE_NAMES.iter().copied().find(|c| *c == s));
+    let code = err
+        .get("code")
+        .and_then(|v| v.as_u64())
+        .filter(|c| *c <= 16);
+    match (status, code) {
+        (Some(s), Some(c)) => format!("{} (code {})", s, c),
+        (Some(s), None) => s.to_string(),
+        (None, Some(c)) => format!("code {}", c),
+        (None, None) => "<unrecognized error status>".to_string(),
+    }
+}
+
+/// Minimum length of a topic / subscription id (Pub/Sub naming rules).
+const RESOURCE_ID_MIN_LEN: usize = 3;
+/// Maximum length of a topic / subscription id (Pub/Sub naming rules).
+const RESOURCE_ID_MAX_LEN: usize = 255;
+/// Generous upper bound for a project id (plain ids are at most 30 chars;
+/// domain-scoped `example.com:proj` ids are longer).
+const PROJECT_ID_MAX_LEN: usize = 128;
+
+/// Validate a topic / subscription id against Pub/Sub's naming rules: starts
+/// with an ASCII letter, 3 to 255 chars of `[A-Za-z0-9-_.~+]`, and not
+/// starting with `goog`.
+///
+/// This is stricter than Google on one point: `%` is rejected, so a name can
+/// never carry a percent-encoded sequence (`%2F`, `%3F`, ...) into the
+/// request path.  Together the rules make URL injection impossible: no `/`, `?`,
+/// `#`, `%`, `:`, `\`, whitespace, control characters or `.` / `..`
+/// segments can reach the `{endpoint}/v1/{resource}:{verb}` URL.
+fn check_resource_id(field: &str, kind: &str, id: &str) -> Result<(), ToolError> {
+    let first_ok = id.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    let chars_ok = id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+'));
+    if first_ok
+        && chars_ok
+        && (RESOURCE_ID_MIN_LEN..=RESOURCE_ID_MAX_LEN).contains(&id.len())
+        && !id.to_ascii_lowercase().starts_with("goog")
+    {
+        return Ok(());
+    }
+    Err(ToolError::Configuration(format!(
+        "subscription[pubsub] '{}' {} id is invalid: it must start with a letter, \
+         be {} to {} characters of [A-Za-z0-9-_.~+] ('%' is not accepted) and not start \
+         with 'goog' (or pass the full 'projects/<project>/{}/<name>' path)",
+        field,
+        kind.trim_end_matches('s'),
+        RESOURCE_ID_MIN_LEN,
+        RESOURCE_ID_MAX_LEN,
+        kind
+    )))
+}
+
+/// Validate a project id: starts with a lowercase letter or digit, then
+/// `[a-z0-9-.:]` (the `.` / `:` allow domain-scoped `example.com:proj`
+/// ids).  Rejects `.` / `..` and every URL-syntax character.
+///
+/// `origin` names where the value came from, for the error message.
+fn check_project_id(origin: &str, project: &str) -> Result<(), ToolError> {
+    let first_ok = project
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let chars_ok = project
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | ':'));
+    if first_ok && chars_ok && project.len() <= PROJECT_ID_MAX_LEN {
+        return Ok(());
+    }
+    Err(ToolError::Configuration(format!(
+        "subscription[pubsub] {} is invalid: a project id must start with a lowercase \
+         letter or digit and contain only [a-z0-9-.:] (at most {} characters)",
+        origin, PROJECT_ID_MAX_LEN
+    )))
+}
+
+/// Resolve a Pub/Sub resource name to its full path.
+///
+/// `kind` is the collection (`"topics"` / `"subscriptions"`).  `value` is
+/// either the full `projects/<p>/<kind>/<name>` path (used as is once its
+/// shape and segments are validated) or a short `<name>` combined with
+/// `project`.  Every segment is checked by [`check_project_id`] /
+/// [`check_resource_id`], so the result is safe to paste into a URL path.
+pub fn resolve_resource(
+    kind: &str,
+    field: &str,
+    value: &str,
+    project: Option<&str>,
+) -> Result<String, ToolError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(ToolError::Configuration(format!(
+            "subscription[pubsub] '{}' must not be empty",
+            field
+        )));
+    }
+    if value.starts_with("projects/") {
+        let parts: Vec<&str> = value.split('/').collect();
+        let ok = parts.len() == 4 && parts[0] == "projects" && parts[2] == kind;
+        if !ok {
+            return Err(ToolError::Configuration(format!(
+                "subscription[pubsub] '{}' must be 'projects/<project>/{}/<name>' or a short \
+                 name with 'project'",
+                field, kind
+            )));
+        }
+        check_project_id(&format!("project in '{}'", field), parts[1])?;
+        check_resource_id(field, kind, parts[3])?;
+        return Ok(value.to_string());
+    }
+    if value.contains('/') {
+        return Err(ToolError::Configuration(format!(
+            "subscription[pubsub] '{}' short name must not contain '/' \
+             (use the full 'projects/<project>/{}/<name>' path)",
+            field, kind
+        )));
+    }
+    check_resource_id(field, kind, value)?;
+    let project = project
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| {
+            ToolError::Configuration(format!(
+                "subscription[pubsub] short '{}' name requires 'project' \
+             (or pass the full 'projects/<project>/{}/<name>' path)",
+                field, kind
+            ))
+        })?;
+    check_project_id("'project'", project)?;
+    Ok(format!("projects/{}/{}/{}", project, kind, value))
+}
+
+/// A bounded Google Pub/Sub pull drain.
+pub struct PubSubSource {
+    /// Full subscription resource: `projects/<p>/subscriptions/<s>`.
+    subscription: String,
+    http: PubSubClient,
+}
+
+impl PubSubSource {
+    /// Build a Pub/Sub source.
+    ///
+    /// `subscription` is the full resource path.  `endpoint` overrides the
+    /// API base (emulator); `bearer_token`, when present, is used verbatim
+    /// instead of ADC.  When the endpoint is a plaintext emulator, auth is
+    /// skipped even if a token is supplied.
+    pub(crate) fn new(
+        subscription: String,
+        endpoint: Option<String>,
+        bearer_token: Option<String>,
+    ) -> Result<Self, ToolError> {
+        Ok(Self {
+            subscription,
+            http: PubSubClient::new(endpoint, bearer_token)?,
+        })
     }
 }
 
@@ -120,20 +944,33 @@ impl SourceClient for PubSubSource {
     }
 
     async fn poll(&self, opts: &PollOptions) -> Result<PollOutcome, ToolError> {
-        let bearer = self.bearer().await?;
-        let pull_url = format!("{}/v1/{}:pull", self.endpoint, self.subscription);
+        let http = &self.http;
+        // One absolute deadline bounds the whole poll: credential
+        // acquisition, the pull and the in-drain acknowledge.  The pull
+        // (with credential lookup) gets `timeout_ms + 500` ms — the buffer
+        // lets the server's own short wait return first, and keeps
+        // `timeout_ms: 0` a usable pull — and ACK_RESERVE is added on top for
+        // the acknowledge (whole poll: `timeout_ms + 1000` ms).
+        let pull_budget = Duration::from_millis(opts.timeout_ms.saturating_add(500));
+        let pull_deadline = Instant::now() + pull_budget;
+        let deadline = pull_deadline + ACK_RESERVE;
+        let bearer = tokio::time::timeout_at(pull_deadline.into(), http.bearer())
+            .await
+            .map_err(|_| {
+                ToolError::ExecutionFailed(
+                    "subscription[pubsub] pull timed out acquiring credentials".into(),
+                )
+            })??;
+        let pull_url = http.url(&self.subscription, "pull");
 
-        // Synchronous pull; the client deadline bounds the wait so the call
-        // never blocks past the worker-slot cap.  A small buffer over
-        // `timeout_ms` lets the server's own short wait return first.
-        let mut req = self
-            .client
-            .post(&pull_url)
-            .timeout(Duration::from_millis(opts.timeout_ms + 500))
-            .json(&serde_json::json!({ "maxMessages": opts.batch }));
-        if let Some(ref auth) = bearer {
-            req = req.header("Authorization", auth);
-        }
+        // Synchronous pull; the client deadline (`pull_deadline`, above)
+        // bounds the wait so the call never blocks past the worker-slot cap.
+        let req = http.request(
+            &pull_url,
+            &serde_json::json!({ "maxMessages": opts.batch }),
+            Some(pull_deadline.saturating_duration_since(Instant::now())),
+            bearer.as_deref(),
+        );
 
         let resp = match req.send().await {
             Ok(r) => r,
@@ -144,29 +981,25 @@ impl SourceClient for PubSubSource {
                     messages: Vec::new(),
                     acked: false,
                     ack_ids: Vec::new(),
+                    ack_error: None,
                 });
             }
             Err(e) => {
                 return Err(ToolError::ExecutionFailed(format!(
                     "subscription[pubsub] pull failed: {}",
-                    redact::reqwest_error(&e)
+                    redact::reqwest_error_without_url(e)
                 )));
             }
         };
 
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] pull HTTP {}: {}",
-                status, body
-            )));
+            return Err(http.http_error("pull", resp).await);
         }
 
         let body: serde_json::Value = resp.json().await.map_err(|e| {
             ToolError::ExecutionFailed(format!(
                 "subscription[pubsub] decode: {}",
-                redact::reqwest_error(&e)
+                redact::reqwest_error_without_url(e)
             ))
         })?;
 
@@ -175,6 +1008,10 @@ impl SourceClient for PubSubSource {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
+
+        // Server-assigned ids go into tool output and the acknowledge body:
+        // fail closed (nothing acked, no value echoed) on an implausible one.
+        validate_pulled_ids(&received, bearer.as_deref())?;
 
         let mut messages: Vec<PolledMessage> = Vec::with_capacity(received.len());
         let mut ack_ids: Vec<String> = Vec::with_capacity(received.len());
@@ -225,7 +1062,7 @@ impl SourceClient for PubSubSource {
                 headers: normalize_headers(header_entries),
                 attributes,
                 metadata: serde_json::json!({
-                    "messageId": msg.get("messageId").cloned().unwrap_or(serde_json::Value::Null),
+                    "messageId": msg.get("messageId").and_then(|v| v.as_str()).map_or(serde_json::Value::Null, |v| v.into()),
                     "publishTime": msg.get("publishTime").cloned().unwrap_or(serde_json::Value::Null),
                     "deliveryAttempt": rm.get("deliveryAttempt").cloned().unwrap_or(serde_json::Value::Null),
                     "ackId": ack_id,
@@ -239,31 +1076,33 @@ impl SourceClient for PubSubSource {
         }
 
         // Ack within the drain when requested and there's something to ack.
+        // A failed / timed-out acknowledge never discards the batch: the
+        // messages come back with `acked: false`, their `ack_ids` and a
+        // redacted `ack_error`, so the workflow can ack out of band or let
+        // them redeliver.
+        let mut ack_error = None;
         let acked = if opts.ack.should_ack() && !ack_ids.is_empty() {
-            let ack_url = format!("{}/v1/{}:acknowledge", self.endpoint, self.subscription);
-            let mut areq = self
-                .client
-                .post(&ack_url)
-                .timeout(Duration::from_millis(opts.timeout_ms + 500))
-                .json(&serde_json::json!({ "ackIds": ack_ids }));
-            if let Some(ref auth) = bearer {
-                areq = areq.header("Authorization", auth);
+            let body = serde_json::json!({ "ackIds": ack_ids });
+            let res = match check_ack_request_size("acknowledge", &body) {
+                Ok(()) => {
+                    http.post_until(
+                        &self.subscription,
+                        "acknowledge",
+                        &body,
+                        Some(deadline),
+                        Some(bearer.as_deref()),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(_) => true,
+                Err(e) => {
+                    ack_error = Some(e.to_string());
+                    false
+                }
             }
-            let aresp = areq.send().await.map_err(|e| {
-                ToolError::ExecutionFailed(format!(
-                    "subscription[pubsub] acknowledge failed: {}",
-                    redact::reqwest_error(&e)
-                ))
-            })?;
-            if !aresp.status().is_success() {
-                let status = aresp.status();
-                let body = aresp.text().await.unwrap_or_default();
-                return Err(ToolError::ExecutionFailed(format!(
-                    "subscription[pubsub] acknowledge HTTP {}: {}",
-                    status, body
-                )));
-            }
-            true
         } else {
             false
         };
@@ -271,8 +1110,10 @@ impl SourceClient for PubSubSource {
         Ok(PollOutcome {
             messages,
             acked,
-            // Surface ack ids only when we did NOT ack (manual / defer mode).
+            // Surface ack ids whenever the drain did NOT ack (manual / defer
+            // mode, or a failed in-drain acknowledge).
             ack_ids: if acked { Vec::new() } else { ack_ids },
+            ack_error,
         })
     }
 
@@ -282,7 +1123,9 @@ impl SourceClient for PubSubSource {
     /// - `Ack` → `subscriptions:acknowledge` (cursor advances; never
     ///   redelivered).
     /// - `Nack` → `subscriptions:modifyAckDeadline` with `ackDeadlineSeconds`
-    ///   = `delay_ms/1000` (0 = redeliver now) — Pub/Sub's redelivery knob.
+    ///   = `delay_ms/1000`, floored (so a sub-second delay is `0` = redeliver
+    ///   now) — Pub/Sub's redelivery knob.  `delay_ms` above
+    ///   [`NACK_DELAY_MAX_MS`] (600 s) is rejected before any I/O.
     /// - `Term` → best-effort `acknowledge` (removes the message from the
     ///   subscription). True dead-lettering needs a DLQ policy on the
     ///   subscription; Pub/Sub has no out-of-band terminate verb.
@@ -294,15 +1137,21 @@ impl SourceClient for PubSubSource {
         if ack_ids.is_empty() {
             return Ok(AckReport::default());
         }
-        let bearer = self.bearer().await?;
-
         let (verb, payload): (&str, serde_json::Value) = match disposition {
-            AckDisposition::Ack | AckDisposition::Term => (
-                "acknowledge",
-                serde_json::json!({ "ackIds": ack_ids }),
-            ),
+            AckDisposition::Ack | AckDisposition::Term => {
+                ("acknowledge", serde_json::json!({ "ackIds": ack_ids }))
+            }
             AckDisposition::Nack { delay_ms } => {
-                let secs = delay_ms.map(|ms| (ms / 1000) as i64).unwrap_or(0);
+                let ms = delay_ms.unwrap_or(0);
+                let secs = (ms <= NACK_DELAY_MAX_MS)
+                    .then(|| i64::try_from(ms / 1000).ok())
+                    .flatten()
+                    .ok_or_else(|| {
+                        ToolError::Configuration(format!(
+                            "subscription[pubsub] nack_delay_ms must be within 0..={}",
+                            NACK_DELAY_MAX_MS
+                        ))
+                    })?;
                 (
                     "modifyAckDeadline",
                     serde_json::json!({ "ackIds": ack_ids, "ackDeadlineSeconds": secs }),
@@ -310,26 +1159,15 @@ impl SourceClient for PubSubSource {
             }
         };
 
-        let url = format!("{}/v1/{}:{}", self.endpoint, self.subscription, verb);
-        let mut req = self.client.post(&url).json(&payload);
-        if let Some(ref auth) = bearer {
-            req = req.header("Authorization", auth);
-        }
-        let resp = req.send().await.map_err(|e| {
-            ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] {} failed: {}",
+        check_ack_request_size(verb, &payload)?;
+        self.http
+            .post(
+                &self.subscription,
                 verb,
-                redact::reqwest_error(&e)
-            ))
-        })?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ToolError::ExecutionFailed(format!(
-                "subscription[pubsub] {} HTTP {}: {}",
-                verb, status, body
-            )));
-        }
+                &payload,
+                Some(Duration::from_secs(DISPOSE_TIMEOUT_SECS)),
+            )
+            .await?;
         Ok(AckReport {
             disposed: ack_ids.len(),
             errors: Vec::new(),
@@ -344,45 +1182,1203 @@ mod tests {
     #[test]
     fn emulator_endpoint_from_host_without_scheme() {
         let src = PubSubSource::new(
-            "projects/p/subscriptions/s".into(),
+            "projects/p/subscriptions/sub".into(),
             Some("localhost:8085".into()),
             None,
         )
         .unwrap();
-        assert_eq!(src.endpoint, "http://localhost:8085");
-        assert!(matches!(src.auth, PubSubAuth::Emulator));
+        assert_eq!(src.http.endpoint, "http://localhost:8085");
+        assert!(matches!(src.http.auth, PubSubAuth::Emulator));
     }
 
     #[test]
     fn explicit_https_endpoint_is_not_emulator() {
         let src = PubSubSource::new(
-            "projects/p/subscriptions/s".into(),
-            Some("https://pubsub.example.com".into()),
+            "projects/p/subscriptions/sub".into(),
+            Some("https://us-east1-pubsub.googleapis.com".into()),
             None,
         )
         .unwrap();
-        assert_eq!(src.endpoint, "https://pubsub.example.com");
-        assert!(matches!(src.auth, PubSubAuth::Adc(_)));
+        assert_eq!(src.http.endpoint, "https://us-east1-pubsub.googleapis.com");
+        assert!(matches!(src.http.auth, PubSubAuth::Adc(_)));
+    }
+
+    #[test]
+    fn adc_only_for_google_api_hosts() {
+        for ok in [
+            "https://pubsub.googleapis.com",
+            "https://pubsub.googleapis.com:443/",
+            "https://europe-west1-pubsub.googleapis.com",
+            "https://PUBSUB.GOOGLEAPIS.COM",
+        ] {
+            let c = PubSubClient::new(Some(ok.into()), None).unwrap();
+            assert!(matches!(c.auth, PubSubAuth::Adc(_)), "{ok}");
+        }
+        for bad in [
+            "https://pubsub.example.com",
+            "https://googleapis.com.evil-secret.example",
+            "https://evilgoogleapis.com",
+            "https://10.0.0.1:8443",
+        ] {
+            let e = PubSubClient::new(Some(bad.into()), None)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} accepted with ADC"));
+            assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+            let e = e.to_string();
+            assert!(e.contains("explicit auth token"), "{e}");
+            assert!(
+                !e.contains("example") && !e.contains("evil") && !e.contains("10.0"),
+                "{e}"
+            );
+            // An explicit token makes the custom endpoint usable.
+            let c = PubSubClient::new(Some(bad.into()), Some("tok".into())).unwrap();
+            assert!(matches!(c.auth, PubSubAuth::Token(_)), "{bad}");
+        }
+        // HTTP emulator endpoints stay anonymous.
+        let c = PubSubClient::new(Some("http://pubsub.example.com:8085".into()), None).unwrap();
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+    }
+
+    #[test]
+    fn explicit_blank_endpoint_is_a_config_error() {
+        for blank in ["", "  ", "\t\n"] {
+            for tok in [None, Some("tok".to_string())] {
+                let e = PubSubClient::new(Some(blank.into()), tok.clone())
+                    .err()
+                    .unwrap_or_else(|| panic!("{blank:?} accepted"));
+                assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+                assert!(e.to_string().contains("'endpoint' is invalid"), "{e}");
+            }
+        }
     }
 
     #[test]
     fn default_endpoint_uses_adc() {
-        let src = PubSubSource::new("projects/p/subscriptions/s".into(), None, None).unwrap();
+        let src = PubSubSource::new("projects/p/subscriptions/sub".into(), None, None).unwrap();
         // With no emulator env var the default is the real API + ADC.
         if std::env::var("PUBSUB_EMULATOR_HOST").is_err() {
-            assert_eq!(src.endpoint, "https://pubsub.googleapis.com");
-            assert!(matches!(src.auth, PubSubAuth::Adc(_)));
+            assert_eq!(src.http.endpoint, "https://pubsub.googleapis.com");
+            assert!(matches!(src.http.auth, PubSubAuth::Adc(_)));
         }
     }
 
     #[test]
     fn explicit_token_overrides_adc() {
         let src = PubSubSource::new(
-            "projects/p/subscriptions/s".into(),
+            "projects/p/subscriptions/sub".into(),
             Some("https://pubsub.googleapis.com".into()),
             Some("tok123".into()),
         )
         .unwrap();
-        assert!(matches!(src.auth, PubSubAuth::Token(_)));
+        assert!(matches!(src.http.auth, PubSubAuth::Token(_)));
+    }
+
+    #[test]
+    fn resolve_resource_full_and_short() {
+        assert_eq!(
+            resolve_resource("topics", "topic", "projects/p/topics/tpc", None).unwrap(),
+            "projects/p/topics/tpc"
+        );
+        assert_eq!(
+            resolve_resource("topics", "topic", "tpc", Some("p")).unwrap(),
+            "projects/p/topics/tpc"
+        );
+        // A full path wins over `project`.
+        assert_eq!(
+            resolve_resource(
+                "subscriptions",
+                "subscription",
+                "projects/a/subscriptions/sub",
+                Some("b")
+            )
+            .unwrap(),
+            "projects/a/subscriptions/sub"
+        );
+        for bad in [
+            "",
+            "a/b",
+            "projects/p/topics",
+            "projects/p/topics/tpc/x",
+            "projects/p/subscriptions/tpc",
+            "t x",
+        ] {
+            assert!(
+                resolve_resource("topics", "topic", bad, Some("p")).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert!(resolve_resource("topics", "topic", "tpc", None).is_err());
+        assert!(resolve_resource("topics", "topic", "tpc", Some("")).is_err());
+    }
+
+    #[test]
+    fn resolve_resource_rejects_url_injection() {
+        // Short topic / subscription names.
+        for bad in [
+            "t?x=1",
+            "t#",
+            "t#frag",
+            "t%2F..",
+            "t%3Fx",
+            "..",
+            ".",
+            ".t",
+            "t:publish",
+            "t\\x",
+            "t\tx",
+            "t\nx",
+            "t\u{7f}",
+            "t x",
+            "1topic",
+            "-t",
+            "goog-t",
+            "GOOGt",
+            "t&x",
+            "t;x",
+            "t@x",
+            "t=x",
+            "t\"x",
+            "t\u{e9}",
+        ] {
+            for (kind, field) in [("topics", "topic"), ("subscriptions", "subscription")] {
+                assert!(
+                    resolve_resource(kind, field, bad, Some("p")).is_err(),
+                    "short {kind} {bad:?} should be rejected"
+                );
+            }
+        }
+        // Full paths with a bad id or project segment.
+        for bad in [
+            "projects/p/topics/tpc?x=1",
+            "projects/p/topics/tpc#",
+            "projects/p/topics/tpc%2F..",
+            "projects/../topics/tpc",
+            "projects/./topics/tpc",
+            "projects/p?x/topics/tpc",
+            "projects/p#/topics/tpc",
+            "projects/p%2F/topics/tpc",
+            "projects/P/topics/tpc",
+            "projects/p q/topics/tpc",
+            "projects/p/topics/..",
+            "projects/p/topics/.",
+        ] {
+            assert!(
+                resolve_resource("topics", "topic", bad, None).is_err(),
+                "full path {bad:?} should be rejected"
+            );
+        }
+        // Bad `project` with a short name.
+        for bad in [
+            "..", ".", "p?x", "p#", "p%2F", "p/q", "P", "p q", "p\\q", "-p", ":p", "p\u{0}",
+        ] {
+            let e = resolve_resource("topics", "topic", "tpc", Some(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("'project'"), "{bad:?}: {e}");
+        }
+        // Over-long id.
+        let long = format!("t{}", "a".repeat(RESOURCE_ID_MAX_LEN));
+        assert!(resolve_resource("topics", "topic", &long, Some("p")).is_err());
+    }
+
+    #[test]
+    fn resolve_resource_accepts_documented_charset() {
+        for ok in ["tpc", "orders", "A-b_c.d~e+f", "sub_0123abc", "Topic.v2"] {
+            assert_eq!(
+                resolve_resource("topics", "topic", ok, Some("my-proj")).unwrap(),
+                format!("projects/my-proj/topics/{ok}")
+            );
+        }
+        let max = format!("t{}", "a".repeat(RESOURCE_ID_MAX_LEN - 1));
+        assert!(resolve_resource("topics", "topic", &max, Some("p")).is_ok());
+        // Domain-scoped and numeric projects.
+        assert_eq!(
+            resolve_resource(
+                "topics",
+                "topic",
+                "projects/example.com:proj/topics/tpc",
+                None
+            )
+            .unwrap(),
+            "projects/example.com:proj/topics/tpc"
+        );
+        assert_eq!(
+            resolve_resource("subscriptions", "subscription", "sub", Some("123456789")).unwrap(),
+            "projects/123456789/subscriptions/sub"
+        );
+    }
+
+    #[test]
+    fn error_detail_fails_closed() {
+        // `message` / `details` are never kept, even when they hold secrets.
+        let body = serde_json::json!({ "error": {
+            "code": 404, "status": "NOT_FOUND",
+            "message": "client_secret=s3cret Bearer=tok-x https://h/v1/x -----BEGIN PRIVATE KEY-----",
+            "details": [{ "k": "s3cret" }],
+        } })
+        .to_string();
+        assert_eq!(error_detail(body.as_bytes()), "NOT_FOUND");
+        // A hostile `status` / `code` is not echoed.
+        let body = r#"{"error":{"status":"x?sig=s3cret","code":"s3cret","message":"m"}}"#;
+        assert_eq!(error_detail(body.as_bytes()), "<unrecognized error status>");
+        let body = r#"{"error":{"status":"DENIED","code":123456}}"#;
+        assert_eq!(error_detail(body.as_bytes()), "<unrecognized error status>");
+        // An uppercase, token-shaped status (e.g. an echoed bearer token) is
+        // not a canonical google.rpc.Code name, so it is dropped; an
+        // out-of-range code is dropped too.
+        let body = r#"{"error":{"status":"TOKENSECRET","code":403}}"#;
+        assert_eq!(error_detail(body.as_bytes()), "<unrecognized error status>");
+        let body = r#"{"error":{"status":"YA29_TOKEN_SECRET","code":7}}"#;
+        assert_eq!(error_detail(body.as_bytes()), "code 7");
+        let body = r#"{"error":{"status":"PERMISSION_DENIED","code":7}}"#;
+        assert_eq!(error_detail(body.as_bytes()), "PERMISSION_DENIED (code 7)");
+        assert_eq!(
+            error_detail(b"token=s3cret"),
+            "<non-JSON error body, 12 bytes>"
+        );
+        assert_eq!(
+            error_detail(br#"{"error":"s3cret"}"#),
+            "<non-JSON error body, 18 bytes>"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_error_body_is_bounded_and_length_only() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let body = format!(
+            r#"{{"error":{{"status":"NOT_FOUND","message":"{}s3cret"}}}}"#,
+            "m".repeat(2 * ERROR_BODY_MAX_BYTES)
+        );
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(404).set_body_string(body))
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        let e = c
+            .publish(
+                "projects/p/topics/tpc",
+                &[serde_json::json!({ "data": "eA==" })],
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("error body over 65536 bytes"), "{e}");
+        assert!(!e.contains("s3cret") && !e.contains("mmm"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn publish_hint_only_on_ambiguous_http_statuses() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (status, hinted) in [
+            (503, true),
+            (500, true),
+            (504, true),
+            (408, true),
+            (499, true),
+            (403, false),
+            (400, false),
+            (429, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+            let e = c
+                .publish(
+                    "projects/p/topics/tpc",
+                    &[serde_json::json!({ "data": "eA==" })],
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&format!("HTTP {status}")), "{e}");
+            assert_eq!(e.contains("may still have been published"), hinted, "{e}");
+            // Never on non-publish verbs.
+            let e = c
+                .modify_ack_deadline("projects/p/subscriptions/sub", &["abc".into()], 10, None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!e.contains("may still have been published"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_timeout_covers_whole_call() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "messageIds": ["1"] }))
+                    .set_delay(Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        let start = Instant::now();
+        let e = c
+            .publish(
+                "projects/p/topics/tpc",
+                &[serde_json::json!({ "data": "eA==" })],
+                Some(Duration::from_millis(200)),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(start.elapsed() < Duration::from_secs(3), "{e}");
+        assert!(e.contains("publish"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn ack_requests_over_512kb_rejected_before_io() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        // {"ackDeadlineSeconds":10,"ackIds":["<id>"]}: size one id to the limit.
+        let overhead = r#"{"ackDeadlineSeconds":10,"ackIds":[""]}"#.len();
+        let fits = vec!["a".repeat(ACK_REQUEST_MAX_BYTES - overhead)];
+        c.modify_ack_deadline("projects/p/subscriptions/sub", &fits, 10, None)
+            .await
+            .unwrap();
+        let over = vec!["a".repeat(ACK_REQUEST_MAX_BYTES - overhead + 1)];
+        let e = c
+            .modify_ack_deadline("projects/p/subscriptions/sub", &over, 10, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+        assert!(e.to_string().contains("modifyAckDeadline"), "{e}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        // The shared helper also guards acknowledge (whose body has no
+        // `ackDeadlineSeconds`, so use a clearly oversized id).
+        let over = vec!["a".repeat(ACK_REQUEST_MAX_BYTES)];
+        let ack = serde_json::json!({ "ackIds": over });
+        assert!(check_ack_request_size("acknowledge", &ack).is_err());
+        let src = PubSubSource::new(
+            "projects/p/subscriptions/sub".into(),
+            Some(server.uri()),
+            None,
+        )
+        .unwrap();
+        assert!(src.ack(&over, AckDisposition::Ack).await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn emulator_mode_wins_over_token() {
+        let c = PubSubClient::new(Some("localhost:8085".into()), Some("tok".into())).unwrap();
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+        let c =
+            PubSubClient::new(Some("http://10.0.0.1:8085/".into()), Some("tok".into())).unwrap();
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+        assert_eq!(c.endpoint, "http://10.0.0.1:8085");
+        assert!(matches!(
+            select_auth(true, Some("t".into()), "h.example.com"),
+            Ok(PubSubAuth::Emulator)
+        ));
+        assert!(matches!(
+            select_auth(false, Some("t".into()), "h.example.com"),
+            Ok(PubSubAuth::Token(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bearer_header_selection_and_request_builder() {
+        // Emulator: no header even with a token.
+        let emu = PubSubClient::new(Some("localhost:8085".into()), Some("tok".into())).unwrap();
+        assert_eq!(emu.bearer().await.unwrap(), None);
+        // Non-emulator (https) with a token: `Bearer <token>`.
+        let real = PubSubClient::new(
+            Some("https://pubsub.example.com".into()),
+            Some("tok".into()),
+        )
+        .unwrap();
+        let bearer = real.bearer().await.unwrap();
+        assert_eq!(bearer.as_deref(), Some("Bearer tok"));
+        let req = real
+            .request(
+                &real.url("projects/p/topics/tpc", "publish"),
+                &serde_json::json!({}),
+                None,
+                bearer.as_deref(),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(
+            req.url().as_str(),
+            "https://pubsub.example.com/v1/projects/p/topics/tpc:publish"
+        );
+        assert_eq!(req.headers().get("authorization").unwrap(), "Bearer tok");
+        let req = emu
+            .request(
+                "http://localhost:8085/v1/x:pull",
+                &serde_json::json!({}),
+                None,
+                None,
+            )
+            .build()
+            .unwrap();
+        assert!(req.headers().get("authorization").is_none());
+    }
+
+    #[test]
+    fn endpoint_scheme_must_be_http_or_https() {
+        for bad in [
+            "ftp://api-secret.example/base",
+            "file:///etc/secret",
+            "gopher://h-secret:70",
+            // Malformed scheme prefixes are schemes, never a host named
+            // `https` / `http` / `ftp`.
+            "https:/host-secret",
+            "http:/host-secret",
+            "ftp:/host-secret",
+            "http:host-secret",
+            "HTTPS:host-secret:443",
+            "https:443",
+            "HTTP:8085/x",
+            "https:",
+        ] {
+            let e = PubSubClient::new(Some(bad.into()), Some("tok".into()))
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} accepted"))
+                .to_string();
+            assert!(e.contains("'endpoint' is invalid"), "{e}");
+            assert!(!e.contains("secret"), "{e}");
+        }
+        // Mixed-case http(s) schemes are normalized, not read as a host.
+        let c =
+            PubSubClient::new(Some("HTTPS://api.example.com/".into()), Some("tok".into())).unwrap();
+        assert_eq!(c.endpoint, "https://api.example.com");
+        assert!(matches!(c.auth, PubSubAuth::Token(_)));
+        let c =
+            PubSubClient::new(Some("HtTp://localhost:8085".into()), Some("tok".into())).unwrap();
+        assert_eq!(c.endpoint, "http://localhost:8085");
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+        // A scheme-less host:port is an emulator.
+        let c = PubSubClient::new(Some("localhost:8085".into()), Some("tok".into())).unwrap();
+        assert_eq!(c.endpoint, "http://localhost:8085");
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+        let c = PubSubClient::new(Some("pubsub-emu:8085/base".into()), None).unwrap();
+        assert_eq!(c.endpoint, "http://pubsub-emu:8085/base");
+        assert!(matches!(c.auth, PubSubAuth::Emulator));
+    }
+
+    /// A token provider whose errors carry a token URI and a secret.
+    struct FailingProvider;
+
+    #[async_trait::async_trait]
+    impl gcp_auth::TokenProvider for FailingProvider {
+        async fn token(
+            &self,
+            _: &[&str],
+        ) -> Result<std::sync::Arc<gcp_auth::Token>, gcp_auth::Error> {
+            Err(gcp_auth::Error::Other(
+                "token request failed",
+                "https://u:pw-secret@token-secret.example/token?sig=SECRET body ya29.SECRET".into(),
+            ))
+        }
+        async fn project_id(&self) -> Result<std::sync::Arc<str>, gcp_auth::Error> {
+            Err(gcp_auth::Error::Str("no project"))
+        }
+    }
+
+    #[tokio::test]
+    async fn adc_failure_is_category_only() {
+        // A provider whose error text carries a token URI and a secret.
+        let gcp = GcpAuth::with_provider(std::sync::Arc::new(FailingProvider));
+        let c = PubSubClient {
+            endpoint: "https://pubsub.googleapis.com".into(),
+            auth: PubSubAuth::Adc(gcp),
+            client: reqwest::Client::new(),
+        };
+        let e = c.bearer().await.unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "Execution failed: subscription[pubsub] failed to obtain GCP credentials (ADC)"
+        );
+    }
+
+    /// An `http://127.0.0.1:<port>` endpoint nothing listens on.
+    fn refused_endpoint(path: &str) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        format!("http://127.0.0.1:{port}{path}")
+    }
+
+    #[tokio::test]
+    async fn transport_errors_omit_url_and_connect_errors_have_no_hint() {
+        let ep = refused_endpoint("/base-secret");
+        let port = ep
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let port = port.as_str();
+        let c = PubSubClient::new(Some(ep.clone()), None).unwrap();
+        let e = c
+            .publish(
+                "projects/prj/topics/topic-secret",
+                &[serde_json::json!({ "data": "eA==" })],
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("publish failed"), "{e}");
+        // A refused connection never reached the server.
+        assert!(!e.contains("may still have been published"), "{e}");
+        for leak in [
+            "127.0.0.1",
+            port,
+            "base-secret",
+            "topic-secret",
+            "prj",
+            "http",
+        ] {
+            assert!(!e.contains(leak), "{leak} in {e}");
+        }
+        // Non-publish transport errors: no URL, no publish hint.
+        let e = c
+            .modify_ack_deadline(
+                "projects/prj/subscriptions/sub-secret",
+                &["a".into()],
+                10,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("may still have been published"), "{e}");
+        for leak in ["127.0.0.1", port, "base-secret", "sub-secret", "http"] {
+            assert!(!e.contains(leak), "{leak} in {e}");
+        }
+        // The pull path too.
+        let src = PubSubSource::new(
+            "projects/prj/subscriptions/sub-secret".into(),
+            Some(ep),
+            None,
+        )
+        .unwrap();
+        let e = src.poll(&on_success(100)).await.unwrap_err().to_string();
+        assert!(e.contains("pull failed"), "{e}");
+        for leak in ["127.0.0.1", port, "base-secret", "sub-secret", "http"] {
+            assert!(!e.contains(leak), "{leak} in {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_non_json_2xx_body_keeps_hint() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{\"messageIds\": [s3cret"))
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        let e = c
+            .publish(
+                "projects/p/topics/tpc",
+                &[serde_json::json!({ "data": "eA==" })],
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("publish decode"), "{e}");
+        assert!(e.contains("may still have been published"), "{e}");
+        assert!(!e.contains("s3cret"), "{e}");
+    }
+
+    /// Codex R8 P1-1: a hostile success response cannot reflect the bearer
+    /// token, a URL or a credential-shaped value as a message id.
+    #[tokio::test]
+    async fn publish_rejects_hostile_message_ids_without_echo() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let long = "9".repeat(MESSAGE_ID_MAX_BYTES + 1);
+        for id in [
+            "https://user:pw-secret@host/p",
+            "user:pw-secret@host",
+            "host-secret://x",
+            "mailto:secret",
+            "ya29.secret",
+            "Bearer secret",
+            "eyJsecret.x.y",
+            "id\nsecret",
+            long.as_str(),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "messageIds": [id] })),
+                )
+                .mount(&server)
+                .await;
+            let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+            let e = c
+                .publish(
+                    "projects/p/topics/tpc",
+                    &[serde_json::json!({ "data": "eA==" })],
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not a plausible message id"), "{e}");
+            assert!(e.contains("may still have been published"), "{e}");
+            assert!(!e.contains("secret") && !e.contains(&long), "{e}");
+        }
+        // Opaque, non-numeric ids remain accepted.
+        for id in ["123456789", "m1", "abc-DEF_123", "x.y"] {
+            assert!(plausible_message_id(id), "{id}");
+        }
+        // An id containing the bearer token that was sent is refused.
+        let resp = serde_json::json!({ "messageIds": ["1", "xx-tok-secret-xx"] });
+        assert_eq!(
+            reflected_token_index(&resp, Some("Bearer tok-secret")),
+            Some(1)
+        );
+        assert_eq!(reflected_token_index(&resp, Some("Bearer other")), None);
+        assert_eq!(reflected_token_index(&resp, None), None);
+        assert_eq!(reflected_token_index(&resp, Some("Bearer ")), None);
+    }
+
+    /// Codex R8 P2-1: an oversized 2xx publish body is refused with a fixed
+    /// error and the ambiguity hint.
+    #[tokio::test]
+    async fn publish_oversized_2xx_body_is_bounded() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let big = format!(
+            "{{\"messageIds\": [\"{}\"]}}",
+            "7".repeat(PUBLISH_RESPONSE_MAX_BYTES)
+        );
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(big))
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        let e = c
+            .publish(
+                "projects/p/topics/tpc",
+                &[serde_json::json!({ "data": "eA==" })],
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("response body over"), "{e}");
+        assert!(e.contains("may still have been published"), "{e}");
+        assert!(e.len() < 300, "{e}");
+    }
+
+    #[test]
+    fn endpoint_rejects_userinfo_query_fragment_without_echo() {
+        for bad in [
+            "http://user:pw-secret@localhost:8085",
+            "user:pw-secret@localhost:8085",
+            "https://pubsub.example.com/?token=tok-secret",
+            "http://localhost:8085#tok-secret",
+            "http://",
+            "http://exa mple",
+        ] {
+            let e = PubSubClient::new(Some(bad.into()), None)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} accepted"))
+                .to_string();
+            assert!(e.contains("'endpoint' is invalid"), "{e}");
+            assert!(!e.contains("secret"), "{e}");
+        }
+        for ok in [
+            "localhost:8085",
+            "http://127.0.0.1:8085",
+            "https://h.example.com/base",
+        ] {
+            assert!(
+                PubSubClient::new(Some(ok.into()), Some("tok".into())).is_ok(),
+                "{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_errors_do_not_echo_values() {
+        let hostile = "https://user:pw-secret@host/p?token=tok-secret";
+        for (value, project) in [
+            (hostile, Some("p")),
+            ("tpc", Some(hostile)),
+            ("projects/x?token=tok-secret/topics/tpc", None),
+            ("projects/p/topics/tpc?token=tok-secret", None),
+        ] {
+            let e = resolve_resource("topics", "topic", value, project)
+                .unwrap_err()
+                .to_string();
+            assert!(!e.contains("secret") && !e.contains("user:"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_rejects_empty_and_oversized_batches_and_id_mismatch() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "messageIds": ["1"] })),
+            )
+            .mount(&server)
+            .await;
+        let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+        assert!(c.publish("projects/p/topics/tpc", &[], None).await.is_err());
+        let big = vec![serde_json::json!({ "data": "eA==" }); PUBLISH_BATCH_MAX + 1];
+        assert!(c
+            .publish("projects/p/topics/tpc", &big, None)
+            .await
+            .is_err());
+        let two = vec![serde_json::json!({ "data": "eA==" }); 2];
+        let e = c
+            .publish("projects/p/topics/tpc", &two, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("1 message id(s) for 2"), "{e}");
+        let ok = c
+            .publish("projects/p/topics/tpc", &two[..1], None)
+            .await
+            .unwrap();
+        assert_eq!(ok, vec!["1"]);
+        // Out-of-range deadline is rejected before any request.
+        assert!(c
+            .modify_ack_deadline("projects/p/subscriptions/sub", &["a".into()], 601, None)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn message_ids_must_be_one_non_empty_string_per_message() {
+        let ok = parse_message_ids(&serde_json::json!({ "messageIds": ["a", "b"] }), 2);
+        assert_eq!(ok.unwrap(), vec!["a", "b"]);
+        let secret = "id-secret";
+        for (resp, n, want) in [
+            (serde_json::json!({}), 1, "has no messageIds"),
+            (
+                serde_json::json!({ "messageIds": secret }),
+                1,
+                "messageIds is string",
+            ),
+            (
+                serde_json::json!({ "messageIds": [secret] }),
+                2,
+                "1 message id(s) for 2",
+            ),
+            (
+                serde_json::json!({ "messageIds": [secret, "x"] }),
+                1,
+                "2 message id(s) for 1",
+            ),
+            (
+                serde_json::json!({ "messageIds": [null, secret] }),
+                1,
+                "2 message id(s) for 1",
+            ),
+            (
+                serde_json::json!({ "messageIds": [secret, null] }),
+                2,
+                "messageIds[1] is null",
+            ),
+            (
+                serde_json::json!({ "messageIds": [7, secret] }),
+                2,
+                "messageIds[0] is number",
+            ),
+            (
+                serde_json::json!({ "messageIds": [secret, ""] }),
+                2,
+                "messageIds[1] is empty",
+            ),
+        ] {
+            let e = parse_message_ids(&resp, n).unwrap_err().to_string();
+            assert!(e.contains(want), "{e}");
+            assert!(e.contains("may still have been published"), "{e}");
+            assert!(!e.contains("secret"), "{e}");
+        }
+    }
+
+    /// Mount a pull returning one message after `pull_delay`, and an
+    /// acknowledge answering `ack` after `ack_delay`.
+    async fn poll_server(
+        pull_delay: Duration,
+        ack: wiremock::ResponseTemplate,
+    ) -> (wiremock::MockServer, PubSubSource) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let pulled = serde_json::json!({ "receivedMessages": [
+            { "ackId": "a1", "message": { "messageId": "1", "data": "eA==" } }
+        ]});
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/subscriptions/sub:pull"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(pulled)
+                    .set_delay(pull_delay),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/subscriptions/sub:acknowledge"))
+            .respond_with(ack)
+            .mount(&server)
+            .await;
+        let src = PubSubSource::new(
+            "projects/p/subscriptions/sub".into(),
+            Some(server.uri()),
+            None,
+        )
+        .unwrap();
+        (server, src)
+    }
+
+    fn on_success(timeout_ms: u64) -> PollOptions {
+        PollOptions {
+            batch: 1,
+            timeout_ms,
+            ack: crate::tools::source::AckMode::OnSuccess,
+        }
+    }
+
+    async fn ack_requests(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with(":acknowledge"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn late_pull_still_acks_within_reserve() {
+        use wiremock::ResponseTemplate;
+        // The pull gets timeout_ms + 500 = 900 ms and the whole poll 1400 ms.
+        // A pull answering at ~timeout_ms + 300 (700 ms) still returns its
+        // messages, and the ack keeps >= ACK_RESERVE; a 2xx ack with a
+        // non-JSON body counts as success.
+        let (server, src) = poll_server(
+            Duration::from_millis(700),
+            ResponseTemplate::new(200)
+                .set_body_string("not json")
+                .set_delay(Duration::from_millis(300)),
+        )
+        .await;
+        let start = Instant::now();
+        let out = src.poll(&on_success(400)).await.unwrap();
+        let took = start.elapsed();
+        assert!(out.acked, "{:?}", out.ack_error);
+        assert!(out.ack_error.is_none());
+        assert!(out.ack_ids.is_empty());
+        assert_eq!(out.messages.len(), 1);
+        assert_eq!(ack_requests(&server).await, 1);
+        assert!(took < Duration::from_millis(2500), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_still_gets_a_usable_pull() {
+        use wiremock::ResponseTemplate;
+        // `timeout_ms: 0` keeps the 500 ms pull buffer.
+        let (_server, src) =
+            poll_server(Duration::from_millis(150), ResponseTemplate::new(200)).await;
+        let out = src.poll(&on_success(0)).await.unwrap();
+        assert_eq!(out.messages.len(), 1);
+        assert!(out.acked, "{:?}", out.ack_error);
+    }
+
+    #[tokio::test]
+    async fn pull_side_stops_before_the_ack_reserve() {
+        use wiremock::ResponseTemplate;
+        // A pull slower than timeout_ms + 500 is cut there (an empty drain),
+        // never eating into the ack's reserve.
+        let (_server, src) =
+            poll_server(Duration::from_millis(2000), ResponseTemplate::new(200)).await;
+        let start = Instant::now();
+        let out = src.poll(&on_success(100)).await.unwrap();
+        let took = start.elapsed();
+        assert!(out.messages.is_empty());
+        assert!(took < Duration::from_millis(1100), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_ack_keeps_messages_and_ack_ids() {
+        use wiremock::ResponseTemplate;
+        // Timed-out ack: overall poll bound still holds.
+        let (_server, src) = poll_server(
+            Duration::from_millis(50),
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(5)),
+        )
+        .await;
+        let start = Instant::now();
+        let out = src.poll(&on_success(100)).await.unwrap();
+        let took = start.elapsed();
+        assert!(!out.acked);
+        assert_eq!(out.messages.len(), 1);
+        assert_eq!(out.ack_ids, vec!["a1"]);
+        let e = out.ack_error.unwrap();
+        assert!(e.contains("acknowledge timed out"), "{e}");
+        assert!(took < Duration::from_millis(2000), "{took:?}");
+
+        // HTTP error ack: redacted, batch still returned.
+        let body =
+            r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"token=s3cret"}}"#;
+        let (_server, src) = poll_server(
+            Duration::from_millis(0),
+            ResponseTemplate::new(403).set_body_string(body),
+        )
+        .await;
+        let out = src.poll(&on_success(100)).await.unwrap();
+        assert!(!out.acked);
+        assert_eq!(out.messages.len(), 1);
+        assert_eq!(out.ack_ids, vec!["a1"]);
+        let e = out.ack_error.unwrap();
+        assert!(e.contains("PERMISSION_DENIED"), "{e}");
+        assert!(!e.contains("s3cret"), "{e}");
+
+        // Manual mode: no ack attempted, no ack_error.
+        let out = src
+            .poll(&PollOptions {
+                batch: 1,
+                timeout_ms: 100,
+                ack: crate::tools::source::AckMode::Manual,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.ack_ids, vec!["a1"]);
+        assert!(out.ack_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn nack_delay_bounds_checked_before_io() {
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let src = PubSubSource::new(
+            "projects/p/subscriptions/sub".into(),
+            Some(server.uri()),
+            None,
+        )
+        .unwrap();
+        let ids = vec!["a1".to_string()];
+        // Sub-second delays floor to whole seconds (999 ms -> 0 = now).
+        for (ms, secs) in [
+            (None, 0),
+            (Some(0), 0),
+            (Some(999), 0),
+            (Some(1999), 1),
+            (Some(NACK_DELAY_MAX_MS), 600),
+        ] {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/projects/p/subscriptions/sub:modifyAckDeadline"))
+                .and(body_json(
+                    serde_json::json!({ "ackIds": ["a1"], "ackDeadlineSeconds": secs }),
+                ))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let r = src
+                .ack(&ids, AckDisposition::Nack { delay_ms: ms })
+                .await
+                .unwrap_or_else(|e| panic!("{ms:?}: {e}"));
+            assert_eq!(r.disposed, 1);
+            server.verify().await;
+        }
+        server.reset().await;
+        for ms in [NACK_DELAY_MAX_MS + 1, u64::MAX] {
+            let e = src
+                .ack(&ids, AckDisposition::Nack { delay_ms: Some(ms) })
+                .await
+                .unwrap_err();
+            assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+            assert!(e.to_string().contains("nack_delay_ms"), "{e}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn resource_ids_need_three_to_255_chars() {
+        for bad in ["t", "ab", "projects/p/topics/ab"] {
+            let e = resolve_resource("topics", "topic", bad, Some("p"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("3 to 255"), "{e}");
+        }
+        assert!(resolve_resource("subscriptions", "subscription", "su", Some("p")).is_err());
+        assert!(resolve_resource("topics", "topic", "abc", Some("p")).is_ok());
+    }
+
+    /// Codex R9 P1-1: publish failures whose outcome is unknown are
+    /// non-retryable `AmbiguousSideEffect`s (keeping the hint); failures known
+    /// to happen before transmission keep their retryable class.
+    #[tokio::test]
+    async fn ambiguous_publish_errors_are_not_retryable() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let msgs = [serde_json::json!({ "data": "eA==" })];
+        let ambiguous = [
+            ResponseTemplate::new(503),
+            ResponseTemplate::new(408),
+            ResponseTemplate::new(499),
+            ResponseTemplate::new(200).set_body_string("{not json"),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "messageIds": [] })),
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "messageIds": ["https://h/x"] })),
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "messageIds": ["1"] }))
+                .set_delay(Duration::from_millis(1500)),
+        ];
+        for resp in ambiguous {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(resp)
+                .mount(&server)
+                .await;
+            let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+            let e = c
+                .publish(
+                    "projects/p/topics/tpc",
+                    &msgs,
+                    Some(Duration::from_millis(300)),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(e, ToolError::AmbiguousSideEffect(_)), "{e}");
+            assert!(!e.is_retryable(), "{e}");
+            let text = e.to_string();
+            assert!(text.starts_with("Execution failed: "), "{text}");
+            assert!(text.contains("may still have been published"), "{text}");
+        }
+        // Definitive rejections stay ExecutionFailed.
+        for status in [400u16, 403, 404, 429] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+            let e = c
+                .publish("projects/p/topics/tpc", &msgs, None)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, ToolError::ExecutionFailed(_)), "{e}");
+        }
+        // A connect error never reached the server: still retryable.
+        let c = PubSubClient::new(Some(refused_endpoint("")), None).unwrap();
+        let e = c
+            .publish("projects/p/topics/tpc", &msgs, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ToolError::ExecutionFailed(_)), "{e}");
+        assert!(e.is_retryable(), "{e}");
+        // Non-publish timeouts are unaffected.
+        assert!(matches!(
+            timeout_error("acknowledge", Duration::from_millis(5)),
+            ToolError::ExecutionFailed(_)
+        ));
+    }
+
+    /// A source whose client sends `Bearer tok-secret` to `endpoint`.
+    fn token_source(endpoint: String) -> PubSubSource {
+        PubSubSource {
+            subscription: "projects/p/subscriptions/sub".into(),
+            http: PubSubClient {
+                endpoint,
+                auth: PubSubAuth::Token("tok-secret".into()),
+                client: reqwest::Client::new(),
+            },
+        }
+    }
+
+    async fn pull_one(
+        ack_id: &str,
+        message_id: &str,
+    ) -> (wiremock::MockServer, Result<PollOutcome, ToolError>) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "receivedMessages": [
+                    { "ackId": ack_id, "message": { "messageId": message_id, "data": "eA==" } }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let out = token_source(server.uri()).poll(&on_success(200)).await;
+        (server, out)
+    }
+
+    /// Codex R9 P1-2: hostile pull ids fail closed, unechoed and unacked.
+    #[tokio::test]
+    async fn poll_rejects_hostile_ids_without_echo() {
+        let long = "A".repeat(ACK_ID_MAX_BYTES + 1);
+        for (ack, mid, what) in [
+            ("xx-tok-secret-xx", "1", "ackId"),
+            ("https://u:pw@evil.example/x?sig=SECRETQ", "1", "ackId"),
+            ("ab cd", "1", "ackId"),
+            (long.as_str(), "1", "ackId"),
+            ("a1", "tok-secret", "messageId"),
+            ("a1", "https://evil.example/SECRETQ", "messageId"),
+            ("a1", "mailto:SECRETQ", "messageId"),
+        ] {
+            let (server, out) = pull_one(ack, mid).await;
+            let Err(e) = out else {
+                panic!("hostile {what} accepted")
+            };
+            let e = e.to_string();
+            assert!(e.contains(&format!("implausible {}", what)), "{e}");
+            assert!(
+                !e.contains("tok-secret") && !e.contains("SECRETQ") && !e.contains("AAAA"),
+                "{e}"
+            );
+            assert_eq!(ack_requests(&server).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_accepts_realistic_ids() {
+        let b64 = format!("{}-_+/=", "RVNEUwYgVJxhZXN0LXBy".repeat(10));
+        for (ack, mid) in [
+            (b64.as_str(), "1234567890123456"),
+            ("projects/p/subscriptions/sub:1", "7"),
+        ] {
+            let (server, out) = pull_one(ack, mid).await;
+            let out = out.unwrap();
+            assert!(out.acked, "{:?}", out.ack_error);
+            assert_eq!(out.messages[0].id, mid);
+            assert_eq!(out.messages[0].ack_id.as_deref(), Some(ack));
+            assert_eq!(out.messages[0].metadata["messageId"], mid);
+            assert_eq!(ack_requests(&server).await, 1);
+        }
     }
 }

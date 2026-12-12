@@ -173,6 +173,7 @@ impl SourceClient for TimerSource {
                 messages: vec![],
                 acked: true,
                 ack_ids: vec![],
+                ack_error: None,
             });
         }
         st.tick += 1;
@@ -184,6 +185,7 @@ impl SourceClient for TimerSource {
             messages: vec![msg],
             acked: true,
             ack_ids: vec![],
+            ack_error: None,
         })
     }
 }

@@ -36,9 +36,9 @@ use crate::error::ToolError;
 #[cfg(feature = "kafka")]
 pub mod kafka;
 pub mod nats;
-pub mod timer;
 #[cfg(feature = "pubsub")]
 pub mod pubsub;
+pub mod timer;
 
 // The header/attribute directive engine now lives in the standalone, lean
 // `noetl-directives` crate (noetl/ai-meta#92) so the internet-facing
@@ -84,6 +84,20 @@ pub fn clamp_batch(requested: Option<u32>) -> u32 {
 /// Set to the cap, because on this backend a short wait is not a cheaper
 /// success — it is a silent failure.
 pub const PUBSUB_POLL_TIMEOUT_DEFAULT_MS: u64 = POLL_TIMEOUT_MAX_MS;
+
+/// Map a (possibly unvalidated, templated) source name to a static label
+/// safe to log: a known backend name, `""`, or `"unknown"`.  The raw value
+/// is never logged — it could carry a credential-bearing URL.
+fn static_source_kind(kind: &str) -> &'static str {
+    match kind {
+        "pubsub" => "pubsub",
+        "nats" => "nats",
+        "kafka" => "kafka",
+        "timer" => "timer",
+        "" => "",
+        _ => "unknown",
+    }
+}
 
 /// The default poll wait for a given source kind.
 pub fn default_timeout_ms_for(kind: &str) -> u64 {
@@ -225,17 +239,16 @@ impl AckMode {
                 "manual" | "false" => Ok(AckMode::Manual),
                 "defer" | "deferred" => Ok(AckMode::Defer),
                 "none" | "peek" => Ok(AckMode::None),
-                other => Err(ToolError::Configuration(format!(
-                    "Invalid subscription 'ack' value '{}'. Valid: on_success, auto, manual, \
-                     defer, none",
-                    other
-                ))),
+                _ => Err(ToolError::Configuration(
+                    "Invalid subscription 'ack' value. Valid: on_success, auto, manual, defer, none"
+                        .into(),
+                )),
             },
-            Some(other) => Err(ToolError::Configuration(format!(
-                "Invalid subscription 'ack' value {}. Expected a bool or one of: \
-                 on_success, auto, manual, defer, none",
-                other
-            ))),
+            Some(_) => Err(ToolError::Configuration(
+                "Invalid subscription 'ack' value. Expected a bool or one of: on_success, auto, \
+                 manual, defer, none"
+                    .into(),
+            )),
         }
     }
 }
@@ -286,10 +299,9 @@ impl AckDisposition {
             "ack" => Ok(AckDisposition::Ack),
             "nack" | "nak" => Ok(AckDisposition::Nack { delay_ms }),
             "term" => Ok(AckDisposition::Term),
-            other => Err(ToolError::Configuration(format!(
-                "Invalid subscription ack disposition '{}'. Valid: ack, nack, term",
-                other
-            ))),
+            _ => Err(ToolError::Configuration(
+                "Invalid subscription ack disposition. Valid: ack, nack, term".into(),
+            )),
         }
     }
 }
@@ -339,7 +351,7 @@ impl PollOptions {
             clamp_timeout_ms_reported(timeout_ms, default_timeout_ms_for(kind));
         if let Some(requested) = truncated {
             tracing::warn!(
-                source_kind = kind,
+                source_kind = static_source_kind(kind),
                 requested_timeout_ms = requested,
                 effective_timeout_ms = effective,
                 cap_ms = POLL_TIMEOUT_MAX_MS,
@@ -392,8 +404,12 @@ pub struct PollOutcome {
     pub messages: Vec<PolledMessage>,
     /// Whether the drain acked the batch.
     pub acked: bool,
-    /// Un-acked ack ids surfaced under [`AckMode::Manual`]; empty otherwise.
+    /// Un-acked ack ids surfaced under [`AckMode::Manual`] / `defer`, or
+    /// after a failed in-drain ack; empty otherwise.
     pub ack_ids: Vec<String>,
+    /// Redacted reason the in-drain ack failed (the messages are still
+    /// returned, un-acked, with their `ack_ids`); `None` otherwise.
+    pub ack_error: Option<String>,
 }
 
 impl PollOutcome {
@@ -492,6 +508,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex R7 P1-2: the truncation warning logs only a static label, never
+    /// a raw (possibly credential-bearing) `source` value.
+    #[test]
+    fn truncation_log_source_kind_is_static() {
+        for k in ["pubsub", "nats", "kafka", "timer", ""] {
+            assert_eq!(static_source_kind(k), k);
+        }
+        for hostile in [
+            "https://user:password@host/?token=secret",
+            "PubSub",
+            "pubsub ",
+            "nats://u:p@h",
+        ] {
+            assert_eq!(static_source_kind(hostile), "unknown");
+        }
+        // Still builds (and clamps) for a hostile kind.
+        let opts = PollOptions::for_kind(
+            "https://user:password@host/?token=secret",
+            None,
+            Some(60_000),
+            AckMode::Auto,
+        );
+        assert_eq!(opts.timeout_ms, POLL_TIMEOUT_MAX_MS);
+    }
 
     #[test]
     fn clamp_batch_bounds() {

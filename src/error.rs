@@ -52,6 +52,13 @@ pub enum ToolError {
     /// Script evaluation error.
     #[error("Script error: {0}")]
     Script(String),
+
+    /// A side-effecting call failed after it may already have taken effect
+    /// (e.g. a Pub/Sub publish that timed out after sending, or was answered
+    /// with 5xx). Never retried by a `retry:` block: a re-run could repeat
+    /// the side effect. Displays like [`ToolError::ExecutionFailed`].
+    #[error("Execution failed: {0}")]
+    AmbiguousSideEffect(String),
 }
 
 impl ToolError {
@@ -62,6 +69,8 @@ impl ToolError {
     /// execution failure and a timeout — are retryable. Errors that a second
     /// run cannot fix (bad configuration, template, JSON, auth, an unknown
     /// tool, a script error) are not: retrying them only multiplies the noise.
+    /// An [`ToolError::AmbiguousSideEffect`] is never retryable: the failed
+    /// attempt may already have taken effect.
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -89,6 +98,7 @@ impl ToolError {
             ToolError::Json(_) => "json",
             ToolError::Io(_) => "io",
             ToolError::Script(_) => "script",
+            ToolError::AmbiguousSideEffect(_) => "execution",
         }
     }
 }
@@ -140,6 +150,9 @@ mod tests {
 
         let err = ToolError::Timeout(30);
         assert_eq!(err.to_string(), "Execution timed out after 30 seconds");
+
+        let err = ToolError::AmbiguousSideEffect("x".to_string());
+        assert_eq!(err.to_string(), "Execution failed: x");
     }
 
     #[test]
@@ -161,6 +174,7 @@ mod tests {
             ToolError::Auth("x".into()),
             ToolError::NotFound("x".into()),
             ToolError::Script("x".into()),
+            ToolError::AmbiguousSideEffect("x".into()),
         ] {
             assert!(!e.is_retryable(), "{e:?} must not be retryable");
         }
