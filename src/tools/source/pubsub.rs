@@ -585,7 +585,7 @@ fn safe_server_id(id: &str, max: usize, bearer: Option<&str>) -> bool {
         && !id.chars().any(|c| c.is_whitespace() || c.is_control())
         && !id.contains("://")
         && reqwest::Url::parse(id).is_err()
-        && token.map_or(true, |t| t.is_empty() || !id.contains(t))
+        && token.is_none_or(|t| t.is_empty() || !id.contains(t))
 }
 
 /// Validate every string `ackId` / `message.messageId` in a pull response.
@@ -2352,7 +2352,10 @@ mod tests {
             ("a1", "mailto:SECRETQ", "messageId"),
         ] {
             let (server, out) = pull_one(ack, mid).await;
-            let e = out.err().expect("hostile id accepted").to_string();
+            let Err(e) = out else {
+                panic!("hostile {what} accepted")
+            };
+            let e = e.to_string();
             assert!(e.contains(&format!("implausible {}", what)), "{e}");
             assert!(
                 !e.contains("tok-secret") && !e.contains("SECRETQ") && !e.contains("AAAA"),
