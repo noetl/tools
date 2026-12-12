@@ -87,6 +87,21 @@ pub struct HttpConfig {
     /// Expected response type.
     #[serde(default)]
     pub response_type: ResponseType,
+
+    /// Response header names (case-insensitive, `_` treated as `-`) whose
+    /// raw value is kept in step data even though it would otherwise be
+    /// redacted (default: none).
+    /// See "Response headers" on [`HttpTool`]; exposed values are persisted
+    /// into the event store.  Accepts a list or a single comma-separated
+    /// string; names are trimmed, empty names and nulls dropped, and
+    /// non-string scalars stringified.  A repeated exposed header keeps all
+    /// its values, joined with `"\n"`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_name_list"
+    )]
+    pub expose_response_headers: Vec<String>,
 }
 
 fn default_follow_redirects() -> bool {
@@ -142,6 +157,32 @@ where
     Ok(raw.map(coerce_string_map))
 }
 
+/// Lenient list of names: `null` -> empty; a single string -> split on
+/// commas; a list -> its entries (non-string scalars stringified, nulls
+/// dropped).  Every name is trimmed and empty names are dropped.
+fn deserialize_name_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let scalar = |v: serde_json::Value| match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s),
+        other => Some(other.to_string()),
+    };
+    let names: Vec<String> = match raw {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(items)) => items.into_iter().filter_map(scalar).collect(),
+        Some(serde_json::Value::String(s)) => s.split(',').map(str::to_string).collect(),
+        Some(other) => scalar(other).into_iter().collect(),
+    };
+    Ok(names
+        .into_iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect())
+}
+
 /// Expected response type.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -156,6 +197,89 @@ pub enum ResponseType {
 }
 
 /// HTTP request tool.
+///
+/// # Response headers
+///
+/// The response headers placed in `ToolResult.data.headers` are keyed by
+/// lower-case header name.  By default (see
+/// [`crate::redact::redact_response_headers`]):
+///
+/// * values of credential-bearing headers are replaced with
+///   [`crate::redact::REDACTED`]: the names in
+///   [`crate::redact::SENSITIVE_RESPONSE_HEADERS`] (`set-cookie`, `cookie`,
+///   `authorization`, `www-authenticate`, `x-csrf-token`, `x-api-key`,
+///   `apikey`, `x-amz-security-token`, `x-goog-upload-url`,
+///   `mcp-session-id`, `session-id`, `x-sessionid`, ...) and any name
+///   ending in `-token`, `-secret`, `-password`, `-api-key`, `-session-id`
+///   or `-authorization`.  Names are
+///   compared case-insensitively with `_` treated as `-` (`x_auth_token` is
+///   `x-auth-token`).  The key stays, so a playbook can still tell that the
+///   header was sent;
+/// * every other header keeps its value; a header sent several times is
+///   one entry holding its last value (a sensitive one is just the
+///   redaction marker).
+///
+/// When redirects are followed, these are the headers of the final
+/// response.
+///
+/// ## Behaviour change
+///
+/// Before F17 every response header value was stored verbatim.  These now
+/// show `"REDACTED"` by default (names compared case-insensitively, `_`
+/// treated as `-`):
+///
+/// * the exact names `set-cookie`, `set-cookie2`, `cookie`,
+///   `authorization`, `proxy-authorization`, `www-authenticate`,
+///   `proxy-authenticate`, `authentication-info`,
+///   `proxy-authentication-info`, `x-auth-token`, `x-access-token`,
+///   `x-refresh-token`, `x-session-token`, `x-csrf-token`, `x-xsrf-token`,
+///   `x-api-key`, `apikey`, `x-apikey`, `x-amz-security-token`,
+///   `x-goog-upload-url`, `mcp-session-id`, `session-id`, `sessionid`,
+///   `x-session-id` and `x-sessionid`;
+/// * any name, with a non-empty prefix, ending in `-token`, `-secret`,
+///   `-password`, `-api-key`, `-session-id` or `-authorization` (for
+///   example a pagination header such as `x-next-page-token`, or
+///   `x-amzn-remapped-authorization`).
+///
+/// A step that needs such a value must list the header in
+/// `expose_response_headers`.
+///
+/// ## Opting in: `expose_response_headers`
+///
+/// A flow that needs one of these values in a later step (a cookie session,
+/// the SAP OData `X-CSRF-Token: Fetch` round trip) can opt in per step with
+/// `expose_response_headers`, a list of header names (case-insensitive,
+/// `_` treated as `-`) whose raw value is kept.  A single comma-separated string is accepted
+/// too (`"x-csrf-token, set-cookie"`).  SAP accepts the CSRF token only
+/// together with its session cookies, so expose both:
+///
+/// ```yaml
+/// # http tool config
+/// url: https://sap.example.com/odata/Orders
+/// headers:
+///   X-CSRF-Token: Fetch
+/// expose_response_headers: [x-csrf-token, set-cookie]
+/// ```
+///
+/// If an exposed header is sent several times (SAP typically sends several
+/// `Set-Cookie` headers), every value is kept, in order, joined with a
+/// newline (`"\n"`), not a comma, because a `Set-Cookie` value can itself
+/// contain commas (`Expires=Wed, 21 Oct ...`).  Each line is a full
+/// `Set-Cookie` value, attributes included.
+///
+/// **Warning:** exposed values are stored unredacted in step data and are
+/// persisted into the event store, where anyone who can read the execution
+/// can read them.  Expose only what the next step needs, and prefer
+/// short-lived tokens.
+///
+/// ## Known boundary
+///
+/// URL-bearing response headers (`Location`, `Content-Location`, `Link`,
+/// `Refresh`, `Operation-Location`, `Azure-AsyncOperation`) are passed
+/// through unmodified: they are functional data for redirects, pagination
+/// and long-running-operation polling.  They may contain signed or
+/// tokenised URLs (OAuth `code`, pre-signed query strings, page tokens),
+/// which are then persisted as-is.  Redacting them is out of scope for F17.
 pub struct HttpTool {
     client: reqwest::Client,
     auth_resolver: AuthResolver,
@@ -238,11 +362,13 @@ impl HttpTool {
         let response = request.send().await?;
 
         let status_code = response.status().as_u16();
-        let headers: HashMap<String, String> = response
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect();
+        // Credential-bearing headers (Set-Cookie, WWW-Authenticate, ...) are
+        // redacted before they reach step data / the event store (F17),
+        // except the ones this step explicitly exposes.
+        let headers = crate::redact::redact_response_headers(
+            response.headers(),
+            &config.expose_response_headers,
+        );
 
         // Parse response based on type
         let (data, text_body) = match config.response_type {
@@ -313,6 +439,9 @@ impl HttpTool {
     /// Rust port previously exposed the payload only under `body`, so
     /// `output.data.data` resolved to undefined and
     /// `save_batch`'s `jsonb_to_recordset` received a non-array.
+    ///
+    /// `headers` must already be redacted
+    /// ([`crate::redact::redact_response_headers`]); see [`HttpTool`].
     fn build_response_data(
         status_code: u16,
         headers: &HashMap<String, String>,
@@ -520,5 +649,439 @@ mod tests {
         let rt = ResponseType::Text;
         let json = serde_json::to_string(&rt).unwrap();
         assert_eq!(json, "\"text\"");
+    }
+
+    // --- response header redaction (F17), against a real server ----------
+
+    use crate::redact::REDACTED;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const COOKIE_SECRET: &str = "COOKIESECRET";
+
+    fn http_tool_config(url: String) -> ToolConfig {
+        ToolConfig {
+            kind: "http".to_string(),
+            config: serde_json::json!({ "method": "GET", "url": url }),
+            timeout: None,
+            retry: None,
+            auth: None,
+        }
+    }
+
+    async fn execute_get(server: &MockServer, route: &str) -> ToolResult {
+        let tool = HttpTool::new();
+        let ctx = ExecutionContext::default();
+        tool.execute(&http_tool_config(format!("{}{route}", server.uri())), &ctx)
+            .await
+            .expect("http tool executes")
+    }
+
+    /// GET `route` with `expose_response_headers` set in the step config.
+    async fn execute_get_exposing(
+        server: &MockServer,
+        route: &str,
+        expose: serde_json::Value,
+    ) -> ToolResult {
+        let mut config = http_tool_config(format!("{}{route}", server.uri()));
+        config.config["expose_response_headers"] = expose;
+        HttpTool::new()
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .expect("http tool executes")
+    }
+
+    fn response_header<'a>(result: &'a ToolResult, name: &str) -> Option<&'a str> {
+        result.data.as_ref()?.get("headers")?.get(name)?.as_str()
+    }
+
+    /// The cookie/token value must not appear anywhere in the envelope or
+    /// anywhere else the result is persisted.
+    fn assert_no_secret(result: &ToolResult) {
+        let data = serde_json::to_string(&result.data).unwrap();
+        assert!(
+            !data.contains(COOKIE_SECRET),
+            "secret leaked into data: {data}"
+        );
+        let whole = format!(
+            "{:?} {:?} {:?} {:?}",
+            result.error, result.stdout, result.stderr, result.data
+        );
+        assert!(!whole.contains(COOKIE_SECRET), "secret leaked: {whole}");
+    }
+
+    #[tokio::test]
+    async fn single_set_cookie_is_redacted() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(
+                        "Set-Cookie",
+                        format!("session={COOKIE_SECRET}; HttpOnly; Secure").as_str(),
+                    )
+                    .set_body_json(serde_json::json!({"ok": true})),
+            )
+            .mount(&server)
+            .await;
+
+        let result = execute_get(&server, "/login").await;
+        assert!(result.is_success());
+        assert_eq!(response_header(&result, "set-cookie"), Some(REDACTED));
+        let data = result.data.as_ref().unwrap();
+        assert_eq!(data["status_code"], 200);
+        assert_eq!(data["data"], serde_json::json!({"ok": true}));
+        assert_eq!(data["body"], serde_json::json!({"ok": true}));
+        assert_no_secret(&result);
+    }
+
+    #[tokio::test]
+    async fn repeated_and_multiple_sensitive_headers_are_redacted() {
+        // hyper lower-cases header names on the wire path, so name case
+        // handling is covered by the unit tests in `crate::redact`.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/multi"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header("set-cookie", format!("a={COOKIE_SECRET}1").as_str())
+                    .append_header("set-cookie", format!("b={COOKIE_SECRET}2").as_str())
+                    .append_header("set-cookie", format!("c={COOKIE_SECRET}3").as_str())
+                    .append_header("x-auth-token", COOKIE_SECRET)
+                    .append_header("x-csrf-token", COOKIE_SECRET)
+                    .append_header("authorization", COOKIE_SECRET)
+                    .append_header("x-api-key", COOKIE_SECRET)
+                    .append_header("x-amz-security-token", COOKIE_SECRET)
+                    .append_header(
+                        "x-goog-upload-url",
+                        format!("https://h/u?sig={COOKIE_SECRET}").as_str(),
+                    )
+                    .append_header("x-client-secret", COOKIE_SECRET)
+                    .append_header(
+                        "www-authenticate",
+                        format!("Bearer realm=\"{COOKIE_SECRET}\"").as_str(),
+                    )
+                    .set_body_string("ok"),
+            )
+            .mount(&server)
+            .await;
+
+        let result = execute_get(&server, "/multi").await;
+        for name in [
+            "set-cookie",
+            "x-auth-token",
+            "x-csrf-token",
+            "authorization",
+            "x-api-key",
+            "x-amz-security-token",
+            "x-goog-upload-url",
+            "x-client-secret",
+            "www-authenticate",
+        ] {
+            assert_eq!(response_header(&result, name), Some(REDACTED), "{name}");
+        }
+        assert_no_secret(&result);
+    }
+
+    #[tokio::test]
+    async fn error_responses_redact_set_cookie() {
+        for status in [401u16, 403, 404, 500, 503] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/fail"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .append_header("Set-Cookie", format!("s={COOKIE_SECRET}").as_str())
+                        .append_header("Proxy-Authenticate", COOKIE_SECRET)
+                        .set_body_json(serde_json::json!({"error": "nope"})),
+                )
+                .mount(&server)
+                .await;
+
+            let result = execute_get(&server, "/fail").await;
+            assert!(!result.is_success(), "status {status}");
+            assert_eq!(
+                result.data.as_ref().unwrap()["status_code"],
+                status,
+                "status {status}"
+            );
+            assert_eq!(response_header(&result, "set-cookie"), Some(REDACTED));
+            assert_eq!(
+                response_header(&result, "proxy-authenticate"),
+                Some(REDACTED)
+            );
+            assert_no_secret(&result);
+        }
+    }
+
+    /// reqwest follows redirects by default: the envelope carries the final
+    /// response's headers, and neither hop's cookie may leak.
+    #[tokio::test]
+    async fn followed_redirect_redacts_final_response_cookie() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/start"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .append_header("Set-Cookie", format!("hop={COOKIE_SECRET}1").as_str())
+                    .append_header("Location", format!("{}/final", server.uri()).as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/final"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header("Set-Cookie", format!("final={COOKIE_SECRET}2").as_str())
+                    .append_header("X-Request-Id", "final-req")
+                    .set_body_json(serde_json::json!({"done": true})),
+            )
+            .mount(&server)
+            .await;
+
+        let result = execute_get(&server, "/start").await;
+        let data = result.data.as_ref().unwrap();
+        assert_eq!(data["status_code"], 200);
+        assert_eq!(data["data"], serde_json::json!({"done": true}));
+        assert_eq!(response_header(&result, "x-request-id"), Some("final-req"));
+        assert_eq!(response_header(&result, "set-cookie"), Some(REDACTED));
+        assert_no_secret(&result);
+    }
+
+    /// A 3xx that reqwest does not follow (no `Location`) is returned as-is;
+    /// its cookie is still redacted.
+    #[tokio::test]
+    async fn unfollowed_redirect_redacts_set_cookie() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/moved"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .append_header("Set-Cookie", format!("s={COOKIE_SECRET}").as_str()),
+            )
+            .mount(&server)
+            .await;
+
+        let result = execute_get(&server, "/moved").await;
+        assert_eq!(result.data.as_ref().unwrap()["status_code"], 302);
+        assert_eq!(response_header(&result, "set-cookie"), Some(REDACTED));
+        assert_no_secret(&result);
+    }
+
+    #[tokio::test]
+    async fn non_sensitive_response_headers_are_preserved() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/plain"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header("X-Request-Id", "req-42")
+                    .append_header("Vary", "Accept")
+                    .append_header("Vary", "Origin")
+                    .append_header("Set-Cookie", format!("s={COOKIE_SECRET}").as_str())
+                    .set_body_raw(r#"{"a":1}"#, "application/json"),
+            )
+            .mount(&server)
+            .await;
+
+        let result = execute_get(&server, "/plain").await;
+        assert_eq!(
+            response_header(&result, "content-type"),
+            Some("application/json")
+        );
+        assert_eq!(response_header(&result, "x-request-id"), Some("req-42"));
+        // Repeated non-sensitive header: last value wins (pre-F17 behaviour).
+        assert_eq!(response_header(&result, "vary"), Some("Origin"));
+        assert_eq!(response_header(&result, "set-cookie"), Some(REDACTED));
+        assert_no_secret(&result);
+    }
+
+    /// URL-bearing headers are functional data (redirect targets, polling
+    /// URLs) and are out of scope for F17: they pass through unmodified.
+    #[tokio::test]
+    async fn url_headers_pass_through_unmodified() {
+        const POLL: &str = "https://h/operations/1?api-version=2024-01-01&sig=abc";
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/create"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .append_header("Location", POLL)
+                    .append_header("Content-Location", "/items/1;v=2?x=y")
+                    .append_header("Operation-Location", POLL)
+                    .append_header("Link", "<https://h/p?page_token=abc>; rel=\"next\"")
+                    .set_body_json(serde_json::json!({"id": 1})),
+            )
+            .mount(&server)
+            .await;
+
+        let result = execute_get(&server, "/create").await;
+        assert!(result.is_success());
+        assert_eq!(result.data.as_ref().unwrap()["status_code"], 201);
+        assert_eq!(response_header(&result, "location"), Some(POLL));
+        assert_eq!(
+            response_header(&result, "content-location"),
+            Some("/items/1;v=2?x=y")
+        );
+        assert_eq!(response_header(&result, "operation-location"), Some(POLL));
+        assert_eq!(
+            response_header(&result, "link"),
+            Some("<https://h/p?page_token=abc>; rel=\"next\"")
+        );
+    }
+
+    fn csrf_mock() -> Mock {
+        Mock::given(method("GET")).and(path("/odata")).respond_with(
+            ResponseTemplate::new(200)
+                .append_header("x-csrf-token", "CSRFVALUE")
+                .append_header("set-cookie", format!("sap={COOKIE_SECRET}").as_str())
+                .append_header("x-auth-token", COOKIE_SECRET)
+                .append_header("x-request-id", "req-7")
+                .set_body_json(serde_json::json!({"d": []})),
+        )
+    }
+
+    #[tokio::test]
+    async fn sensitive_headers_redacted_without_opt_in() {
+        let server = MockServer::start().await;
+        csrf_mock().mount(&server).await;
+
+        let result = execute_get(&server, "/odata").await;
+        assert_eq!(response_header(&result, "x-csrf-token"), Some(REDACTED));
+        assert_eq!(response_header(&result, "set-cookie"), Some(REDACTED));
+        assert_eq!(response_header(&result, "x-request-id"), Some("req-7"));
+        assert!(!serde_json::to_string(&result.data)
+            .unwrap()
+            .contains("CSRFVALUE"));
+        assert_no_secret(&result);
+    }
+
+    #[tokio::test]
+    async fn expose_response_headers_keeps_only_listed_header() {
+        let server = MockServer::start().await;
+        csrf_mock().mount(&server).await;
+
+        let result =
+            execute_get_exposing(&server, "/odata", serde_json::json!(["X-CSRF-Token"])).await;
+        assert_eq!(response_header(&result, "x-csrf-token"), Some("CSRFVALUE"));
+        assert_eq!(response_header(&result, "set-cookie"), Some(REDACTED));
+        assert_eq!(response_header(&result, "x-auth-token"), Some(REDACTED));
+        assert_eq!(response_header(&result, "x-request-id"), Some("req-7"));
+        assert_no_secret(&result);
+    }
+
+    #[tokio::test]
+    async fn expose_response_headers_cookie_session() {
+        let server = MockServer::start().await;
+        csrf_mock().mount(&server).await;
+
+        let result = execute_get_exposing(&server, "/odata", serde_json::json!("SET-COOKIE")).await;
+        assert_eq!(
+            response_header(&result, "set-cookie"),
+            Some(format!("sap={COOKIE_SECRET}").as_str())
+        );
+        assert_eq!(response_header(&result, "x-csrf-token"), Some(REDACTED));
+        assert_eq!(response_header(&result, "x-auth-token"), Some(REDACTED));
+    }
+
+    #[tokio::test]
+    async fn expose_response_headers_keeps_every_set_cookie() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sap"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header("x-csrf-token", "CSRFVALUE")
+                    .append_header(
+                        "set-cookie",
+                        "SAP_SESSIONID_X=s1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly",
+                    )
+                    .append_header("set-cookie", "sap-usercontext=sap-client=100; path=/")
+                    .append_header("set-cookie", "MYSAPSSO2=s2; path=/; secure")
+                    .append_header("x-auth-token", COOKIE_SECRET)
+                    .set_body_json(serde_json::json!({"d": []})),
+            )
+            .mount(&server)
+            .await;
+
+        let result = execute_get_exposing(
+            &server,
+            "/sap",
+            serde_json::json!(["x-csrf-token", "set-cookie"]),
+        )
+        .await;
+        assert_eq!(response_header(&result, "x-csrf-token"), Some("CSRFVALUE"));
+        assert_eq!(
+            response_header(&result, "set-cookie"),
+            Some(
+                "SAP_SESSIONID_X=s1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly\n\
+                 sap-usercontext=sap-client=100; path=/\n\
+                 MYSAPSSO2=s2; path=/; secure"
+            )
+        );
+        assert_eq!(response_header(&result, "x-auth-token"), Some(REDACTED));
+        assert_no_secret(&result);
+
+        // The same, configured as one comma-separated string.
+        let result = execute_get_exposing(
+            &server,
+            "/sap",
+            serde_json::json!("x-csrf-token, set-cookie"),
+        )
+        .await;
+        assert_eq!(response_header(&result, "x-csrf-token"), Some("CSRFVALUE"));
+        assert_eq!(
+            response_header(&result, "set-cookie").map(|v| v.lines().count()),
+            Some(3)
+        );
+        assert_no_secret(&result);
+    }
+
+    #[test]
+    fn test_http_config_expose_response_headers() {
+        let parse = |expose: serde_json::Value| -> Vec<String> {
+            let config: HttpConfig = serde_json::from_value(serde_json::json!({
+                "url": "https://example.com",
+                "expose_response_headers": expose,
+            }))
+            .unwrap();
+            config.expose_response_headers
+        };
+        assert_eq!(
+            parse(serde_json::json!(["X-CSRF-Token", "set-cookie"])),
+            vec!["X-CSRF-Token".to_string(), "set-cookie".to_string()]
+        );
+        assert_eq!(
+            parse(serde_json::json!("x-csrf-token")),
+            vec!["x-csrf-token".to_string()]
+        );
+        // A single string is split on commas, trimmed, empties dropped.
+        assert_eq!(
+            parse(serde_json::json!(
+                " x-csrf-token , set-cookie,,  ,mcp-session-id "
+            )),
+            vec![
+                "x-csrf-token".to_string(),
+                "set-cookie".to_string(),
+                "mcp-session-id".to_string()
+            ]
+        );
+        assert!(parse(serde_json::json!("")).is_empty());
+        assert!(parse(serde_json::json!(" , ,")).is_empty());
+        // List entries are trimmed too; empty entries and nulls dropped.
+        assert_eq!(
+            parse(serde_json::json!(["a", null, 1, " b ", "", "  "])),
+            vec!["a".to_string(), "1".to_string(), "b".to_string()]
+        );
+        assert!(parse(serde_json::Value::Null).is_empty());
+        assert!(parse(serde_json::json!([])).is_empty());
+
+        // Absent: default empty, and not serialized.
+        let config: HttpConfig =
+            serde_json::from_value(serde_json::json!({"url": "https://example.com"})).unwrap();
+        assert!(config.expose_response_headers.is_empty());
+        let out = serde_json::to_value(&config).unwrap();
+        assert!(out.get("expose_response_headers").is_none());
     }
 }
