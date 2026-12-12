@@ -179,6 +179,126 @@ pub fn redact_url(s: &str) -> String {
     out
 }
 
+/// Response header names whose values carry credentials or session state
+/// (noetl/tools finding F17).  Matched after [`normalize_header_name`]
+/// (ASCII lower-case, `_` -> `-`); see [`is_sensitive_response_header`],
+/// which also applies [`SENSITIVE_RESPONSE_HEADER_SUFFIXES`].
+pub const SENSITIVE_RESPONSE_HEADERS: &[&str] = &[
+    "set-cookie",
+    "set-cookie2",
+    "cookie",
+    "authorization",
+    "proxy-authorization",
+    "www-authenticate",
+    "proxy-authenticate",
+    "authentication-info",
+    "proxy-authentication-info",
+    "x-auth-token",
+    "x-access-token",
+    "x-refresh-token",
+    "x-session-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-api-key",
+    "apikey",
+    "x-apikey",
+    "x-amz-security-token",
+    "x-goog-upload-url",
+    "mcp-session-id",
+    "session-id",
+    "sessionid",
+    "x-session-id",
+    "x-sessionid",
+];
+
+/// Any response header whose normalised name ends in one of these, with at
+/// least one character before the suffix, is sensitive too, e.g.
+/// `x-goog-iam-authorization-token`, `x-client-secret`, `x_auth_token`,
+/// `x-upstream-session-id`, `foo_session_id`, `x-amzn-remapped-authorization`,
+/// `x-forwarded-authorization`.
+pub const SENSITIVE_RESPONSE_HEADER_SUFFIXES: &[&str] = &[
+    "-token",
+    "-secret",
+    "-password",
+    "-api-key",
+    "-session-id",
+    "-authorization",
+];
+
+/// ASCII lower-case a header name and turn `_` into `-`, so `X_Auth_Token`
+/// and `x-auth-token` are the same name for the sensitivity check.
+pub fn normalize_header_name(name: &str) -> String {
+    name.bytes()
+        .map(|b| match b {
+            b'_' => '-',
+            b => b.to_ascii_lowercase() as char,
+        })
+        .collect()
+}
+
+/// Whether an HTTP response header's value must not be persisted: after
+/// [`normalize_header_name`], an exact match against
+/// [`SENSITIVE_RESPONSE_HEADERS`], or a name that ends in one of
+/// [`SENSITIVE_RESPONSE_HEADER_SUFFIXES`] and is longer than the suffix.
+pub fn is_sensitive_response_header(name: &str) -> bool {
+    let name = normalize_header_name(name);
+    SENSITIVE_RESPONSE_HEADERS.contains(&name.as_str())
+        || SENSITIVE_RESPONSE_HEADER_SUFFIXES
+            .iter()
+            .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
+}
+
+/// Collect response headers into a name -> value map that is safe to store
+/// in step data and the event table.
+///
+/// * Every header name is kept (lower-case, as `HeaderMap` stores it).
+/// * A header listed in `expose` (compared after [`normalize_header_name`],
+///   so case-insensitive with `_` treated as `-`; surrounding whitespace
+///   ignored) keeps its raw value, even if it is sensitive.  This is the
+///   per-step opt-in (`expose_response_headers` in the http tool config).
+///   If it is sent several times, every value is kept, in order, joined
+///   with `"\n"` (not `", "`: a `Set-Cookie` value can itself contain
+///   commas, e.g. in `Expires=`).
+/// * Otherwise, sensitive headers ([`is_sensitive_response_header`]) map to
+///   [`REDACTED`]; no part of any of their values is kept, and a repeated
+///   one is a single [`REDACTED`].
+/// * Otherwise the value is kept as is; a repeated header is one entry
+///   holding its last value (the behaviour before F17).
+/// * URL-bearing headers (`Location`, `Content-Location`, `Link`, ...) are
+///   not sensitive by name and pass through unmodified.
+/// * `HeaderValue::to_str` accepts only visible ASCII and tab, so a value
+///   containing any other byte (including valid non-ASCII UTF-8) becomes an
+///   empty string, unless the header is redacted.
+pub fn redact_response_headers(
+    headers: &reqwest::header::HeaderMap,
+    expose: &[String],
+) -> std::collections::HashMap<String, String> {
+    let expose: Vec<String> = expose
+        .iter()
+        .map(|e| normalize_header_name(e.trim()))
+        .collect();
+    let mut out = std::collections::HashMap::with_capacity(headers.keys_len());
+    for (name, value) in headers {
+        let name = name.as_str();
+        let raw = || value.to_str().unwrap_or("").to_string();
+        if expose.contains(&normalize_header_name(name)) {
+            // Exposed: keep every value of a repeated header.
+            out.entry(name.to_string())
+                .and_modify(|v: &mut String| {
+                    v.push('\n');
+                    v.push_str(&raw());
+                })
+                .or_insert_with(raw);
+        } else if is_sensitive_response_header(name) {
+            out.insert(name.to_string(), REDACTED.to_string());
+        } else {
+            // Repeated header: the last value wins.
+            out.insert(name.to_string(), raw());
+        }
+    }
+    out
+}
+
 /// Position and length of the first `?`, `#`, `%3F`/`%3f` or `%23` in `s`.
 fn find_marker(s: &str) -> Option<(usize, usize)> {
     let bytes = s.as_bytes();
@@ -479,5 +599,403 @@ mod tests {
         let text = format!("boom {raw} for url ({raw})");
         let out = redact_error_text(&text, raw, || unreachable!());
         assert!(!out.contains(URL_SECRET), "{out}");
+    }
+
+    // --- response header redaction (F17) ---------------------------------
+
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+    fn header_map(pairs: &[(&str, &[u8])]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_bytes(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    fn no_expose() -> Vec<String> {
+        Vec::new()
+    }
+
+    #[test]
+    fn sensitive_response_header_names_match_case_insensitively() {
+        for name in SENSITIVE_RESPONSE_HEADERS {
+            assert!(is_sensitive_response_header(name), "{name}");
+            assert!(
+                is_sensitive_response_header(&name.to_ascii_uppercase()),
+                "{name}"
+            );
+        }
+        for name in [
+            "Set-Cookie",
+            "SET-COOKIE2",
+            "Cookie",
+            "Authorization",
+            "Proxy-Authorization",
+            "Www-Authenticate",
+            "Proxy-Authenticate",
+            "Authentication-Info",
+            "Proxy-Authentication-Info",
+            "X-Auth-Token",
+            "X-Access-Token",
+            "X-Refresh-Token",
+            "X-Session-Token",
+            "X-CSRF-Token",
+            "X-Xsrf-Token",
+            "X-API-Key",
+            "X-Amz-Security-Token",
+            "X-Goog-Upload-URL",
+        ] {
+            assert!(is_sensitive_response_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn session_id_and_apikey_names_are_sensitive() {
+        for name in [
+            "mcp-session-id",
+            "Mcp-Session-Id",
+            "session-id",
+            "Session-ID",
+            "sessionid",
+            "SessionId",
+            "x-session-id",
+            "X-Session-Id",
+            "x-sessionid",
+            "X-SessionId",
+            "x_sessionid",
+            "apikey",
+            "ApiKey",
+            "x-apikey",
+            "X-APIKEY",
+        ] {
+            assert!(is_sensitive_response_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn underscore_names_are_normalised() {
+        assert_eq!(normalize_header_name("X_Auth_Token"), "x-auth-token");
+        for name in [
+            "x_auth_token",
+            "X_AUTH_TOKEN",
+            "x_api_key",
+            "x_csrf_token",
+            "set_cookie",
+            "mcp_session_id",
+            "session_id",
+            "x_session_id",
+            "x_apikey",
+            "x_client_secret",
+            "x_db_password",
+            "x_partner_api_key",
+            "x-mixed_token",
+        ] {
+            assert!(is_sensitive_response_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn sensitive_response_header_suffix_rule() {
+        for name in [
+            "x-goog-iam-authorization-token",
+            "X-Custom-Token",
+            "x-next-page-token",
+            "x-client-secret",
+            "X-Webhook-SECRET",
+            "x-db-password",
+            "X-Admin-Password",
+            "x-partner-api-key",
+            "X-Service-API-KEY",
+            "x-upstream-session-id",
+            "X-Upstream-Session-Id",
+            "foo_session_id",
+            "a-session-id",
+            "x-amzn-Remapped-Authorization",
+            "X-Forwarded-Authorization",
+            "x_forwarded_authorization",
+            "a-authorization",
+        ] {
+            assert!(is_sensitive_response_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn ordinary_response_headers_are_not_sensitive() {
+        for name in [
+            "content-type",
+            "Content-Length",
+            "x-request-id",
+            "location",
+            "content-location",
+            "link",
+            "refresh",
+            "operation-location",
+            "azure-asyncoperation",
+            "cookie-policy",
+            "set-cookies",
+            "x-auth",
+            "x-tokens",
+            "x-token-count",
+            "token",
+            "x-secrets",
+            "x-password-policy",
+            "x-api-keys",
+            "api-key-id",
+            "authorization-hint",
+            // Bare suffixes need a prefix.
+            "-token",
+            "_token",
+            "-session-id",
+            "_session_id",
+            "-authorization",
+            "_authorization",
+            // -authorization near-misses.
+            "x-authorization-hint",
+            "x-authorizations",
+            "x-authorization-id",
+            "x-forwarded-authorization-status",
+            "xauthorization",
+            // x-sessionid near-misses.
+            "x-sessionids",
+            "x-sessionid-hint",
+            // session-id / apikey near-misses.
+            "x-session-ids",
+            "x-session-idle",
+            "session-id-hint",
+            "x-sessionid-count",
+            "sessionids",
+            "x-session",
+            "session",
+            "x-session-identifier",
+            "apikeys",
+            "x-apikey-id",
+            "apikey-hint",
+            "x_api_keys",
+            "x_token_count",
+            "",
+        ] {
+            assert!(!is_sensitive_response_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn redact_response_headers_masks_every_sensitive_header() {
+        let names: Vec<&str> = SENSITIVE_RESPONSE_HEADERS
+            .iter()
+            .copied()
+            .chain([
+                "x-custom-token",
+                "x-client-secret",
+                "x-db-password",
+                "x-partner-api-key",
+                "x-upstream-session-id",
+                "x_auth_token",
+                "foo_session_id",
+            ])
+            .collect();
+        let pairs: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|n| (*n, b"HDRSECRET".as_slice()))
+            .collect();
+        let out = redact_response_headers(&header_map(&pairs), &no_expose());
+        assert_eq!(out.len(), names.len());
+        for name in &names {
+            assert_eq!(out.get(*name).map(String::as_str), Some(REDACTED), "{name}");
+        }
+        assert!(!format!("{out:?}").contains("HDRSECRET"));
+    }
+
+    #[test]
+    fn redact_response_headers_preserves_ordinary_headers() {
+        let out = redact_response_headers(
+            &header_map(&[
+                ("Content-Type", b"application/json; charset=utf-8"),
+                ("X-Request-Id", b"req-123"),
+                ("set-cookies", b"not-a-cookie"),
+                ("x-auth", b"visible"),
+            ]),
+            &no_expose(),
+        );
+        assert_eq!(out.len(), 4);
+        assert_eq!(
+            out.get("content-type").map(String::as_str),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(out.get("x-request-id").map(String::as_str), Some("req-123"));
+        assert_eq!(
+            out.get("set-cookies").map(String::as_str),
+            Some("not-a-cookie")
+        );
+        assert_eq!(out.get("x-auth").map(String::as_str), Some("visible"));
+    }
+
+    #[test]
+    fn redact_response_headers_repeated_ordinary_header_keeps_last_value() {
+        let out = redact_response_headers(
+            &header_map(&[
+                ("vary", b"Accept"),
+                ("Vary", b"Origin"),
+                ("x-request-id", b"r1"),
+            ]),
+            &no_expose(),
+        );
+        assert_eq!(out.get("vary").map(String::as_str), Some("Origin"));
+        assert_eq!(out.get("x-request-id").map(String::as_str), Some("r1"));
+    }
+
+    #[test]
+    fn redact_response_headers_collapses_repeated_sensitive_headers() {
+        let out = redact_response_headers(
+            &header_map(&[
+                ("Set-Cookie", b"session=HDRSECRET1; HttpOnly"),
+                ("set-cookie", b"csrf=HDRSECRET2"),
+                ("SET-COOKIE", b"\xffHDRSECRET3"),
+                ("content-type", b"text/plain"),
+            ]),
+            &no_expose(),
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.get("set-cookie").map(String::as_str), Some(REDACTED));
+        assert_eq!(
+            out.get("content-type").map(String::as_str),
+            Some("text/plain")
+        );
+        assert!(!format!("{out:?}").contains("HDRSECRET"));
+    }
+
+    #[test]
+    fn redact_response_headers_non_visible_ascii_values() {
+        let out = redact_response_headers(
+            &header_map(&[
+                ("x-binary", b"\xff\xfe"),
+                ("x-utf8", "caf\u{e9}".as_bytes()),
+                ("x-auth-token", b"\xffHDRSECRET"),
+            ]),
+            &no_expose(),
+        );
+        assert_eq!(out.get("x-binary").map(String::as_str), Some(""));
+        assert_eq!(out.get("x-utf8").map(String::as_str), Some(""));
+        assert_eq!(out.get("x-auth-token").map(String::as_str), Some(REDACTED));
+    }
+
+    #[test]
+    fn redact_response_headers_empty_map() {
+        assert!(redact_response_headers(&HeaderMap::new(), &no_expose()).is_empty());
+    }
+
+    #[test]
+    fn redact_response_headers_expose_opt_in() {
+        let headers = header_map(&[
+            ("x-csrf-token", b"CSRF123"),
+            ("set-cookie", b"session=HDRSECRET"),
+            ("x-auth-token", b"HDRSECRET"),
+            ("content-type", b"text/plain"),
+        ]);
+        // Case-insensitive, surrounding whitespace ignored.
+        let expose = vec![" X-CSRF-Token ".to_string()];
+        let out = redact_response_headers(&headers, &expose);
+        assert_eq!(out.get("x-csrf-token").map(String::as_str), Some("CSRF123"));
+        assert_eq!(out.get("set-cookie").map(String::as_str), Some(REDACTED));
+        assert_eq!(out.get("x-auth-token").map(String::as_str), Some(REDACTED));
+        assert_eq!(
+            out.get("content-type").map(String::as_str),
+            Some("text/plain")
+        );
+
+        // Default: nothing exposed.
+        let out = redact_response_headers(&headers, &no_expose());
+        assert_eq!(out.get("x-csrf-token").map(String::as_str), Some(REDACTED));
+        assert!(!format!("{out:?}").contains("HDRSECRET"));
+        assert!(!format!("{out:?}").contains("CSRF123"));
+    }
+
+    #[test]
+    fn redact_response_headers_expose_names_are_normalised() {
+        let headers = header_map(&[
+            ("x-csrf-token", b"CSRF123"),
+            ("set-cookie", b"session=s1"),
+            ("x-auth-token", b"HDRSECRET"),
+        ]);
+        // `_` is `-` and case is ignored, as in the sensitivity check.
+        let expose = vec!["X_CSRF_Token".to_string(), " set_cookie ".to_string()];
+        let out = redact_response_headers(&headers, &expose);
+        assert_eq!(out.get("x-csrf-token").map(String::as_str), Some("CSRF123"));
+        assert_eq!(
+            out.get("set-cookie").map(String::as_str),
+            Some("session=s1")
+        );
+        assert_eq!(out.get("x-auth-token").map(String::as_str), Some(REDACTED));
+        assert!(!format!("{out:?}").contains("HDRSECRET"));
+        // A near-miss name still exposes nothing.
+        let out = redact_response_headers(&headers, &["x_csrf_tokens".to_string()]);
+        assert_eq!(out.get("x-csrf-token").map(String::as_str), Some(REDACTED));
+    }
+
+    #[test]
+    fn redact_response_headers_exposed_repeated_header_keeps_all_values() {
+        let out = redact_response_headers(
+            &header_map(&[
+                (
+                    "set-cookie",
+                    b"SAP_SESSIONID_X=s1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly",
+                ),
+                ("x-csrf-token", b"CSRF123"),
+                ("Set-Cookie", b"sap-usercontext=sap-client=100; path=/"),
+                ("SET-COOKIE", b"MYSAPSSO2=s2; path=/; secure"),
+                ("vary", b"Accept"),
+                ("vary", b"Origin"),
+                ("x-auth-token", b"HDRSECRET1"),
+                ("x-auth-token", b"HDRSECRET2"),
+            ]),
+            &["SET-COOKIE".to_string(), "x-csrf-token".to_string()],
+        );
+        assert_eq!(
+            out.get("set-cookie").map(String::as_str),
+            Some(
+                "SAP_SESSIONID_X=s1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly\n\
+                 sap-usercontext=sap-client=100; path=/\n\
+                 MYSAPSSO2=s2; path=/; secure"
+            )
+        );
+        assert_eq!(out.get("x-csrf-token").map(String::as_str), Some("CSRF123"));
+        // Not exposed: last value wins / single REDACTED, as before.
+        assert_eq!(out.get("vary").map(String::as_str), Some("Origin"));
+        assert_eq!(out.get("x-auth-token").map(String::as_str), Some(REDACTED));
+        assert!(!format!("{out:?}").contains("HDRSECRET"));
+    }
+
+    #[test]
+    fn redact_response_headers_exposed_single_value_has_no_separator() {
+        let out = redact_response_headers(
+            &header_map(&[("set-cookie", b"a=1")]),
+            &["set-cookie".to_string()],
+        );
+        assert_eq!(out.get("set-cookie").map(String::as_str), Some("a=1"));
+    }
+
+    #[test]
+    fn redact_response_headers_url_headers_pass_through() {
+        let url = "https://u:p@h/x;jsessionid=1?code=2#access_token=3";
+        let out = redact_response_headers(
+            &header_map(&[
+                ("Location", url.as_bytes()),
+                ("Content-Location", b"/docs/1?v=2"),
+                ("Link", b"<https://h/p?page_token=abc>; rel=\"next\""),
+            ]),
+            &no_expose(),
+        );
+        assert_eq!(out.get("location").map(String::as_str), Some(url));
+        assert_eq!(
+            out.get("content-location").map(String::as_str),
+            Some("/docs/1?v=2")
+        );
+        assert_eq!(
+            out.get("link").map(String::as_str),
+            Some("<https://h/p?page_token=abc>; rel=\"next\"")
+        );
     }
 }
