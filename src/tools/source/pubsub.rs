@@ -215,10 +215,13 @@ impl PubSubClient {
         } else {
             ""
         };
-        ToolError::ExecutionFailed(format!(
-            "subscription[pubsub] {} HTTP {}: {}{}",
-            verb, status, detail, hint
-        ))
+        publish_error(
+            !hint.is_empty(),
+            format!(
+                "subscription[pubsub] {} HTTP {}: {}{}",
+                verb, status, detail, hint
+            ),
+        )
     }
 
     /// POST `body` to `{resource}:{verb}` and decode the JSON response
@@ -294,13 +297,16 @@ impl PubSubClient {
                 // A connect error (refused, DNS, TLS handshake) never
                 // reached the server: nothing can have been published.
                 let hint = if e.is_connect() { "" } else { hint };
-                ToolError::ExecutionFailed(format!(
-                    "subscription[pubsub] {} {}: {}{}",
-                    verb,
-                    what,
-                    redact::reqwest_error_without_url(e),
-                    hint
-                ))
+                publish_error(
+                    !hint.is_empty(),
+                    format!(
+                        "subscription[pubsub] {} {}: {}{}",
+                        verb,
+                        what,
+                        redact::reqwest_error_without_url(e),
+                        hint
+                    ),
+                )
             }
         };
         let resp = self
@@ -321,7 +327,7 @@ impl PubSubClient {
         let mut text: Vec<u8> = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| transport("decode", e))? {
             if chunk.len() > PUBLISH_RESPONSE_MAX_BYTES - text.len() {
-                return Err(ToolError::ExecutionFailed(format!(
+                return Err(ToolError::AmbiguousSideEffect(format!(
                     "subscription[pubsub] {} decode: response body over {} bytes{}",
                     verb, PUBLISH_RESPONSE_MAX_BYTES, hint
                 )));
@@ -332,7 +338,7 @@ impl PubSubClient {
             return Ok(serde_json::json!({}));
         }
         let value: serde_json::Value = serde_json::from_slice(&text).map_err(|e| {
-            ToolError::ExecutionFailed(format!(
+            ToolError::AmbiguousSideEffect(format!(
                 "subscription[pubsub] {} decode: invalid JSON response ({} error at line {} \
                  column {}){}",
                 verb,
@@ -349,7 +355,7 @@ impl PubSubClient {
         })?;
         // A returned id must never reflect the credential we sent.
         if let Some(i) = reflected_token_index(&value, bearer) {
-            return Err(ToolError::ExecutionFailed(format!(
+            return Err(ToolError::AmbiguousSideEffect(format!(
                 "subscription[pubsub] publish response messageIds[{}] is not a \
                  plausible message id (not echoed){}",
                 i, hint
@@ -448,16 +454,28 @@ pub fn check_ack_request_size(verb: &str, body: &serde_json::Value) -> Result<()
 
 /// Timeout error for `verb`; a `publish` may still have been accepted.
 fn timeout_error(verb: &str, budget: Duration) -> ToolError {
-    ToolError::ExecutionFailed(format!(
-        "subscription[pubsub] {} timed out after {} ms{}",
-        verb,
-        budget.as_millis(),
-        if verb == "publish" {
-            PUBLISH_AMBIGUOUS_HINT
-        } else {
-            ""
-        }
-    ))
+    let publish = verb == "publish";
+    publish_error(
+        publish,
+        format!(
+            "subscription[pubsub] {} timed out after {} ms{}",
+            verb,
+            budget.as_millis(),
+            if publish { PUBLISH_AMBIGUOUS_HINT } else { "" }
+        ),
+    )
+}
+
+/// A failure whose outcome is unknown (`ambiguous`: a `publish` that may
+/// already have been committed) is a non-retryable
+/// [`ToolError::AmbiguousSideEffect`], so a step `retry:` block cannot
+/// republish; anything else stays a retryable `ExecutionFailed`.
+fn publish_error(ambiguous: bool, msg: String) -> ToolError {
+    if ambiguous {
+        ToolError::AmbiguousSideEffect(msg)
+    } else {
+        ToolError::ExecutionFailed(msg)
+    }
 }
 
 /// JSON type name of `v`, for errors that must not echo the value.
@@ -478,7 +496,7 @@ fn json_type(v: &serde_json::Value) -> &'static str {
 fn parse_message_ids(resp: &serde_json::Value, expected: usize) -> Result<Vec<String>, ToolError> {
     const HINT: &str = "(the messages may still have been published)";
     let fail = |what: String| {
-        Err(ToolError::ExecutionFailed(format!(
+        Err(ToolError::AmbiguousSideEffect(format!(
             "subscription[pubsub] publish response {} {}",
             what, HINT
         )))
@@ -551,6 +569,55 @@ fn plausible_message_id(id: &str) -> bool {
         && !lower.starts_with("ya29.")
         && !lower.starts_with("bearer")
         && !lower.starts_with("eyj") // JWT header
+}
+
+/// Largest server-returned `ackId` copied into output / acknowledge bodies.
+const ACK_ID_MAX_BYTES: usize = 4096;
+
+/// Whether a server-assigned poll id (`ackId` / `messageId`) is safe to put
+/// into tool output: bounded, no whitespace / control characters, not
+/// URL-shaped and not containing the bearer token that was sent.  Opaque
+/// ackId characters (`-_+/=:`) are allowed — the emulator uses
+/// `projects/p/subscriptions/s:1`.
+fn safe_server_id(id: &str, max: usize, bearer: Option<&str>) -> bool {
+    let token = bearer.map(|b| b.strip_prefix("Bearer ").unwrap_or(b));
+    id.len() <= max
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !id.contains("://")
+        && reqwest::Url::parse(id).is_err()
+        && token.map_or(true, |t| t.is_empty() || !id.contains(t))
+}
+
+/// Validate every string `ackId` / `message.messageId` in a pull response.
+/// Errors carry only the index, never a value.
+fn validate_pulled_ids(
+    received: &[serde_json::Value],
+    bearer: Option<&str>,
+) -> Result<(), ToolError> {
+    for (i, rm) in received.iter().enumerate() {
+        let bad = |what: &str| {
+            Err(ToolError::ExecutionFailed(format!(
+                "subscription[pubsub] pull response receivedMessages[{}] has an implausible \
+                 {} (not echoed); nothing was acknowledged",
+                i, what
+            )))
+        };
+        if let Some(a) = rm.get("ackId").and_then(|v| v.as_str()) {
+            if !safe_server_id(a, ACK_ID_MAX_BYTES, bearer) {
+                return bad("ackId");
+            }
+        }
+        if let Some(m) = rm
+            .get("message")
+            .and_then(|m| m.get("messageId"))
+            .and_then(|v| v.as_str())
+        {
+            if !(safe_server_id(m, MESSAGE_ID_MAX_BYTES, bearer) && plausible_message_id(m)) {
+                return bad("messageId");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pick the auth mode.  Emulator mode wins over a configured token, so a
@@ -942,6 +1009,10 @@ impl SourceClient for PubSubSource {
             .cloned()
             .unwrap_or_default();
 
+        // Server-assigned ids go into tool output and the acknowledge body:
+        // fail closed (nothing acked, no value echoed) on an implausible one.
+        validate_pulled_ids(&received, bearer.as_deref())?;
+
         let mut messages: Vec<PolledMessage> = Vec::with_capacity(received.len());
         let mut ack_ids: Vec<String> = Vec::with_capacity(received.len());
 
@@ -991,7 +1062,7 @@ impl SourceClient for PubSubSource {
                 headers: normalize_headers(header_entries),
                 attributes,
                 metadata: serde_json::json!({
-                    "messageId": msg.get("messageId").cloned().unwrap_or(serde_json::Value::Null),
+                    "messageId": msg.get("messageId").and_then(|v| v.as_str()).map_or(serde_json::Value::Null, |v| v.into()),
                     "publishTime": msg.get("publishTime").cloned().unwrap_or(serde_json::Value::Null),
                     "deliveryAttempt": rm.get("deliveryAttempt").cloned().unwrap_or(serde_json::Value::Null),
                     "ackId": ack_id,
@@ -2164,5 +2235,147 @@ mod tests {
         }
         assert!(resolve_resource("subscriptions", "subscription", "su", Some("p")).is_err());
         assert!(resolve_resource("topics", "topic", "abc", Some("p")).is_ok());
+    }
+
+    /// Codex R9 P1-1: publish failures whose outcome is unknown are
+    /// non-retryable `AmbiguousSideEffect`s (keeping the hint); failures known
+    /// to happen before transmission keep their retryable class.
+    #[tokio::test]
+    async fn ambiguous_publish_errors_are_not_retryable() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let msgs = [serde_json::json!({ "data": "eA==" })];
+        let ambiguous = [
+            ResponseTemplate::new(503),
+            ResponseTemplate::new(408),
+            ResponseTemplate::new(499),
+            ResponseTemplate::new(200).set_body_string("{not json"),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "messageIds": [] })),
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "messageIds": ["https://h/x"] })),
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "messageIds": ["1"] }))
+                .set_delay(Duration::from_millis(1500)),
+        ];
+        for resp in ambiguous {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(resp)
+                .mount(&server)
+                .await;
+            let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+            let e = c
+                .publish(
+                    "projects/p/topics/tpc",
+                    &msgs,
+                    Some(Duration::from_millis(300)),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(e, ToolError::AmbiguousSideEffect(_)), "{e}");
+            assert!(!e.is_retryable(), "{e}");
+            let text = e.to_string();
+            assert!(text.starts_with("Execution failed: "), "{text}");
+            assert!(text.contains("may still have been published"), "{text}");
+        }
+        // Definitive rejections stay ExecutionFailed.
+        for status in [400u16, 403, 404, 429] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let c = PubSubClient::new(Some(server.uri()), None).unwrap();
+            let e = c
+                .publish("projects/p/topics/tpc", &msgs, None)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, ToolError::ExecutionFailed(_)), "{e}");
+        }
+        // A connect error never reached the server: still retryable.
+        let c = PubSubClient::new(Some(refused_endpoint("")), None).unwrap();
+        let e = c
+            .publish("projects/p/topics/tpc", &msgs, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ToolError::ExecutionFailed(_)), "{e}");
+        assert!(e.is_retryable(), "{e}");
+        // Non-publish timeouts are unaffected.
+        assert!(matches!(
+            timeout_error("acknowledge", Duration::from_millis(5)),
+            ToolError::ExecutionFailed(_)
+        ));
+    }
+
+    /// A source whose client sends `Bearer tok-secret` to `endpoint`.
+    fn token_source(endpoint: String) -> PubSubSource {
+        PubSubSource {
+            subscription: "projects/p/subscriptions/sub".into(),
+            http: PubSubClient {
+                endpoint,
+                auth: PubSubAuth::Token("tok-secret".into()),
+                client: reqwest::Client::new(),
+            },
+        }
+    }
+
+    async fn pull_one(
+        ack_id: &str,
+        message_id: &str,
+    ) -> (wiremock::MockServer, Result<PollOutcome, ToolError>) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "receivedMessages": [
+                    { "ackId": ack_id, "message": { "messageId": message_id, "data": "eA==" } }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let out = token_source(server.uri()).poll(&on_success(200)).await;
+        (server, out)
+    }
+
+    /// Codex R9 P1-2: hostile pull ids fail closed, unechoed and unacked.
+    #[tokio::test]
+    async fn poll_rejects_hostile_ids_without_echo() {
+        let long = "A".repeat(ACK_ID_MAX_BYTES + 1);
+        for (ack, mid, what) in [
+            ("xx-tok-secret-xx", "1", "ackId"),
+            ("https://u:pw@evil.example/x?sig=SECRETQ", "1", "ackId"),
+            ("ab cd", "1", "ackId"),
+            (long.as_str(), "1", "ackId"),
+            ("a1", "tok-secret", "messageId"),
+            ("a1", "https://evil.example/SECRETQ", "messageId"),
+            ("a1", "mailto:SECRETQ", "messageId"),
+        ] {
+            let (server, out) = pull_one(ack, mid).await;
+            let e = out.err().expect("hostile id accepted").to_string();
+            assert!(e.contains(&format!("implausible {}", what)), "{e}");
+            assert!(
+                !e.contains("tok-secret") && !e.contains("SECRETQ") && !e.contains("AAAA"),
+                "{e}"
+            );
+            assert_eq!(ack_requests(&server).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_accepts_realistic_ids() {
+        let b64 = format!("{}-_+/=", "RVNEUwYgVJxhZXN0LXBy".repeat(10));
+        for (ack, mid) in [
+            (b64.as_str(), "1234567890123456"),
+            ("projects/p/subscriptions/sub:1", "7"),
+        ] {
+            let (server, out) = pull_one(ack, mid).await;
+            let out = out.unwrap();
+            assert!(out.acked, "{:?}", out.ack_error);
+            assert_eq!(out.messages[0].id, mid);
+            assert_eq!(out.messages[0].ack_id.as_deref(), Some(ack));
+            assert_eq!(out.messages[0].metadata["messageId"], mid);
+            assert_eq!(ack_requests(&server).await, 1);
+        }
     }
 }

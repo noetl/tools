@@ -2762,7 +2762,12 @@ mod tests {
                 .await
                 .unwrap_err();
             let text = err.to_string();
-            assert!(matches!(err, ToolError::ExecutionFailed(_)), "{text}");
+            // 503 is ambiguous (may have been published): non-retryable.
+            if status == 503 {
+                assert!(matches!(err, ToolError::AmbiguousSideEffect(_)), "{text}");
+            } else {
+                assert!(matches!(err, ToolError::ExecutionFailed(_)), "{text}");
+            }
             assert!(text.contains(&format!("publish HTTP {}", status)), "{text}");
             assert!(!text.contains("tok-secret-123"), "token leaked: {text}");
             assert!(!text.contains("query-secret"), "URL query leaked: {text}");
@@ -3518,5 +3523,58 @@ mod tests {
             })
             .join();
         }
+    }
+
+    /// Codex R9 P1-1: a step `retry:` block never republishes after an
+    /// ambiguous (503) publish failure; a connect error is still retried.
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn registry_retry_does_not_republish_after_ambiguous_failure() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mut registry = crate::registry::ToolRegistry::new();
+        registry.register(SubscriptionTool::new());
+        let retry = crate::retry::RetryConfig::from_value(
+            &serde_json::json!({ "max_attempts": 3, "initial_delay_ms": 1 }),
+        )
+        .unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let mut cfg = tool_config(serde_json::json!({
+            "source": "pubsub", "operation": "publish",
+            "endpoint": server.uri(), "topic": "projects/p/topics/tpc", "data": "x",
+        }));
+        cfg.retry = Some(retry.clone());
+        let err = registry
+            .execute("subscription", &cfg, &ExecutionContext::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::AmbiguousSideEffect(_)), "{err}");
+        assert!(
+            err.to_string().contains("may still have been published"),
+            "{err}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // Unaffected: a connect-refused publish stays retryable.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let mut cfg = tool_config(serde_json::json!({
+            "source": "pubsub", "operation": "publish",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "topic": "projects/p/topics/tpc", "data": "x",
+        }));
+        cfg.retry = Some(retry);
+        let err = registry
+            .execute("subscription", &cfg, &ExecutionContext::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::ExecutionFailed(_)), "{err}");
+        assert!(err.is_retryable(), "{err}");
     }
 }

@@ -112,6 +112,16 @@ acknowledge may still have reached the server.  Ack the ids out of band
 (`operation: ack`) or let them redeliver, and keep consumers idempotent.
 `ack_error` is present only when the in-drain acknowledge failed.
 
+Server-returned `ackId` and `messageId` values are validated before they are
+used or copied into output: an `ackId` over 4096 bytes or a `messageId` over
+1024 bytes, either containing whitespace or control characters, `://`, a
+parseable URL, or the bearer token that was sent (and a credential-shaped
+`messageId`, as for `publish`) fails the poll with an error that names only
+the index and field, never the value.  Nothing from that batch is
+acknowledged, so the messages redeliver.  Opaque ackId characters such as
+`-`, `_`, `+`, `/`, `=` and `:` (emulator ackIds look like
+`projects/p/subscriptions/s:1`) are accepted.
+
 ## `publish`
 
 ```yaml
@@ -217,6 +227,14 @@ response), a 2xx body that is not valid JSON, and HTTP responses with status
 other 4xx responses (`400`, `401`, `403`, `404`, `413`, `429`, ...), which
 reject the request, nor to connect errors (connection refused, DNS or TLS
 handshake failure), where nothing reached the server.
+
+Those unknown-outcome failures are `ToolError::AmbiguousSideEffect` (shown as
+`Execution failed: ...`), which is **never retried** by a step `retry:`
+block, so a retry cannot republish messages that may already be committed.
+Retry such a publish yourself only if consumers deduplicate.  Failures known
+to happen before anything was sent (connect errors, configuration and
+validation errors) and definitive 4xx rejections keep their usual retry
+classification.
 
 ## `extend` (lease extension)
 
