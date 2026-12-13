@@ -22,7 +22,7 @@
 # worse than a failed build, which is why the verification below is an
 # assertion and not a log line.
 #
-# ALL OR NOTHING. Both new files are computed and verified in temp files first;
+# ALL OR NOTHING ON VALIDATION (a failed check never leaves a half-stamped tree; the two final writes are plain copies, not an atomic rename). Both new files are computed and verified in temp files first;
 # Cargo.toml and Cargo.lock are replaced only after every check has passed, so a
 # refusal never leaves a half-stamped checkout behind.
 #
