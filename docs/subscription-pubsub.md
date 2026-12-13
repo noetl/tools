@@ -28,7 +28,7 @@ These work the same way for every operation.
 | `project` | GCP project for short `subscription` / `topic` names. |
 | `subscription` | Full `projects/<p>/subscriptions/<s>`, or a short `<s>` combined with `project`.  Required for `poll` / `ack` / `nack` / `term` / `extend`, **not** for `publish`. |
 | `topic` | Full `projects/<p>/topics/<t>`, or a short `<t>` combined with `project`.  Required for `publish`. |
-| `timeout_ms` | Client deadline for `publish` / `extend`.  Unset or `0` uses the default: 30000 ms for `publish` and 10000 ms for `extend`.  Larger values are honored up to a cap of 600000 ms (the 5000 ms cap applies only to `poll`).  The deadline covers the whole call: credential acquisition (ADC), the request and reading the response.  **If a `publish` times out, you cannot tell whether it happened:** the server may already have accepted the messages, so retrying the step can publish them twice.  Make consumers idempotent, for example by deduplicating on an attribute. |
+| `timeout_ms` | Client deadline for `publish` / `extend`.  Unset or `0` uses the default: 30000 ms for `publish` and 10000 ms for `extend`.  Larger values are honored up to a cap of 600000 ms.  For `poll`, `timeout_ms` is the pull wait instead: capped at 5000 ms, and on real Pub/Sub always 5000 ms (lower values are raised), see [`poll`](#poll).  For `publish` / `extend`, the deadline covers the whole call: credential acquisition (ADC), the request and reading the response.  **If a `publish` times out, you cannot tell whether it happened:** the server may already have accepted the messages, so retrying the step can publish them twice.  Make consumers idempotent, for example by deduplicating on an attribute. |
 
 For `source: pubsub, operation: publish`, a top-level key that looks like a
 misspelled publish field is rejected rather than silently dropped; the error
@@ -96,9 +96,36 @@ that matters.
 
 ## `poll`
 
-Credential lookup and the `pull` are bounded by `timeout_ms + 500` ms (the
-buffer lets the server's own short wait return first, so `timeout_ms: 0` is
-still a usable 500 ms pull).  The whole poll is bounded by `timeout_ms + 1000`
+`timeout_ms` for `poll` is how long the pull may wait for messages.  It is
+capped at 5000 ms, and the effective value depends on the endpoint:
+
+| endpoint | effective `timeout_ms` | pull budget | whole poll |
+|---|---|---|---|
+| real Pub/Sub (no `endpoint`, or an `https://` `endpoint` / `PUBSUB_EMULATOR_HOST`) | always **5000** | 5.5 s | 6 s |
+| emulator (a plaintext `endpoint` / `PUBSUB_EMULATOR_HOST`: bare `host:port` or `http://`) | the configured value, including `0` (at most 5000) | `timeout_ms + 500` ms | `timeout_ms + 1000` ms |
+
+Only a plaintext value counts as the emulator.  An `https://` value in
+`endpoint` or `PUBSUB_EMULATOR_HOST` is treated as real Pub/Sub and gets the
+5000 ms floor.
+
+On real Pub/Sub, a value below 5000 is **raised** to 5000 (a warning is logged
+once per source the first time this happens; the single-shot `subscription`
+tool builds a new source for every step run, so there the warning repeats on
+each run of the step), and a value above it is
+**truncated** to 5000.  Set `timeout_ms: 5000`, or leave it unset; `10000`
+does not wait any longer.  The floor exists because a shorter synchronous
+pull against real Pub/Sub can lease the messages and release them without
+delivering them: the poll returns an empty drain, the backlog stays put, and
+nothing errors (noetl/tools#57).  It applies to every caller, including a
+worker runtime that passes its own `timeout_ms`.  The cost is only on an
+empty subscription, which now waits the full window; messages that arrive
+are returned at once.
+
+In the bounds below, `timeout_ms` is the **effective** value from the table
+above.  Credential lookup and the `pull` are bounded by `timeout_ms + 500` ms
+(the buffer lets the server's own short wait return first; on the emulator
+only, `timeout_ms: 0` is therefore still a usable 500 ms pull, while real
+Pub/Sub raises `0` to 5000).  The whole poll is bounded by `timeout_ms + 1000`
 ms, which reserves at least 500 ms for the in-drain `acknowledge` under
 `ack: on_success` / `auto`.  Any 2xx acknowledge counts
 as success, whatever its body.

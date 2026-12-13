@@ -6,7 +6,9 @@
 //! ADC token provider — no gRPC dependency.
 //!
 //! Bounded semantics: a synchronous pull with `maxMessages = batch` and a
-//! client-side deadline of `timeout_ms`.  When the deadline elapses with no
+//! client-side deadline of the effective `timeout_ms` (real Pub/Sub raises a
+//! short value to a 5000 ms floor, noetl/tools#57; the emulator keeps it) plus a
+//! 500 ms buffer.  When the deadline elapses with no
 //! messages the drain returns an empty batch (not an error) — exactly the
 //! bounded "fetch up to N / until empty / until timeout" contract.
 //!
@@ -19,6 +21,7 @@
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::auth::GcpAuth;
@@ -26,8 +29,8 @@ use crate::error::ToolError;
 use crate::redact;
 
 use super::{
-    decode_payload, normalize_headers, AckDisposition, AckReport, PollOptions, PollOutcome,
-    PolledMessage, SourceClient,
+    decode_payload, normalize_headers, pubsub_effective_timeout_ms, AckDisposition, AckReport,
+    PollOptions, PollOutcome, PolledMessage, SourceClient,
 };
 
 /// Pub/Sub scope (covered by the broader cloud-platform scope ADC returns).
@@ -140,6 +143,15 @@ impl PubSubClient {
             auth: select_auth(is_emulator, bearer_token, &host)?,
             client: reqwest::Client::new(),
         })
+    }
+
+    /// True when this client talks to the Pub/Sub **emulator**: a plaintext
+    /// `http://` endpoint or a bare `host:port` (explicit or from
+    /// `PUBSUB_EMULATOR_HOST`).  An `https://` endpoint, or no endpoint at
+    /// all, is real Pub/Sub.  Derived from the auth mode [`Self::new`]
+    /// selects, so the two can never disagree.
+    pub(crate) fn is_emulator(&self) -> bool {
+        matches!(self.auth, PubSubAuth::Emulator)
     }
 
     /// Resolve the `Authorization` header value, if any.
@@ -916,6 +928,9 @@ pub struct PubSubSource {
     /// Full subscription resource: `projects/<p>/subscriptions/<s>`.
     subscription: String,
     http: PubSubClient,
+    /// Set the first time the real-Pub/Sub poll floor raises a caller's
+    /// `timeout_ms`, so the warning is logged once per source, not per poll.
+    floor_warned: AtomicBool,
 }
 
 impl PubSubSource {
@@ -933,7 +948,25 @@ impl PubSubSource {
         Ok(Self {
             subscription,
             http: PubSubClient::new(endpoint, bearer_token)?,
+            floor_warned: AtomicBool::new(false),
         })
+    }
+
+    /// The poll wait to use for `requested`, after the real-Pub/Sub floor
+    /// (noetl/tools#57).  Warns once per source when the floor raises the
+    /// caller's value.
+    fn effective_timeout_ms(&self, requested: u64) -> u64 {
+        let effective = pubsub_effective_timeout_ms(requested, self.http.is_emulator());
+        if effective > requested && !self.floor_warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                requested_timeout_ms = requested,
+                effective_timeout_ms = effective,
+                "subscription[pubsub] poll timeout_ms below the real Pub/Sub floor was \
+                 raised; shorter synchronous pulls can lease and release messages \
+                 without delivering them (noetl/tools#57)"
+            );
+        }
+        effective
     }
 }
 
@@ -951,7 +984,14 @@ impl SourceClient for PubSubSource {
         // lets the server's own short wait return first, and keeps
         // `timeout_ms: 0` a usable pull — and ACK_RESERVE is added on top for
         // the acknowledge (whole poll: `timeout_ms + 1000` ms).
-        let pull_budget = Duration::from_millis(opts.timeout_ms.saturating_add(500));
+        //
+        // `timeout_ms` here is the effective value: against real Pub/Sub it
+        // is floored at PUBSUB_REAL_POLL_FLOOR_MS (5.5s pull, 6s poll) for
+        // every caller, because the worker builds its options without the
+        // pubsub kind default and a shorter pull silently stalls
+        // (noetl/tools#57).  The emulator keeps the caller's value.
+        let timeout_ms = self.effective_timeout_ms(opts.timeout_ms);
+        let pull_budget = Duration::from_millis(timeout_ms.saturating_add(500));
         let pull_deadline = Instant::now() + pull_budget;
         let deadline = pull_deadline + ACK_RESERVE;
         let bearer = tokio::time::timeout_at(pull_deadline.into(), http.bearer())
@@ -1201,6 +1241,43 @@ mod tests {
         .unwrap();
         assert_eq!(src.http.endpoint, "https://us-east1-pubsub.googleapis.com");
         assert!(matches!(src.http.auth, PubSubAuth::Adc(_)));
+        assert!(!src.http.is_emulator());
+        // A token does not change that: still real Pub/Sub.
+        let c = PubSubClient::new(
+            Some("https://pubsub.googleapis.com".into()),
+            Some("tok".into()),
+        )
+        .unwrap();
+        assert!(!c.is_emulator());
+    }
+
+    /// noetl/tools#57: emulator detection drives the real-Pub/Sub poll floor,
+    /// so it must follow the endpoint scheme exactly.
+    #[test]
+    fn is_emulator_follows_the_endpoint() {
+        for emu in [
+            "http://localhost:8085",
+            "localhost:8085",
+            "HTTP://pubsub.example.com:8085",
+        ] {
+            assert!(
+                PubSubClient::new(Some(emu.into()), None)
+                    .unwrap()
+                    .is_emulator(),
+                "{emu}"
+            );
+            // A token never turns a plaintext endpoint into real Pub/Sub.
+            assert!(
+                PubSubClient::new(Some(emu.into()), Some("tok".into()))
+                    .unwrap()
+                    .is_emulator(),
+                "{emu} with token"
+            );
+        }
+        // No endpoint and no PUBSUB_EMULATOR_HOST: the real API.
+        if std::env::var("PUBSUB_EMULATOR_HOST").is_err() {
+            assert!(!PubSubClient::new(None, None).unwrap().is_emulator());
+        }
     }
 
     #[test]
@@ -2128,6 +2205,60 @@ mod tests {
         assert!(took < Duration::from_millis(1100), "{took:?}");
     }
 
+    /// ⭐ noetl/tools#57. Against real Pub/Sub a short `timeout_ms` (the
+    /// worker passes its runtime value straight through `PollOptions::new`)
+    /// is floored, so a pull answering after 3 s — past the old 2.5 s window
+    /// for `timeout_ms: 2000`, inside the floored 5.5 s one — still returns
+    /// and acks its messages instead of silently dropping them.
+    #[tokio::test]
+    async fn real_pubsub_floors_a_short_timeout() {
+        use wiremock::ResponseTemplate;
+        let (server, _emulator_src) =
+            poll_server(Duration::from_millis(3000), ResponseTemplate::new(200)).await;
+        // Token auth over the wiremock's plain http: the client is in real
+        // (non-emulator) mode, which is what the floor keys on.
+        let src = token_source(server.uri());
+        assert!(!src.http.is_emulator());
+        let start = Instant::now();
+        let out = src.poll(&on_success(2000)).await.unwrap();
+        let took = start.elapsed();
+        assert_eq!(out.messages.len(), 1, "floored pull must deliver");
+        assert!(out.acked, "{:?}", out.ack_error);
+        assert_eq!(ack_requests(&server).await, 1);
+        // Whole-poll bound with the floor: 5000 + 500 pull + 500 ack reserve.
+        assert!(took < Duration::from_millis(6000), "{took:?}");
+    }
+
+    /// The floor warning is logged once per source, not on every poll, and
+    /// only when the floor actually raises the caller's value.
+    #[test]
+    fn floor_warning_is_set_once_per_source() {
+        // Real Pub/Sub: the first raised value sets the flag; later polls
+        // keep the floor without re-arming it.
+        let src = token_source("http://127.0.0.1:9".into());
+        assert!(!src.floor_warned.load(Ordering::Relaxed));
+        assert_eq!(src.effective_timeout_ms(5_000), 5_000);
+        assert!(
+            !src.floor_warned.load(Ordering::Relaxed),
+            "a value at the floor is not raised and must not warn"
+        );
+        assert_eq!(src.effective_timeout_ms(2_000), 5_000);
+        assert!(src.floor_warned.load(Ordering::Relaxed));
+        assert_eq!(src.effective_timeout_ms(0), 5_000);
+        assert!(src.floor_warned.load(Ordering::Relaxed));
+
+        // Emulator: the value is honoured and nothing is flagged.
+        let emu = PubSubSource::new(
+            "projects/p/subscriptions/sub".into(),
+            Some("localhost:8085".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(emu.effective_timeout_ms(0), 0);
+        assert_eq!(emu.effective_timeout_ms(2_000), 2_000);
+        assert!(!emu.floor_warned.load(Ordering::Relaxed));
+    }
+
     #[tokio::test]
     async fn failed_ack_keeps_messages_and_ack_ids() {
         use wiremock::ResponseTemplate;
@@ -2316,6 +2447,7 @@ mod tests {
                 auth: PubSubAuth::Token("tok-secret".into()),
                 client: reqwest::Client::new(),
             },
+            floor_warned: AtomicBool::new(false),
         }
     }
 
