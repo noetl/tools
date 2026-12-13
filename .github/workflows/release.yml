@@ -81,7 +81,8 @@ jobs:
         # carrying the previous version.
         #
         # ⚠ This stamp is why every `cargo publish` below passes --allow-dirty.
-        # It rewrites Cargo.toml and regenerates Cargo.lock in the runner and
+        # It rewrites Cargo.toml and stamps the root entry version in Cargo.lock
+        # by text (no re-resolve — noetl/ai-meta#494) in the runner and
         # DELIBERATELY never commits them (nothing is pushed to `main`; the tag
         # is authoritative — noetl/ai-meta#330).  So the tree is always dirty
         # here, and cargo refuses a dirty publish by default.  Committing the

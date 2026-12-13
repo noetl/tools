@@ -111,8 +111,9 @@ fn semantic_release_does_not_push_to_main() {
 /// This pipeline stamps the real version into `Cargo.toml` **in the runner and
 /// never commits it** — that is the point of the shape introduced in
 /// noetl/ai-meta#330: nothing is pushed to `main`, the tag is authoritative,
-/// and the committed `version` is a floor. `ci/stamp-version.sh` regenerates
-/// `Cargo.lock` too.
+/// and the committed `version` is a floor. `ci/stamp-version.sh` also
+/// stamps the root entry version in `Cargo.lock` by text (it never re-resolves
+/// the graph — noetl/ai-meta#494).
 ///
 /// So by the time `publish-crate` runs the tree is **guaranteed dirty**, and
 /// `cargo publish` refuses a dirty tree by default:
@@ -170,7 +171,7 @@ fn every_cargo_publish_tolerates_the_stamped_dirty_tree() {
         assert!(
             line.contains("--allow-dirty"),
             "`cargo publish` without --allow-dirty in release.yml:\n    {}\n\n\
-             ci/stamp-version.sh rewrites Cargo.toml and regenerates Cargo.lock \
+             ci/stamp-version.sh rewrites Cargo.toml and stamps Cargo.lock \
              in the runner and never commits them, so the tree is always dirty \
              here and cargo refuses to publish. This fails the release AFTER \
              the tag and the GitHub Release already exist, leaving crates.io \
