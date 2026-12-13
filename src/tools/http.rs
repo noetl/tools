@@ -83,8 +83,11 @@ pub struct HttpConfig {
 
     /// Whether to follow 3xx redirects (default: `true`).
     ///
-    /// * unset or `true`: redirects are followed, up to reqwest's default
-    ///   limit of 10 hops; the result is the final response.
+    /// * unset or `true`: on a tool built with [`HttpTool::new`], redirects
+    ///   are followed, up to reqwest's default limit of 10 hops, and the
+    ///   result is the final response.  On a tool built with
+    ///   [`HttpTool::with_client`], the injected client's own redirect
+    ///   policy applies as-is (a `Policy::none()` client returns the 3xx).
     /// * `false`: the 3xx response itself is returned unfollowed, with its
     ///   status code and (redacted) headers, `Location` included.  As with
     ///   any non-2xx response the result status is an error
@@ -95,7 +98,7 @@ pub struct HttpConfig {
     /// unknown); such a step fails with [`ToolError::Configuration`].
     ///
     /// On followed redirects to another host or port, reqwest strips
-    /// `Authorization`, `Cookie`, `Proxy-Authorization` and
+    /// `Authorization`, `Cookie`, `Cookie2`, `Proxy-Authorization` and
     /// `WWW-Authenticate` from the next request, but **not** custom
     /// credential headers such as `X-Api-Key`, which are forwarded to the
     /// redirect target.  Use `false` when that matters.
@@ -303,9 +306,12 @@ pub enum ResponseType {
 ///
 /// # Redirects
 ///
-/// By default (`follow_redirects` unset or `true`) redirects are followed,
-/// up to 10 hops (reqwest's default policy), and the final response is
-/// returned.  With `follow_redirects: false` the 3xx response is returned
+/// On a tool built with [`HttpTool::new`], by default (`follow_redirects`
+/// unset or `true`) redirects are followed, up to 10 hops (reqwest's
+/// default policy), and the final response is returned.  On a tool built
+/// with [`HttpTool::with_client`], unset or `true` uses the injected
+/// client's redirect policy as-is, so a client built with
+/// `Policy::none()` still returns the 3xx response.  With `follow_redirects: false` the 3xx response is returned
 /// unfollowed: `status_code` is the 3xx code, `Location` is passed through
 /// unmodified (see "Known boundary") and the result status is an error
 /// (`"HTTP 302 response"`), like any other non-2xx response.
@@ -318,8 +324,8 @@ pub enum ResponseType {
 /// [`ToolError::Configuration`] rather than risk silently following.
 ///
 /// On followed cross-host or cross-port redirects reqwest strips
-/// `Authorization`, `Cookie`, `Proxy-Authorization` and `WWW-Authenticate`,
-/// but custom credential headers such as `X-Api-Key` are sent on to the
+/// `Authorization`, `Cookie`, `Cookie2`, `Proxy-Authorization` and
+/// `WWW-Authenticate`, but custom credential headers such as `X-Api-Key` are sent on to the
 /// redirect target.  Set `follow_redirects: false` when that matters.
 pub struct HttpTool {
     /// Client for followed requests (`follow_redirects` unset or `true`).
@@ -573,6 +579,11 @@ impl Tool for HttpTool {
         ctx: &ExecutionContext,
     ) -> Result<ToolResult, ToolError> {
         let http_config = self.parse_config(config, ctx)?;
+
+        // Fail an unhonourable `follow_redirects: false` before doing any
+        // credential work; `request` selects the client again (cheap, the
+        // lazy client is cached).
+        self.client_for(&http_config)?;
 
         // Resolve authentication if configured
         let auth = if let Some(ref auth_config) = config.auth {
@@ -1121,7 +1132,9 @@ mod tests {
         let first = lazy();
         let result = tool.execute(&unfollowed, &ctx).await.unwrap();
         assert_unfollowed(&result, &server);
-        assert_eq!(first, lazy(), "non-following client must be built once");
+        // The lazy client is populated on first use and the same instance
+        // is reused by the second request.
+        assert_eq!(first, lazy(), "lazy non-following client must be reused");
         // One followed request on the same tool still follows.
         let result = tool
             .execute(&redirect_config(&server, None), &ctx)
@@ -1148,6 +1161,33 @@ mod tests {
             }
             other => panic!("expected configuration error, got {other:?}"),
         }
+    }
+
+    /// The injected-client rejection happens before auth resolution: an
+    /// unresolvable credential yields the configuration error, not an
+    /// auth error.
+    #[tokio::test]
+    async fn injected_client_rejects_follow_redirects_false_before_auth() {
+        let server = redirect_server(0).await;
+        let tool = HttpTool::with_client(reqwest::Client::new());
+        let mut config = redirect_config(&server, Some(false));
+        config.auth = Some(crate::registry::AuthConfig {
+            auth_type: crate::registry::AuthType::Bearer,
+            token: None,
+            credential: Some("missing".to_string()),
+            username: None,
+            password: None,
+            header: None,
+            scopes: None,
+        });
+        let err = tool
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .expect_err("follow_redirects: false must fail closed");
+        assert!(
+            matches!(err, ToolError::Configuration(ref msg) if msg.contains("with_client")),
+            "expected configuration error before auth, got {err:?}"
+        );
     }
 
     #[tokio::test]
