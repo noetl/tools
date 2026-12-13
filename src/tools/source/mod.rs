@@ -76,14 +76,51 @@ pub fn clamp_batch(requested: Option<u32>) -> u32 {
 ///
 /// ⚠ `POLL_TIMEOUT_DEFAULT_MS` is 1s, which was validated against the Pub/Sub
 /// **emulator** only. Real Pub/Sub synchronous-pull latency routinely exceeds a
-/// 1.5s client deadline (`timeout_ms + 500`), and when it does the messages are
-/// leased and then released without ever being dispatched — the poll returns an
-/// empty drain while `num_undelivered` stays at the backlog. Nothing errors, so
-/// a deployment stalls while looking healthy.
+/// short client deadline, and when it does the messages are leased and then
+/// released without ever being dispatched — the poll returns an empty drain
+/// while `num_undelivered` stays at the backlog. Nothing errors, so a
+/// deployment stalls while looking healthy.
 ///
-/// Set to the cap, because on this backend a short wait is not a cheaper
-/// success — it is a silent failure.
+/// This default only reaches callers that resolve options through
+/// [`PollOptions::for_kind`] with `"pubsub"`. A caller that builds options
+/// without the kind never sees it — the worker's continuous runtime goes
+/// through [`PollOptions::new`], i.e. `for_kind("")` — which is why the
+/// real-Pub/Sub backend also enforces [`PUBSUB_REAL_POLL_FLOOR_MS`] inside its
+/// own `poll`, whatever the caller passed.
 pub const PUBSUB_POLL_TIMEOUT_DEFAULT_MS: u64 = POLL_TIMEOUT_MAX_MS;
+
+/// Minimum poll wait against **real** Pub/Sub (not the emulator) — noetl/tools#57.
+///
+/// Applied inside the Pub/Sub backend's `poll`, so every caller gets it no
+/// matter how its [`PollOptions`] were built. A requested `timeout_ms` below
+/// this is raised to it: on real Pub/Sub a short wait is not a cheaper poll,
+/// it is a silent stall (see [`PUBSUB_POLL_TIMEOUT_DEFAULT_MS`]). With the
+/// backend's 500 ms pull buffer and 500 ms ack reserve this gives a 5.5s pull
+/// budget and a 6s whole-poll maximum. Messages still return as soon as they
+/// arrive; only an empty subscription waits the full window.
+///
+/// Equal to [`POLL_TIMEOUT_MAX_MS`], so the floor never lifts the cap.
+pub const PUBSUB_REAL_POLL_FLOOR_MS: u64 = POLL_TIMEOUT_MAX_MS;
+
+/// The poll wait the Pub/Sub backend actually uses for a requested
+/// `timeout_ms`.
+///
+/// - Emulator: `requested` unchanged (including `0`) up to
+///   [`POLL_TIMEOUT_MAX_MS`], so emulator setups keep their configured
+///   timings. Values above the cap are lowered to it: options built by hand
+///   (e.g. `PollOptions { timeout_ms: u64::MAX, .. }`) bypass the constructor
+///   clamp and must not overflow `Instant + Duration` in the backend.
+/// - Real Pub/Sub: raised to at least [`PUBSUB_REAL_POLL_FLOOR_MS`] and never
+///   above [`POLL_TIMEOUT_MAX_MS`].
+pub(crate) fn pubsub_effective_timeout_ms(requested: u64, is_emulator: bool) -> u64 {
+    if is_emulator {
+        requested.min(POLL_TIMEOUT_MAX_MS)
+    } else {
+        // Cannot panic: the floor is checked against the cap at compile time.
+        const { assert!(PUBSUB_REAL_POLL_FLOOR_MS <= POLL_TIMEOUT_MAX_MS) };
+        requested.clamp(PUBSUB_REAL_POLL_FLOOR_MS, POLL_TIMEOUT_MAX_MS)
+    }
+}
 
 /// Map a (possibly unvalidated, templated) source name to a static label
 /// safe to log: a known backend name, `""`, or `"unknown"`.  The raw value
@@ -112,9 +149,10 @@ pub fn default_timeout_ms_for(kind: &str) -> u64 {
 /// ⚠⚠ This truncates SILENTLY, and that has already misled someone.
 /// noetl/tools#57 records `timeout_ms: 10000` as the remedy that made a live
 /// Pub/Sub roundtrip green — but 10000 is clamped to 5000 here, so the
-/// deployment got a 5.5s client deadline, not the 10.5s the fix says it has.
-/// It happened to be enough. Anyone applying that remedy today is relying on a
-/// number the code does not honour.
+/// deployment got a 5.5s pull budget, not the 10.5s the remedy implies. What
+/// actually made it work was the 5000 ms window, which real Pub/Sub now gets
+/// whatever the requested value (see [`PUBSUB_REAL_POLL_FLOOR_MS`]), so set
+/// 5000, not 10000.
 ///
 /// Use [`clamp_timeout_ms_reported`] on any path where an operator chose the
 /// value, so the truncation is visible rather than inferred from behaviour.
@@ -616,12 +654,74 @@ mod tests {
         let opts = PollOptions::for_kind("pubsub", None, Some(200), AckMode::Auto);
         assert_eq!(
             opts.timeout_ms, 200,
-            "an explicit short wait is still honoured"
+            "an explicit short wait is still honoured at the options level \
+             (the real-Pub/Sub backend floors it later, see \
+             pubsub_real_poll_floor_applies_to_every_caller)"
         );
 
         // And the legacy constructor is unchanged for every existing caller.
         let opts = PollOptions::new(None, None, AckMode::Auto);
         assert_eq!(opts.timeout_ms, POLL_TIMEOUT_DEFAULT_MS);
+    }
+
+    /// ⭐ noetl/tools#57. The worker builds its options with
+    /// `PollOptions::new` (no kind, so the 1s generic default) or with an
+    /// explicit short `timeout_ms`; neither may reach real Pub/Sub as a short
+    /// wait.
+    #[test]
+    fn pubsub_real_poll_floor_applies_to_every_caller() {
+        // Real Pub/Sub: below the floor is raised, the floor holds, and above
+        // it can never exceed the cap.
+        for (requested, want) in [
+            (0, 5_000),
+            (1_000, 5_000),
+            (2_000, 5_000),
+            (5_000, 5_000),
+            (10_000, 5_000),
+        ] {
+            assert_eq!(
+                pubsub_effective_timeout_ms(requested, false),
+                want,
+                "real Pub/Sub, requested {requested}"
+            );
+        }
+
+        // The worker path: options built without the kind still end up at
+        // the floor against real Pub/Sub.
+        let worker = PollOptions::new(None, None, AckMode::Auto);
+        assert_eq!(
+            pubsub_effective_timeout_ms(worker.timeout_ms, false),
+            PUBSUB_REAL_POLL_FLOOR_MS
+        );
+        let explicit = PollOptions::new(None, Some(2_000), AckMode::Auto);
+        assert_eq!(
+            pubsub_effective_timeout_ms(explicit.timeout_ms, false),
+            PUBSUB_REAL_POLL_FLOOR_MS
+        );
+
+        // Emulator: the configured value is honoured, including 0.
+        for requested in [0, 1_000, 2_000, 5_000] {
+            assert_eq!(
+                pubsub_effective_timeout_ms(requested, true),
+                requested,
+                "emulator, requested {requested}"
+            );
+        }
+
+        // Hand-built options bypass the constructor clamp; neither path may
+        // pass a huge value through (it would overflow `Instant + Duration`).
+        for requested in [10_000, u64::MAX] {
+            assert_eq!(
+                pubsub_effective_timeout_ms(requested, true),
+                POLL_TIMEOUT_MAX_MS,
+                "emulator, requested {requested}"
+            );
+            assert_eq!(
+                pubsub_effective_timeout_ms(requested, false),
+                POLL_TIMEOUT_MAX_MS,
+                "real Pub/Sub, requested {requested}"
+            );
+        }
     }
 
     #[test]
