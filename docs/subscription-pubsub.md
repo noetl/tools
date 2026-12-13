@@ -342,3 +342,180 @@ acknowledge or dispose of messages.
   guard, so cleanup is attempted even when an assertion fails.  To start an emulator:
   `gcloud beta emulators pubsub start --host-port=localhost:8085`, or the
   `gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators` image.
+
+### Real Pub/Sub (credential-gated)
+
+`tests/pubsub_real.rs` runs the same flow against the **real** Pub/Sub API
+(noetl/tools#143), through the public tool API only:
+
+Every message carries a per-run marker attribute (`noetl_test_run`) and a
+sequence number (`noetl_test_seq`).  All polls use `ack: defer` and
+`batch: 10`.
+
+1. **Floor probe** (noetl/tools#57).  A `poll` with `timeout_ms: 1000` runs
+   concurrently with a `publish` of one marker message issued 2 s after the
+   poll starts, and that same poll must return the marker.  Without the
+   5000 ms real-Pub/Sub floor the poll would give up after about 1.5 s,
+   before the message exists.  The probe is retried up to 3 times, because
+   the poll can return early with foreign messages, or real Pub/Sub can skip
+   a fresh message on one pull.  If the poll has already returned when the
+   2 s delay is up, that attempt's probe is not published at all.  Before
+   each retry, the test drains every probe message published by an earlier
+   attempt and not yet delivered.  It polls (`timeout_ms: 5000`) until they
+   arrive, extending them as it goes, so a stale probe cannot satisfy or
+   disturb the next attempt.  If one of them misses its delivery deadline,
+   the test fails with a delivery error, not a floor error.  If no attempt
+   returns its own marker, the test fails.  The message counts how many
+   probe polls ended empty before the publish (which points at the floor)
+   and how many ended with other messages (which points at a shared
+   subscription).  Probe messages are this run's own messages: they must
+   be delivered and are extended and acked like the others.
+2. `publish` a batch of 3 messages.
+3. `poll` (`timeout_ms: 5000`) until every own message (the 3, plus any
+   probe message not yet seen) has arrived.  Every poll must finish within
+   the 6 s whole-poll bound plus a slack.  Each message must arrive within
+   the delivery deadline counted from its own publish; each poll is cut off
+   at the time left before the earliest missing message's deadline.
+   Several pulls are allowed, because real Pub/Sub does not always return a
+   fresh message on the first pull.  After every poll the test `extend`s all
+   live own handles to 20 s, so no lease can lapse between delivery and the
+   final extend.  Every poll result must have `acked: false`,
+   `ack_mode: "defer"`, and each own message's `ack_id` must appear in the
+   top-level `ack_ids`.
+4. **Extend and hold.**  A final `extend` sets every own lease to 20 s.  The
+   test then keeps polling (`timeout_ms: 1000`) for 13 s, counted from when
+   that `extend` call returned.  That is past the subscription's 10 s ack
+   deadline but before the 20 s extended expiry: the last poll starts before
+   13 s and ends within the 6 s whole-poll bound.  The test fails if any own
+   message comes back: either `modifyAckDeadline` did not take effect, or
+   Pub/Sub sent a rare at-least-once early duplicate (rerun once to tell
+   which).  The same polls re-check the floor: at least one
+   poll that returned no messages at all must have lasted 2 s or more.  If
+   every hold poll returned foreign messages, this check is skipped with a
+   printed note.
+5. `ack` every own handle seen (stale duplicates included).
+6. **Redelivery watch** (default 40 s, at least 40 s: the rest of the 20 s
+   lease plus two 10 s ack deadlines).  Pub/Sub is at-least-once, so one
+   redelivery of an acked message is tolerated: the test prints a note and
+   acks it again.  The test fails only if the same message comes back a
+   second time after that re-ack, which means the ack is not effective.
+
+Only messages with this run's marker are extended or acked.  Any other
+message on the subscription is left alone: the defer poll leases it and the
+lease simply expires.  The test never purges or seeks the subscription.  A
+drop guard carries the run marker.  It acks this run's outstanding handles,
+and when the test fails it also runs a bounded cleanup drain (up to about 30 s of
+`timeout_ms: 1000`, `ack: defer` polls) that acks only messages carrying
+this run's marker, including ones that were leased but not yet seen.  The
+guard acks every handle it has seen first.  If acking the outstanding
+handles fails, those messages stay until retention drops them (10 minutes
+in the setup below).  Unseen own messages that the drain does not reach in
+its ~20 s also stay until retention drops them.  A later run treats leftover
+messages as foreign.
+
+The test is `#[ignore]`d.  With `--ignored` it prints a skip note and passes
+when **none** of the three required variables is set; the timing variables
+are then not read, so a malformed one does not matter.  It panics, rather
+than skipping, when only some of the three are set.  When all three are
+set, it also panics if `PUBSUB_EMULATOR_HOST` is set (non-blank), or if a
+timing variable is not a whole number, is below its minimum or is above
+its maximum (600000 ms for each).
+
+| variable | meaning |
+|---|---|
+| `NOETL_TOOLS_REAL_PUBSUB_PROJECT` | required: GCP project id |
+| `NOETL_TOOLS_REAL_PUBSUB_TOPIC` | required: topic, short name or `projects/<p>/topics/<t>` |
+| `NOETL_TOOLS_REAL_PUBSUB_SUBSCRIPTION` | required: subscription attached to that topic and **dedicated to the test** (10 s ack deadline, exactly-once delivery off), short name or `projects/<p>/subscriptions/<s>` |
+| `NOETL_TOOLS_REAL_PUBSUB_TOKEN` | optional bearer token, used instead of ADC (passed through the `auth` alias; never printed) |
+| `NOETL_TOOLS_REAL_PUBSUB_LATENCY_SLACK_MS` | optional slack added to the 6 s per-poll bound (default 4000, range 500 to 600000) |
+| `NOETL_TOOLS_REAL_PUBSUB_DEADLINE_MS` | optional per-message delivery deadline, counted from its publish (default 60000, range 15000 to 600000) |
+| `NOETL_TOOLS_REAL_PUBSUB_REDELIVERY_WINDOW_MS` | optional time spent watching for redeliveries after the ack (default 40000, range 40000 to 600000; values outside it are rejected) |
+
+Without a token the tool uses Application Default Credentials:
+`GOOGLE_APPLICATION_CREDENTIALS` pointing at a service-account key, or
+`gcloud auth application-default login`.  The test never sets `endpoint`, and
+it refuses to run when `PUBSUB_EMULATOR_HOST` is set, so it cannot quietly
+hit an emulator instead.
+
+IAM for the identity that runs it:
+
+- `roles/pubsub.publisher` on the topic,
+- `roles/pubsub.subscriber` on the subscription.
+
+No viewer or admin role is needed: the test does not read or change topic or
+subscription metadata.
+
+A throwaway topic and subscription.  The ack deadline must be **10 s**: the
+hold in step 4 is timed against it.  Leave exactly-once delivery **off**
+(the default; do not pass `--enable-exactly-once-delivery`): the test acks
+stale duplicate handles too, and it relies on at-least-once semantics for
+the redelivery check.
+
+```sh
+PROJECT=my-project
+# Placeholder: the email of the service account that runs the test.
+SA_EMAIL=noetl-tests@"$PROJECT".iam.gserviceaccount.com
+gcloud pubsub topics create noetl-tools-real-test --project="$PROJECT"
+gcloud pubsub subscriptions create noetl-tools-real-test-sub \
+  --project="$PROJECT" --topic=noetl-tools-real-test \
+  --ack-deadline=10 --message-retention-duration=10m --expiration-period=1d
+# Only when the runner is not the project owner/editor:
+gcloud pubsub topics add-iam-policy-binding noetl-tools-real-test --project="$PROJECT" \
+  --member="serviceAccount:$SA_EMAIL" --role=roles/pubsub.publisher
+gcloud pubsub subscriptions add-iam-policy-binding noetl-tools-real-test-sub --project="$PROJECT" \
+  --member="serviceAccount:$SA_EMAIL" --role=roles/pubsub.subscriber
+```
+
+When the test runs as a user account (`gcloud auth application-default
+login`), use `--member="user:you@example.com"` instead.
+
+Run it:
+
+```sh
+NOETL_TOOLS_REAL_PUBSUB_PROJECT="$PROJECT" \
+NOETL_TOOLS_REAL_PUBSUB_TOPIC=noetl-tools-real-test \
+NOETL_TOOLS_REAL_PUBSUB_SUBSCRIPTION=noetl-tools-real-test-sub \
+  cargo test --locked --test pubsub_real -- --ignored --nocapture
+```
+
+A run takes about 1 to 1.5 minutes, longer if the probe or delivery
+retries: the floor probe, delivery, the 13 s hold and the 40 s redelivery
+watch, with polls of up to 6 s each.
+
+It never calls GCP in CI, for two independent reasons: the test is
+`#[ignore]`d and CI never passes `--ignored` (a plain `cargo test` only
+lists it as ignored), and CI does not set the `NOETL_TOOLS_REAL_PUBSUB_*`
+variables, so even an `--ignored` run there skips with a note.  Delete the
+resources afterwards with `gcloud pubsub subscriptions delete ...` and
+`gcloud pubsub topics delete ...` (or let `--expiration-period` remove an
+idle subscription).
+
+Cost and side effects: each run publishes 4 to 6 small messages and makes a
+few dozen pull / modifyAckDeadline / acknowledge calls, which is far inside
+the Pub/Sub free tier.  Because the defer polls lease whatever is on the
+subscription, use a subscription that nothing else consumes: other messages
+are not lost, but they are held for one ack deadline before they are
+redelivered to their real consumer.
+
+**Runs that share a subscription must be serialized.**  Concurrent runs do
+not ack each other's messages (each run has its own marker), but each run's
+`defer` polls lease the other run's messages as foreign and hold them for an
+ack deadline, which can push them past the other run's delivery deadline,
+make its floor probe miss, or make its redelivery checks see late messages.
+Give every concurrent run (for example each CI shard or developer) its own
+dedicated subscription.
+
+Troubleshooting:
+
+- Each tool call fetches a fresh ADC token, and for `poll` that happens
+  inside the pull window (the 5.5 s pull budget covers credential lookup and
+  the pull).  A slow ADC source (a cold metadata server, a slow token
+  endpoint) can therefore eat into the window: a poll can come back empty or
+  over its bound, or the floor probe can miss its marker.  Rerun, raise
+  `NOETL_TOOLS_REAL_PUBSUB_LATENCY_SLACK_MS`, or pass a pre-fetched token in
+  `NOETL_TOOLS_REAL_PUBSUB_TOKEN` (for example
+  `$(gcloud auth print-access-token)`).
+- "came back ... after their lease was extended": check the subscription's
+  ack deadline is 10 s and nothing else consumes it.
+- "redelivered again after being re-acked": check exactly-once delivery is
+  off and that no other run uses the same subscription.
