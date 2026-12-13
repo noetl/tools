@@ -158,8 +158,12 @@ impl DuckdbTool {
 
     /// Create a DuckDB tool with a specific database path.
     pub fn with_db_path(path: &str) -> Result<Self, ToolError> {
-        let conn = Connection::open(path)
-            .map_err(|e| ToolError::Database(format!("Failed to open database: {}", e)))?;
+        let conn = Connection::open(path).map_err(|e| {
+            ToolError::Database(format!(
+                "Failed to open database: {}",
+                crate::redact::redact_url(&e.to_string())
+            ))
+        })?;
         Ok(Self {
             default_conn: Arc::new(Mutex::new(conn)),
             template_engine: TemplateEngine::new(),
@@ -178,8 +182,12 @@ impl DuckdbTool {
 
         // Get or create connection
         let conn = if let Some(path) = db_path {
-            Connection::open(path)
-                .map_err(|e| ToolError::Database(format!("Failed to open database: {}", e)))?
+            Connection::open(path).map_err(|e| {
+                ToolError::Database(format!(
+                    "Failed to open database: {}",
+                    crate::redact::redact_url(&e.to_string())
+                ))
+            })?
         } else {
             // Use default connection
             let _guard = self.default_conn.lock().map_err(|e| {
@@ -344,9 +352,11 @@ impl Tool for DuckdbTool {
         let duckdb_config = self.parse_config(config, ctx)?;
 
         tracing::debug!(
-            query = %duckdb_config.query,
+            // Length only: the rendered query may embed secrets (F5).
+            query_len = duckdb_config.query.len(),
             params_count = duckdb_config.params.len(),
-            db_path = ?duckdb_config.db_path,
+            // A MotherDuck path can carry `?motherduck_token=...`.
+            db_path = ?duckdb_config.db_path.as_deref().map(crate::redact::redact_url),
             "Executing DuckDB query"
         );
 
@@ -446,6 +456,24 @@ fn duckdb_value_to_json(value: &duckdb::types::Value) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    /// F5: a failed open must not echo a secret-bearing database path
+    /// (e.g. a MotherDuck `?motherduck_token=...`).
+    #[test]
+    fn open_error_redacts_query_secret() {
+        let path = "/nonexistent-f5-dir/db.duckdb?motherduck_token=URLSECRET";
+        let err = match DuckdbTool::with_db_path(path) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("opening a missing directory must fail"),
+        };
+        assert!(!err.contains("URLSECRET"), "{err}");
+        let tool = DuckdbTool::new();
+        let err = tool
+            .execute_query("select 1", &[], Some(path), false)
+            .expect_err("opening a missing directory must fail")
+            .to_string();
+        assert!(!err.contains("URLSECRET"), "{err}");
+    }
+
     use super::*;
 
     #[test]

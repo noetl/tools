@@ -20,9 +20,13 @@ pub mod auth;
 pub use noetl_locator as locator;
 pub mod context;
 pub mod error;
+pub mod http_client;
+pub mod redact;
 pub mod registry;
 pub mod result;
+pub mod retry;
 pub mod spool;
+pub mod subprocess_env;
 pub mod template;
 pub mod tools;
 

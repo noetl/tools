@@ -400,6 +400,7 @@ impl SpoolBackend for GcsBackend {
             req = req.header("Authorization", auth);
         }
         let resp = req.send().await.map_err(|e| {
+            let e = crate::redact::reqwest_error(&e);
             ToolError::ExecutionFailed(format!("spool gcs put '{name}' failed: {e}"))
         })?;
         if !resp.status().is_success() {
@@ -427,6 +428,7 @@ impl SpoolBackend for GcsBackend {
                 req = req.header("Authorization", auth);
             }
             let resp = req.send().await.map_err(|e| {
+                let e = crate::redact::reqwest_error(&e);
                 ToolError::ExecutionFailed(format!("spool gcs list '{}' failed: {e}", self.bucket))
             })?;
             if !resp.status().is_success() {
@@ -438,6 +440,7 @@ impl SpoolBackend for GcsBackend {
                 )));
             }
             let page: GcsListResponse = resp.json().await.map_err(|e| {
+                let e = crate::redact::reqwest_error(&e);
                 ToolError::Json(format!("spool gcs list decode failed: {e}"))
             })?;
             for obj in page.items {
@@ -477,6 +480,7 @@ impl SpoolBackend for GcsBackend {
             req = req.header("Authorization", auth);
         }
         let resp = req.send().await.map_err(|e| {
+            let e = crate::redact::reqwest_error(&e);
             ToolError::ExecutionFailed(format!("spool gcs get '{name}' failed: {e}"))
         })?;
         if !resp.status().is_success() {
@@ -487,6 +491,7 @@ impl SpoolBackend for GcsBackend {
             )));
         }
         let bytes = resp.bytes().await.map_err(|e| {
+            let e = crate::redact::reqwest_error(&e);
             ToolError::ExecutionFailed(format!("spool gcs get '{name}' read failed: {e}"))
         })?;
         SpoolItem::from_bytes(&bytes)
@@ -505,6 +510,7 @@ impl SpoolBackend for GcsBackend {
             req = req.header("Authorization", auth);
         }
         let resp = req.send().await.map_err(|e| {
+            let e = crate::redact::reqwest_error(&e);
             ToolError::ExecutionFailed(format!("spool gcs delete '{name}' failed: {e}"))
         })?;
         // 404 == already gone → idempotent, like the other backends.
@@ -770,9 +776,11 @@ impl S3Backend {
         if !body.is_empty() {
             req = req.body(body);
         }
-        req.send()
-            .await
-            .map_err(|e| ToolError::ExecutionFailed(format!("spool s3 request to '{}' failed: {e}", self.bucket)))
+        req.send().await.map_err(|e| {
+            let bucket = &self.bucket;
+            let e = crate::redact::reqwest_error(&e);
+            ToolError::ExecutionFailed(format!("spool s3 request to '{bucket}' failed: {e}"))
+        })
     }
 }
 
@@ -828,6 +836,7 @@ impl SpoolBackend for S3Backend {
                 )));
             }
             let xml = resp.text().await.map_err(|e| {
+                let e = crate::redact::reqwest_error(&e);
                 ToolError::ExecutionFailed(format!("spool s3 list '{}' read failed: {e}", self.bucket))
             })?;
             let (objects, next) = parse_list_v2(&xml);
@@ -867,6 +876,7 @@ impl SpoolBackend for S3Backend {
             )));
         }
         let bytes = resp.bytes().await.map_err(|e| {
+            let e = crate::redact::reqwest_error(&e);
             ToolError::ExecutionFailed(format!("spool s3 get '{name}' read failed: {e}"))
         })?;
         SpoolItem::from_bytes(&bytes)

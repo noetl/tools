@@ -70,6 +70,7 @@ use serde_json::Value as JsonValue;
 
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::redact;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
@@ -246,7 +247,9 @@ impl ResultFetchTool {
             .query(&[("ref", cfg.r#ref.as_str())])
             .send()
             .await
-            .map_err(|e| ToolError::Http(format!("HTTP fetch failed: {e}")))?;
+            .map_err(|e| {
+                ToolError::Http(format!("HTTP fetch failed: {}", redact::reqwest_error(&e)))
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -258,10 +261,12 @@ impl ResultFetchTool {
             )));
         }
 
-        let body: JsonValue = response
-            .json()
-            .await
-            .map_err(|e| ToolError::Http(format!("Failed to parse JSON response: {e}")))?;
+        let body: JsonValue = response.json().await.map_err(|e| {
+            ToolError::Http(format!(
+                "Failed to parse JSON response: {}",
+                redact::reqwest_error(&e)
+            ))
+        })?;
         Ok(body)
     }
 
@@ -269,13 +274,13 @@ impl ResultFetchTool {
     /// references on the execution context.  When the value matches
     /// a keychain alias the resolved secret is returned; otherwise
     /// the literal is passed through (with a debug log noting the
-    /// alias miss so the operator can spot misconfigured aliases).
+    /// alias miss so the operator can spot misconfigured aliases; the
+    /// value itself is never logged, it may be the literal token).
     fn resolve_bearer(value: &str, ctx: &ExecutionContext) -> String {
         match ctx.get_secret(value) {
             Some(token) => token.to_string(),
             None => {
                 tracing::debug!(
-                    alias_or_literal = %value,
                     "bearer_token didn't match a keychain alias; treating as literal token",
                 );
                 value.to_string()
@@ -365,9 +370,18 @@ impl ResultFetchTool {
             None => noetl_arrow_flight_client::FlightResolver::connect(&endpoint).await,
         }
         .map_err(|e| {
-            FlightFetchError::Transport(format!("connect to Flight endpoint {endpoint}: {e}"))
+            // The client's own error text repeats the raw endpoint.
+            FlightFetchError::Transport(format!(
+                "connect to Flight endpoint {}: {}",
+                redact::redact_url(&endpoint),
+                scrub_flight_text(&e.to_string(), &[&endpoint, &cfg.r#ref])
+            ))
         })?;
 
+        // The client embeds the raw ref (`ref=...`) and may embed the
+        // endpoint in its error messages; scrub them before they reach logs
+        // or the step error (F5).
+        let scrub = |msg: &str, uri: &str| scrub_flight_text(msg, &[&endpoint, &cfg.r#ref, uri]);
         match resolver.resolve_rows(&cfg.r#ref).await {
             Ok(rows) => {
                 // Derive columns from the first row's keys for parity
@@ -387,16 +401,49 @@ impl ResultFetchTool {
                 }))
             }
             Err(noetl_arrow_flight_client::FlightError::NonTabular { ref_uri, message }) => {
-                Err(FlightFetchError::NonTabular { ref_uri, message })
+                Err(FlightFetchError::NonTabular {
+                    message: scrub(&message, &ref_uri),
+                    ref_uri: redact::redact_url(&ref_uri),
+                })
             }
             Err(noetl_arrow_flight_client::FlightError::Server(msg)) => {
-                Err(FlightFetchError::Server(msg))
+                Err(FlightFetchError::Server(scrub(&msg, "")))
             }
             Err(noetl_arrow_flight_client::FlightError::Transport(msg)) => {
-                Err(FlightFetchError::Transport(msg))
+                Err(FlightFetchError::Transport(scrub(&msg, "")))
             }
         }
     }
+}
+
+/// Scrub error text produced by `noetl-arrow-flight-client`, which embeds
+/// the raw endpoint and ref (userinfo, `?token=...`) in its messages.
+///
+/// Every raw value in `raws`, and its `Url`-normalized rendering (e.g. a
+/// trailing `/` added), is replaced by its [`redact::redact_url`] form.
+/// The result is then passed through `redact_url` as a whole, which
+/// redacts userinfo and query of any other URL-shaped token (fail closed for
+/// renderings we did not anticipate).
+fn scrub_flight_text(text: &str, raws: &[&str]) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for raw in raws.iter().filter(|r| !r.is_empty()) {
+        pairs.push((raw.to_string(), redact::redact_url(raw)));
+        if let Ok(url) = reqwest::Url::parse(raw) {
+            let normalized = url.to_string();
+            if normalized != *raw {
+                let shown = redact::redact_url(&normalized);
+                pairs.push((normalized, shown));
+            }
+        }
+    }
+    // Longest first, so a value never matches inside a longer one's
+    // already-redacted replacement.
+    pairs.sort_by_key(|(raw, _)| std::cmp::Reverse(raw.len()));
+    let mut out = text.to_string();
+    for (raw, shown) in pairs {
+        out = out.replace(&raw, &shown);
+    }
+    redact::redact_url(&out)
 }
 
 /// Internal error variants for the Flight path — used to decide
@@ -433,9 +480,9 @@ impl Tool for ResultFetchTool {
         let start = std::time::Instant::now();
 
         tracing::debug!(
-            ref_uri = %cfg.r#ref,
+            ref_uri = %redact::redact_url(&cfg.r#ref),
             prefer = ?cfg.prefer,
-            server_url = %ctx.server_url,
+            server_url = %redact::redact_url(&ctx.server_url),
             "Executing result_fetch",
         );
 
@@ -449,7 +496,7 @@ impl Tool for ResultFetchTool {
                     Ok(v) => v,
                     Err(FlightFetchError::NonTabular { ref_uri, message }) => {
                         tracing::debug!(
-                            ref_uri = %ref_uri,
+                            ref_uri = %redact::redact_url(&ref_uri),
                             message = %message,
                             "Flight signalled non-tabular; falling back to HTTP",
                         );
@@ -457,7 +504,7 @@ impl Tool for ResultFetchTool {
                     }
                     Err(FlightFetchError::Transport(msg)) => {
                         tracing::warn!(
-                            ref_uri = %cfg.r#ref,
+                            ref_uri = %redact::redact_url(&cfg.r#ref),
                             error = %msg,
                             "Flight transport failed; falling back to HTTP",
                         );
@@ -466,7 +513,8 @@ impl Tool for ResultFetchTool {
                     Err(FlightFetchError::Server(msg)) => {
                         return Err(ToolError::Http(format!(
                             "Flight server error for ref {}: {}",
-                            cfg.r#ref, msg
+                            redact::redact_url(&cfg.r#ref),
+                            msg
                         )));
                     }
                 }
@@ -579,6 +627,29 @@ mod tests {
         // future expansion can add a wiremock-style fixture.
         let tool = ResultFetchTool::new();
         let _ = tool.http_client; // touch the field so it isn't flagged unused
+    }
+
+    /// F5: a transport failure on the HTTP fallback must not copy the
+    /// server URL's userinfo or the query string into the step error.
+    #[tokio::test]
+    async fn fetch_via_http_error_does_not_leak_url_secrets() {
+        let tool = ResultFetchTool::new();
+        let cfg: ResultFetchConfig = serde_json::from_value(serde_json::json!({
+            "ref": "noetl://execution/1/result/x/y?token=URLSECRET",
+        }))
+        .unwrap();
+        let ctx = ExecutionContext::new(1, "step", "http://user:URLSECRET@127.0.0.1:9");
+        let err = tool
+            .fetch_via_http(&cfg, &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("HTTP error: HTTP fetch failed"), "{err}");
+        assert!(!err.contains("URLSECRET"), "{err}");
+        assert!(
+            err.contains("127.0.0.1:9/api/result/resolve?REDACTED"),
+            "{err}"
+        );
     }
 
     // -----------------------------------------------------------------
@@ -784,6 +855,130 @@ mod tests {
         let ctx = ExecutionContext::new(1, "step", "http://noetl");
         let resolved = ResultFetchTool::resolve_bearer("sk-literal-not-an-alias", &ctx);
         assert_eq!(resolved, "sk-literal-not-an-alias");
+    }
+
+    /// Minimal tracing subscriber that renders every event (message and
+    /// fields) into a shared buffer; no tracing-subscriber dependency.
+    struct CaptureSubscriber(std::sync::Arc<std::sync::Mutex<String>>);
+
+    struct CaptureVisitor<'a>(&'a mut String);
+
+    impl tracing::field::Visit for CaptureVisitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "{}={:?} ", field.name(), value);
+        }
+    }
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut buf = self.0.lock().unwrap();
+            event.record(&mut CaptureVisitor(&mut buf));
+            buf.push('\n');
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// F5: the alias-miss DEBUG log must not carry the value, which may be
+    /// the literal bearer token.
+    #[test]
+    fn resolve_bearer_alias_miss_log_omits_literal_token() {
+        const BEARER_SECRET: &str = "BEARERSECRET-literal-token";
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let ctx = ExecutionContext::new(1, "step", "http://noetl");
+        let resolved = tracing::subscriber::with_default(CaptureSubscriber(buf.clone()), || {
+            ResultFetchTool::resolve_bearer(BEARER_SECRET, &ctx)
+        });
+        assert_eq!(resolved, BEARER_SECRET);
+        let logged = buf.lock().unwrap().clone();
+        assert!(logged.contains("treating as literal token"), "{logged}");
+        assert!(!logged.contains("BEARERSECRET"), "{logged}");
+    }
+
+    /// F5: dependency error text carrying the raw endpoint / ref (verbatim,
+    /// `Url`-normalized, or in an unanticipated rendering) is scrubbed.
+    #[test]
+    fn scrub_flight_text_redacts_endpoint_and_ref() {
+        let endpoint = "http://user:URLSECRET@127.0.0.1:9";
+        let r = "noetl://execution/1/result/x/y?token=URLSECRET";
+        let raws = [endpoint, r];
+        for text in [
+            format!("connect to Flight endpoint {endpoint}"),
+            format!("connect to Flight endpoint {endpoint}/: transport error"),
+            format!("code=Unavailable message=\"refused\" ref={r}"),
+            "parse Flight endpoint http://other:URLSECRET@h:9".to_string(),
+            "ref=noetl://execution/1/result/x/y?token%3DURLSECRET&a=URLSECRET".to_string(),
+        ] {
+            let out = scrub_flight_text(&text, &raws);
+            assert!(!out.contains("URLSECRET"), "{text} -> {out}");
+        }
+        assert_eq!(
+            scrub_flight_text(&format!("code=Internal message=\"boom\" ref={r}"), &raws),
+            "code=Internal message=\"boom\" ref=noetl://execution/1/result/x/y?REDACTED"
+        );
+        assert_eq!(
+            scrub_flight_text(&format!("connect to Flight endpoint {endpoint}"), &raws),
+            "connect to Flight endpoint http://REDACTED@127.0.0.1:9"
+        );
+    }
+
+    /// F5: an unreachable Flight endpoint with userinfo and a ref with a
+    /// token: neither the Flight error, the step error nor the WARN fallback
+    /// log may carry the secrets.
+    #[tokio::test]
+    async fn flight_errors_do_not_leak_url_secrets() {
+        let tool = ResultFetchTool::new();
+        let value = serde_json::json!({
+            "ref": "noetl://execution/1/result/x/y?token=URLSECRET",
+            "prefer": "flight",
+            "flight_endpoint": "http://user:URLSECRET@127.0.0.1:9",
+        });
+        let cfg: ResultFetchConfig = serde_json::from_value(value.clone()).unwrap();
+        let ctx = ExecutionContext::new(1, "step", "http://user:URLSECRET@127.0.0.1:9");
+
+        let limit = std::time::Duration::from_secs(30);
+        let flight = tokio::time::timeout(limit, tool.fetch_via_flight(&cfg, &ctx))
+            .await
+            .expect("flight attempt must not hang");
+        let msg = match flight {
+            Err(FlightFetchError::Transport(m) | FlightFetchError::Server(m)) => m,
+            Err(FlightFetchError::NonTabular { ref_uri, message }) => {
+                format!("{ref_uri} {message}")
+            }
+            Ok(v) => panic!("unexpected success: {v}"),
+        };
+        assert!(!msg.contains("URLSECRET"), "{msg}");
+        // The client's own context repeats the endpoint; it must be scrubbed,
+        // not dropped.
+        assert!(msg.contains("REDACTED@127.0.0.1:9"), "{msg}");
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let config = ToolConfig {
+            kind: "result_fetch".to_string(),
+            config: value,
+            timeout: None,
+            retry: None,
+            auth: None,
+        };
+        let result = {
+            let _guard = tracing::subscriber::set_default(CaptureSubscriber(buf.clone()));
+            tokio::time::timeout(limit, tool.execute(&config, &ctx))
+                .await
+                .expect("result_fetch must not hang")
+        };
+        let err = result.expect_err("nothing listens on port 9").to_string();
+        assert!(!err.contains("URLSECRET"), "{err}");
+        let logged = buf.lock().unwrap().clone();
+        assert!(!logged.contains("URLSECRET"), "{logged}");
     }
 
     #[test]

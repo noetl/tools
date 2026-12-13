@@ -568,7 +568,7 @@ impl PlannedRequest {
     fn to_echo(&self) -> serde_json::Value {
         serde_json::json!({
             "method": self.method.as_str(),
-            "url": self.url,
+            "url": crate::redact::redact_url(&self.url),
             "body": self.body.as_ref().map(redact_sensitive),
         })
     }
@@ -1145,7 +1145,7 @@ impl ProviderTool {
                 "google API {} for {} {}: {}",
                 status.as_u16(),
                 plan.method.as_str(),
-                plan.url,
+                crate::redact::redact_url(&plan.url),
                 redact_sensitive(&json)
             )));
         }
@@ -1273,9 +1273,9 @@ impl ProviderTool {
         // already-exists / permission error for a taken one.
         if status != StatusCode::NOT_FOUND && status != StatusCode::FORBIDDEN {
             return Err(ToolError::Http(format!(
-                "google API {} for GET {}/projects/{project_id}: {}",
+                "google API {} for GET {}: {}",
                 status.as_u16(),
-                self.endpoints.crm,
+                crate::redact::redact_url(&format!("{}/projects/{project_id}", self.endpoints.crm)),
                 redact_sensitive(&body)
             )));
         }
@@ -2811,7 +2811,10 @@ fn urn_for_apply(apply: &ApplyKind) -> Option<String> {
             role,
             member,
             ..
-        } => Some(format!("google:iam:binding:{get_url}/{role}/{member}")),
+        } => Some(format!(
+            "google:iam:binding:{}/{role}/{member}",
+            crate::redact::redact_url(get_url)
+        )),
         ApplyKind::Destroy(kind) => Some(urn_for_destroy(kind)),
     }
 }
@@ -3788,11 +3791,21 @@ mod tests {
         }));
         let data = tool.execute(&cfg, &ctx).await.unwrap().data.unwrap();
         assert_eq!(data["would_call"]["method"], serde_json::json!("GET"));
+        // The echo hides the query string (F5: it may carry secrets) ...
         assert_eq!(
             data["would_call"]["url"],
-            serde_json::json!(
-                "https://cloudresourcemanager.googleapis.com/v3/folders?parent=organizations/561323743912"
+            serde_json::json!("https://cloudresourcemanager.googleapis.com/v3/folders?REDACTED")
+        );
+        // ... the planned request itself still carries it.
+        let plan = tool
+            .plan_google(
+                "google.cloudresourcemanager.folders.list",
+                &serde_json::json!({ "parent": "organizations/561323743912" }),
             )
+            .unwrap();
+        assert_eq!(
+            plan.request.url,
+            "https://cloudresourcemanager.googleapis.com/v3/folders?parent=organizations/561323743912"
         );
     }
 
@@ -4082,6 +4095,26 @@ mod tests {
     }
 
     // ---- secret redaction in emitted results ----
+
+    #[test]
+    fn iam_binding_urn_redacts_endpoint_url() {
+        let urn = |get_url: &str| {
+            urn_for_apply(&ApplyKind::EnsureIamBinding {
+                get_url: get_url.to_string(),
+                set_url: String::new(),
+                role: "roles/viewer".to_string(),
+                member: "user:a".to_string(),
+            })
+            .unwrap()
+        };
+        let clean = "https://crm.example/v3/organizations/1:getIamPolicy";
+        assert_eq!(
+            urn(clean),
+            format!("google:iam:binding:{clean}/roles/viewer/user:a")
+        );
+        let leaky = urn("https://u:URLSECRET@crm.example/v3/organizations/1:getIamPolicy");
+        assert!(!leaky.contains("URLSECRET"), "{leaky}");
+    }
 
     #[test]
     fn redact_sensitive_masks_secret_keys() {

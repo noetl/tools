@@ -11,6 +11,10 @@ use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
 
+/// How long one `/wait` request is held open (noetl/ai-meta#559). Short enough
+/// to sit well inside any proxy's idle timeout; the loop re-issues it.
+const WAIT_CHUNK_SECS: u64 = 20;
+
 /// Playbook tool configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaybookConfig {
@@ -67,6 +71,16 @@ pub struct PlaybookConfig {
     /// Poll interval seconds.
     #[serde(default)]
     pub poll_interval: Option<u64>,
+    /// Cross-instance mode for a remote reference (`noetl://<instance>/…` or
+    /// `peer/<instance>/…`): `import` or `delegate` (noetl/ai-meta#548
+    /// follow-up). Forwarded to `/api/execute` as is; the server decides,
+    /// and refuses `delegate` by name unless `NOETL_CATALOG_REMOTE_CALLS` is on.
+    #[serde(default)]
+    pub remote: Option<String>,
+    /// `sha256:` digest the resolved child must have. Forwarded to
+    /// `/api/execute` (honoured under `NOETL_CATALOG_PINNING`).
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +90,28 @@ struct ExecuteResponse {
     status: Option<String>,
     #[serde(default)]
     commands_generated: Option<i32>,
+    /// Present when the server delegated the call to another instance
+    /// (`remote: delegate`). `execution_id` is then the server's call id.
+    #[serde(default)]
+    remote: Option<RemoteCall>,
+    /// noetl/ai-meta#559 2b: the server accepted `await_park`.
+    #[serde(default)]
+    parked: Option<bool>,
+}
+
+/// The server's account of a delegated call (noetl/server catalog_remote).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct RemoteCall {
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default)]
+    remote_execution_id: Option<String>,
+    #[serde(default)]
+    digest: Option<String>,
+    /// Server-relative path that serves this call's detail; `{detail_path}/status`
+    /// serves its status. Replaces `/api/executions/{id}` for the wait.
+    #[serde(default)]
+    detail_path: Option<String>,
 }
 
 /// Playbook composition tool.
@@ -133,6 +169,23 @@ impl PlaybookTool {
         config.args.clone().unwrap_or_else(|| serde_json::json!({}))
     }
 
+    /// Where the wait polls. A delegated call (`remote: delegate`) is served
+    /// by the server's call route instead of `/api/executions/{id}`; the
+    /// path must be server-relative, so a reply can never point the worker
+    /// at another host.
+    fn detail_url(server_url: &str, child_execution_id: &str, start: &ExecuteResponse) -> String {
+        let base = server_url.trim_end_matches('/');
+        match start
+            .remote
+            .as_ref()
+            .and_then(|r| r.detail_path.as_deref())
+            .filter(|p| p.starts_with("/api/") && !p.contains("://") && !p.contains(".."))
+        {
+            Some(p) => format!("{base}{p}"),
+            None => format!("{base}/api/executions/{child_execution_id}"),
+        }
+    }
+
     /// Returns `true` when the status-endpoint payload indicates a terminal
     /// execution state and the polling loop should stop.
     ///
@@ -181,6 +234,41 @@ impl PlaybookTool {
             return "CANCELLED".to_string();
         }
         status_str
+    }
+
+    /// The child's result `call.done` is readable: the named step's, or (none
+    /// named) any non-terminal one (noetl/ai-meta#559).
+    pub(crate) fn result_call_done_present(
+        detail: &serde_json::Value,
+        result_step: Option<&str>,
+    ) -> bool {
+        let Some(events) = detail.get("events").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        events.iter().any(|ev| {
+            ev.get("event_type").and_then(|v| v.as_str()) == Some("call.done")
+                && match result_step {
+                    Some(step) => ev.get("node_name").and_then(|v| v.as_str()) == Some(step),
+                    None => ev.get("node_name").and_then(|v| v.as_str()) != Some("playbook"),
+                }
+        })
+    }
+
+    /// noetl/ai-meta#559 2b: `NOETL_PLAYBOOK_AWAIT_PARK` (default off) — ask the
+    /// server to park a `return_result` await instead of holding the slot.
+    pub(crate) fn await_park_enabled() -> bool {
+        std::env::var("NOETL_PLAYBOOK_AWAIT_PARK")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "True" | "yes" | "on"))
+            .unwrap_or(false)
+    }
+
+    /// noetl/ai-meta#559: `NOETL_EXECUTION_WAIT` (default off) — wait on the
+    /// server's `GET /api/executions/{id}/wait` long poll instead of sleeping
+    /// `poll_interval` between `/status` polls.
+    pub(crate) fn execution_wait_enabled() -> bool {
+        std::env::var("NOETL_EXECUTION_WAIT")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "True" | "yes" | "on"))
+            .unwrap_or(false)
     }
 
     /// noetl/ai-meta#136 kill-switch.  Defaults ON: a `return_result: true`
@@ -339,6 +427,12 @@ impl Tool for PlaybookTool {
         if let Some(version) = playbook_config.version {
             body["version"] = serde_json::json!(version);
         }
+        if let Some(remote) = playbook_config.remote.as_deref().filter(|s| !s.is_empty()) {
+            body["remote"] = serde_json::json!(remote);
+        }
+        if let Some(digest) = playbook_config.digest.as_deref().filter(|s| !s.is_empty()) {
+            body["digest"] = serde_json::json!(digest);
+        }
 
         let parent_execution_id = playbook_config
             .parent_execution_id
@@ -347,10 +441,38 @@ impl Tool for PlaybookTool {
             body["parent_execution_id"] = serde_json::json!(parent_execution_id);
         }
 
+        // noetl/ai-meta#559 2b: ask the server to park this await, so the step
+        // frees its worker slot and is resumed with the child's result. Only a
+        // `return_result` await of the calling step itself (no parent override),
+        // and only when we know our own command; the server decides, and any
+        // refusal leaves today's wait.
+        let want_park = matches!(playbook_config.return_result, Some(true))
+            && Self::await_child_result_enabled()
+            && Self::await_park_enabled()
+            && playbook_config.parent_execution_id.is_none()
+            && ctx.execution_id > 0
+            && ctx.command_id.is_some();
+        if want_park {
+            // noetl/tools#122: `timeout` is a named `ToolConfig` field, so the
+            // worker's deserialize lifts the step timeout out of the flattened
+            // config and `PlaybookConfig.timeout` arrives as `None`. Honor that
+            // lifted step timeout, then one left inside the playbook config (a
+            // `task_sequence` sub-task is built by hand and keeps it there).
+            // 180 s stays the default when neither is set.
+            let park_timeout_secs = config.timeout.or(playbook_config.timeout).unwrap_or(180);
+            body["await_park"] = serde_json::json!({
+                "parent_execution_id": ctx.execution_id,
+                "parent_step": ctx.step,
+                "parent_command_id": ctx.command_id,
+                "result_step": playbook_config.result_step,
+                "timeout_secs": park_timeout_secs,
+            });
+        }
+
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.timeout.unwrap_or(30)))
             .build()
-            .map_err(|e| ToolError::Http(e.to_string()))?;
+            .map_err(ToolError::from)?;
 
         let execute_url = format!("{}/api/execute", ctx.server_url.trim_end_matches('/'));
         let response = client
@@ -358,7 +480,7 @@ impl Tool for PlaybookTool {
             .json(&body)
             .send()
             .await
-            .map_err(|e| ToolError::Http(e.to_string()))?;
+            .map_err(ToolError::from)?;
 
         let response_status = response.status();
         if !response_status.is_success() {
@@ -372,7 +494,7 @@ impl Tool for PlaybookTool {
         let start_result: ExecuteResponse = response
             .json()
             .await
-            .map_err(|e| ToolError::Json(e.to_string()))?;
+            .map_err(|e| ToolError::Json(crate::redact::reqwest_error(&e)))?;
         let child_execution_id = start_result.execution_id.clone();
 
         // noetl/ai-meta#136 — opt-in blocking-with-result mode.  Honoured
@@ -384,35 +506,51 @@ impl Tool for PlaybookTool {
         // Async start mode — unchanged for every caller that neither sets
         // `return_step` (legacy status poll) nor `return_result` (#136).
         if playbook_config.return_step.is_none() && !want_child_result {
-            return Ok(ToolResult::success(serde_json::json!({
-                "status": start_result.status.unwrap_or_else(|| "started".to_string()),
+            let mut started = serde_json::json!({
+                "status": start_result.status.clone().unwrap_or_else(|| "started".to_string()),
                 "execution_id": child_execution_id,
                 "path": playbook_config.path,
                 "async": true
+            });
+            if let Some(r) = &start_result.remote {
+                started["remote"] = serde_json::to_value(r).unwrap_or_default();
+            }
+            return Ok(ToolResult::success(started)
+                // Redundant here — the payload already names the child — but set on
+                // BOTH paths so the field means "this tool spawned that execution"
+                // unconditionally, rather than "…except on the path that happens to
+                // inline it", which is the shape that made #328 invisible.
+                .with_child_execution_id(child_execution_id));
+        }
+
+        // noetl/ai-meta#559 2b: parked — free the slot. The worker skips
+        // `call.done` and marks its `command.completed` `pending_callback`; the
+        // server emits this step's `call.done` with the child's result.
+        if want_park && start_result.parked == Some(true) {
+            return Ok(ToolResult::success(serde_json::json!({
+                "status": "parked",
+                "execution_id": child_execution_id,
+                "path": playbook_config.path,
             }))
-            // Redundant here — the payload already names the child — but set on
-            // BOTH paths so the field means "this tool spawned that execution"
-            // unconditionally, rather than "…except on the path that happens to
-            // inline it", which is the shape that made #328 invisible.
+            .with_pending_callback(true)
             .with_child_execution_id(child_execution_id));
         }
 
         // Blocking wait mode.  `return_result` (#136) defaults to a longer
         // timeout than the legacy `return_step` poll because composing MCP
         // children incurs several NATS hops + an external API call.
-        let timeout_seconds =
-            playbook_config
-                .timeout
-                .unwrap_or(if want_child_result { 180 } else { 300 });
+        // Same precedence as the parked path: the step timeout lifted onto
+        // `ToolConfig`, then one left inside the playbook config.
+        let timeout_seconds = config
+            .timeout
+            .or(playbook_config.timeout)
+            .unwrap_or(if want_child_result { 180 } else { 300 });
         let poll_interval = playbook_config.poll_interval.unwrap_or(2).max(1);
-        let detail_url = format!(
-            "{}/api/executions/{}",
-            ctx.server_url.trim_end_matches('/'),
-            child_execution_id
-        );
+        let detail_url = Self::detail_url(&ctx.server_url, &child_execution_id, &start_result);
         let status_url = format!("{}/status", detail_url);
 
         let started = std::time::Instant::now();
+        let mut use_wait = Self::execution_wait_enabled();
         loop {
             if started.elapsed().as_secs() >= timeout_seconds {
                 if want_child_result {
@@ -433,17 +571,52 @@ impl Tool for PlaybookTool {
                 .with_child_execution_id(child_execution_id.clone()));
             }
 
-            tokio::time::sleep(Duration::from_secs(poll_interval)).await;
-
-            let status_response = client.get(&status_url).send().await;
-            let status_payload = match status_response {
-                Ok(res) if res.status().is_success() => res.json::<serde_json::Value>().await.ok(),
-                _ => match client.get(&detail_url).send().await {
+            // noetl/ai-meta#559: with NOETL_EXECUTION_WAIT the server holds this
+            // request open and answers the moment the child's terminal row is
+            // written, instead of the tool sleeping `poll_interval` first. A
+            // server without the route (no `x-noetl-wait` header) puts this call
+            // back on the poll for good; a transient error polls this once.
+            let waited = if use_wait {
+                let remaining = timeout_seconds
+                    .saturating_sub(started.elapsed().as_secs())
+                    .max(1);
+                let wait_s = remaining.min(WAIT_CHUNK_SECS);
+                match client
+                    .get(format!("{detail_url}/wait?timeout={wait_s}"))
+                    .timeout(Duration::from_secs(wait_s + 10))
+                    .send()
+                    .await
+                {
+                    Ok(res) if res.headers().get("x-noetl-wait").is_none() => {
+                        use_wait = false;
+                        None
+                    }
                     Ok(res) if res.status().is_success() => {
                         res.json::<serde_json::Value>().await.ok()
                     }
                     _ => None,
-                },
+                }
+            } else {
+                None
+            };
+
+            let status_payload = match waited {
+                Some(payload) => Some(payload),
+                None => {
+                    tokio::time::sleep(Duration::from_secs(poll_interval)).await;
+                    let status_response = client.get(&status_url).send().await;
+                    match status_response {
+                        Ok(res) if res.status().is_success() => {
+                            res.json::<serde_json::Value>().await.ok()
+                        }
+                        _ => match client.get(&detail_url).send().await {
+                            Ok(res) if res.status().is_success() => {
+                                res.json::<serde_json::Value>().await.ok()
+                            }
+                            _ => None,
+                        },
+                    }
+                }
             };
 
             let Some(payload) = status_payload else {
@@ -480,19 +653,37 @@ impl Tool for PlaybookTool {
 
             // COMPLETED — fetch the full detail (the `/status` payload
             // carries no events) and resolve the child's final result.
-            let detail: serde_json::Value = match client.get(&detail_url).send().await {
-                Ok(res) if res.status().is_success() => res
-                    .json()
-                    .await
-                    .map_err(|e| ToolError::Json(e.to_string()))?,
-                Ok(res) => {
-                    return Err(ToolError::Http(format!(
-                        "GET {} returned {}",
-                        detail_url,
-                        res.status()
-                    )));
+            //
+            // noetl/ai-meta#559: woken by `/wait` the moment the terminal row is
+            // written, the result `call.done` may not be readable yet (the
+            // materializer can write the terminal row first), and the selection
+            // would fall back to a `command.completed` envelope. Re-read briefly
+            // until it is (the 2 s poll used to hide this).
+            let mut settle = 0u32;
+            let detail: serde_json::Value = loop {
+                let detail: serde_json::Value = match client.get(&detail_url).send().await {
+                    Ok(res) if res.status().is_success() => res
+                        .json()
+                        .await
+                        .map_err(|e| ToolError::Json(crate::redact::reqwest_error(&e)))?,
+                    Ok(res) => {
+                        return Err(ToolError::Http(format!(
+                            "GET {} returned {}",
+                            crate::redact::redact_url(&detail_url),
+                            res.status()
+                        )));
+                    }
+                    Err(e) => return Err(ToolError::from(e)),
+                };
+                // Only on the wait path; flag off is byte-identical to today.
+                if !Self::execution_wait_enabled()
+                    || settle >= 20
+                    || Self::result_call_done_present(&detail, playbook_config.result_step.as_deref())
+                {
+                    break detail;
                 }
-                Err(e) => return Err(ToolError::Http(e.to_string())),
+                settle += 1;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             };
 
             let Some(event) =
@@ -528,6 +719,262 @@ impl Tool for PlaybookTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// noetl/ai-meta#559 — with NOETL_EXECUTION_WAIT the awaiting step returns as
+    /// soon as the server's `/wait` reports the child terminal: no `poll_interval`
+    /// sleep (2 s here) before the first look. And against a server without the
+    /// route (no `x-noetl-wait` header) the same call falls back to the poll and
+    /// still completes. One test, serially, because both arms set the same
+    /// process-wide env var.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn await_uses_the_wait_long_poll_and_falls_back_without_it() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let detail = serde_json::json!({"events": [
+            {"event_type": "call.done", "node_name": "end",
+             "result": {"status": "COMPLETED", "context": {"answer": 42}}}
+        ]});
+        let terminal = serde_json::json!({"execution_id": 99, "status": "COMPLETED", "is_cancelled": false});
+        let cfg = |server: &MockServer| {
+            let ctx = ExecutionContext::new(1, "parent", server.uri());
+            let config = ToolConfig {
+                kind: "playbook".into(),
+                config: serde_json::json!({
+                    "path": "bench/child", "return_result": true, "result_step": "end",
+                    "poll_interval": 2, "timeout": 30
+                }),
+                timeout: None,
+                retry: None,
+                auth: None,
+            };
+            (ctx, config)
+        };
+
+        // Arm 1: the server serves /wait.
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/api/execute"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"execution_id": "99"})))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path("/api/executions/99/wait"))
+            .respond_with(ResponseTemplate::new(200).insert_header("x-noetl-wait", "1").set_body_json(terminal.clone()))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path("/api/executions/99"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(detail.clone()))
+            .mount(&server).await;
+        std::env::set_var("NOETL_EXECUTION_WAIT", "true");
+        let (ctx, config) = cfg(&server);
+        let t = std::time::Instant::now();
+        let out = PlaybookTool::new().execute(&config, &ctx).await.expect("await completes");
+        let took = t.elapsed();
+        assert!(took < std::time::Duration::from_millis(1500),
+            "the wait path must not sleep poll_interval first (took {took:?})");
+        assert_eq!(out.child_execution_id.as_deref(), Some("99"));
+        let polled_status = server.received_requests().await.unwrap_or_default().iter()
+            .any(|r| r.url.path() == "/api/executions/99/status");
+        assert!(!polled_status, "with /wait served, /status is never polled");
+
+        // Arm 2: no /wait route (a flag-off server): fall back to the poll.
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/api/execute"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"execution_id": "99"})))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path("/api/executions/99/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(terminal))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path("/api/executions/99"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+            .mount(&server).await;
+        let (ctx, config) = cfg(&server);
+        let t = std::time::Instant::now();
+        let out = PlaybookTool::new().execute(&config, &ctx).await.expect("poll fallback completes");
+        std::env::remove_var("NOETL_EXECUTION_WAIT");
+        assert!(t.elapsed() >= std::time::Duration::from_secs(2), "fallback sleeps poll_interval as before");
+        assert_eq!(out.child_execution_id.as_deref(), Some("99"));
+    }
+
+    /// noetl/tools#122 — a parked `kind: playbook` step must send the step's
+    /// own `timeout` as `await_park.timeout_secs`.
+    ///
+    /// The worker deserializes the dispatched command into `ToolConfig`.
+    /// `timeout` is a named field, so serde lifts it out of the flattened
+    /// `config` and `PlaybookConfig.timeout` arrives as `None`. The park
+    /// deadline then fell back to 180 s even when the step set `timeout: 60`.
+    /// A step that sets no timeout keeps 180 s. A timeout left inside the
+    /// playbook config (a `task_sequence` sub-task is built by hand) still
+    /// counts. One test, serially, because it toggles `NOETL_PLAYBOOK_AWAIT_PARK`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parked_playbook_honors_the_step_timeout() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn park_timeout(reqs: &[wiremock::Request]) -> u64 {
+            let body = reqs
+                .iter()
+                .find(|r| r.url.path() == "/api/execute")
+                .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap())
+                .expect("execute was called");
+            body["await_park"]["timeout_secs"]
+                .as_u64()
+                .expect("await_park.timeout_secs")
+        }
+
+        async fn run(config: ToolConfig) -> u64 {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/execute"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"execution_id": "99", "parked": true}),
+                ))
+                .mount(&server)
+                .await;
+            let mut ctx = ExecutionContext::new(1, "save_profile", server.uri());
+            ctx.command_id = Some("1:save_profile:2".into());
+            let out = PlaybookTool::new()
+                .execute(&config, &ctx)
+                .await
+                .expect("park returns");
+            assert_eq!(
+                out.data.as_ref().and_then(|d| d.get("status")),
+                Some(&serde_json::json!("parked"))
+            );
+            park_timeout(&server.received_requests().await.unwrap())
+        }
+
+        std::env::set_var("NOETL_PLAYBOOK_AWAIT_PARK", "true");
+
+        // The real command shape: `timeout` is lifted onto `ToolConfig` and
+        // is absent from the flattened config `PlaybookConfig` is parsed from.
+        let lifted: ToolConfig = serde_json::from_value(serde_json::json!({
+            "kind": "playbook",
+            "path": "muno/playbooks/profile",
+            "return_result": true,
+            "timeout": 60
+        }))
+        .unwrap();
+        assert_eq!(lifted.timeout, Some(60), "serde lifts timeout onto ToolConfig");
+        assert!(
+            lifted.config.get("timeout").is_none(),
+            "the flattened config must not still carry timeout: {:?}",
+            lifted.config
+        );
+        assert_eq!(
+            run(lifted).await,
+            60,
+            "the park deadline must be the step timeout, not the 180 s default"
+        );
+
+        // No timeout on the step and none inside the playbook config → 180.
+        let unset: ToolConfig = serde_json::from_value(serde_json::json!({
+            "kind": "playbook",
+            "path": "muno/playbooks/profile",
+            "return_result": true
+        }))
+        .unwrap();
+        assert_eq!(unset.timeout, None);
+        assert_eq!(run(unset).await, 180);
+
+        // Tool-list shape: the sequence builds `ToolConfig` by hand, so
+        // `timeout` stays inside `config` and `ToolConfig.timeout` is `None`.
+        let inline = ToolConfig {
+            kind: "playbook".into(),
+            config: serde_json::json!({
+                "path": "muno/playbooks/profile",
+                "return_result": true,
+                "timeout": 60
+            }),
+            timeout: None,
+            retry: None,
+            auth: None,
+        };
+        assert_eq!(run(inline).await, 60);
+
+        std::env::remove_var("NOETL_PLAYBOOK_AWAIT_PARK");
+    }
+
+    /// The blocking (non-parked) wait must honour the step's own `timeout`
+    /// too. serde lifts it onto `ToolConfig.timeout`, so reading only
+    /// `PlaybookConfig.timeout` fell back to 180 s (`return_result`) or 300 s
+    /// (`return_step`). The child never finishes here, so the wait ends at
+    /// the step's 1 s deadline. No `command_id` on the context, so parking
+    /// is off whatever `NOETL_PLAYBOOK_AWAIT_PARK` another test has set.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn polling_playbook_honors_the_step_timeout() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        async fn server() -> MockServer {
+            let server = MockServer::start().await;
+            let running = serde_json::json!({"execution_id": 99, "status": "RUNNING", "is_cancelled": false});
+            Mock::given(method("POST"))
+                .and(path("/api/execute"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"execution_id": "99"}),
+                ))
+                .mount(&server)
+                .await;
+            // Every read reports the child still running; `/wait` (if another
+            // test turned it on) has no `x-noetl-wait` header, so it falls
+            // back to the poll.
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(running))
+                .mount(&server)
+                .await;
+            server
+        }
+
+        // `return_result`: the real command shape, `timeout` lifted onto
+        // `ToolConfig` and absent from the flattened config.
+        let lifted: ToolConfig = serde_json::from_value(serde_json::json!({
+            "kind": "playbook",
+            "path": "muno/playbooks/profile",
+            "return_result": true,
+            "poll_interval": 1,
+            "timeout": 1
+        }))
+        .unwrap();
+        assert_eq!(lifted.timeout, Some(1), "serde lifts timeout onto ToolConfig");
+        assert!(lifted.config.get("timeout").is_none());
+        let server_a = server().await;
+        let ctx = ExecutionContext::new(1, "save_profile", server_a.uri());
+        assert!(ctx.command_id.is_none(), "no command_id, so no park");
+        let t = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            PlaybookTool::new().execute(&lifted, &ctx),
+        )
+        .await
+        .expect("the wait must end at the step timeout, not the 180 s default")
+        .expect_err("a child that never finishes times out");
+        assert!(
+            matches!(err, ToolError::Timeout(1)),
+            "timeout must be the step's 1 s, got {err:?}"
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+
+        // Legacy `return_step`: the timeout payload names the step timeout,
+        // not the 300 s default.
+        let legacy: ToolConfig = serde_json::from_value(serde_json::json!({
+            "kind": "playbook",
+            "path": "muno/playbooks/profile",
+            "return_step": "end",
+            "poll_interval": 1,
+            "timeout": 1
+        }))
+        .unwrap();
+        assert_eq!(legacy.timeout, Some(1));
+        let server_b = server().await;
+        let ctx = ExecutionContext::new(1, "save_profile", server_b.uri());
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            PlaybookTool::new().execute(&legacy, &ctx),
+        )
+        .await
+        .expect("the wait must end at the step timeout, not the 300 s default")
+        .expect("legacy timeout returns a status payload");
+        let data = out.data.expect("payload");
+        assert_eq!(data["status"], serde_json::json!("timeout"));
+        assert_eq!(data["timeout_seconds"], serde_json::json!(1));
+    }
 
     /// ⚠ The #328 regression, pinned at the shape that caused it.
     ///
@@ -732,6 +1179,8 @@ mod tests {
             result_step: None,
             timeout: None,
             poll_interval: None,
+            remote: None,
+            digest: None,
         };
         let p = PlaybookTool::build_payload(&cfg);
         assert_eq!(p["method"], "tools/call");
@@ -752,6 +1201,8 @@ mod tests {
             result_step: None,
             timeout: None,
             poll_interval: None,
+            remote: None,
+            digest: None,
         };
         assert_eq!(PlaybookTool::build_payload(&cfg)["method"], "tools/call");
     }
@@ -772,6 +1223,8 @@ mod tests {
             result_step: None,
             timeout: None,
             poll_interval: None,
+            remote: None,
+            digest: None,
         };
         assert_eq!(PlaybookTool::build_payload(&cfg)["from"], "args");
     }
@@ -788,6 +1241,69 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.return_result, Some(true));
         assert_eq!(cfg.result_step.as_deref(), Some("google_places_dispatch"));
+    }
+
+    #[test]
+    fn config_reads_remote_and_digest() {
+        let cfg: PlaybookConfig = serde_json::from_value(serde_json::json!({
+            "path": "noetl://ni-b/xc/target",
+            "remote": "delegate",
+            "digest": "sha256:ab",
+            "return_result": true,
+        }))
+        .unwrap();
+        assert_eq!(cfg.remote.as_deref(), Some("delegate"));
+        assert_eq!(cfg.digest.as_deref(), Some("sha256:ab"));
+        let plain: PlaybookConfig =
+            serde_json::from_value(serde_json::json!({"path": "a/b"})).unwrap();
+        assert_eq!((plain.remote, plain.digest), (None, None));
+    }
+
+    fn start(remote: Option<serde_json::Value>) -> ExecuteResponse {
+        let mut v = serde_json::json!({"execution_id": "77", "status": "started"});
+        if let Some(r) = remote {
+            v["remote"] = r;
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn a_delegated_call_is_polled_at_its_detail_path() {
+        let s = start(Some(serde_json::json!({
+            "mode": "delegate",
+            "instance_id": "ni-b",
+            "remote_execution_id": "99",
+            "path": "xc/target",
+            "version": 1,
+            "digest": "sha256:ab",
+            "detail_path": "/api/catalog/remote/calls/77"
+        })));
+        assert_eq!(
+            PlaybookTool::detail_url("http://srv:8082/", "77", &s),
+            "http://srv:8082/api/catalog/remote/calls/77"
+        );
+        assert_eq!(
+            PlaybookTool::detail_url("http://srv:8082", "77", &start(None)),
+            "http://srv:8082/api/executions/77"
+        );
+    }
+
+    #[test]
+    fn a_detail_path_can_never_leave_the_server() {
+        for bad in [
+            "http://evil/api/x",
+            "//evil/api/x",
+            "/api/../../x",
+            "api/catalog/remote/calls/1",
+            "/health",
+        ] {
+            let s = start(Some(serde_json::json!({ "detail_path": bad })));
+            assert_eq!(
+                PlaybookTool::detail_url("http://srv", "77", &s),
+                "http://srv/api/executions/77",
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -169,10 +169,54 @@ impl TaskSequenceTool {
             kind,
             config: serde_json::Value::Object(inner),
             timeout: None,
+            // `retry:` stays in `config` here and is lifted into
+            // `ToolConfig::retry` by `take_retry` after rendering.
             retry: None,
             auth: None,
         })
     }
+}
+
+/// A task's `auth:` block, lifted out of its (rendered) config into
+/// `ToolConfig::auth`, which is where tools read it (e.g. `http` with
+/// `type: gcp_adc`). A top-level step gets this from `ToolConfig`'s own
+/// deserialisation; a pipeline task is built by hand, so without this its
+/// `auth:` stayed inside `config` and the request went out unauthenticated.
+/// An `auth` that isn't an `AuthConfig` (a credential alias string) is left
+/// in place for the tool to interpret, as before.
+fn take_auth(config: &mut serde_json::Value) -> Option<crate::registry::AuthConfig> {
+    let obj = config.as_object_mut()?;
+    let auth =
+        serde_json::from_value::<crate::registry::AuthConfig>(obj.get("auth")?.clone()).ok()?;
+    obj.remove("auth");
+    Some(auth)
+}
+
+/// A task's `retry:` block, lifted out of its (rendered) config into
+/// `ToolConfig::retry`, which is where `ToolRegistry::execute` reads it
+/// (product-fix plan #8). A top-level step gets this from `ToolConfig`'s own
+/// deserialisation; a pipeline task is built by hand, so without this its
+/// `retry:` stayed inside `config` and was silently ignored. It is parsed with
+/// the same strict [`crate::retry::RetryConfig::from_value`], so an unknown key
+/// or a non-mapping value fails the pipeline with a `Configuration` error
+/// naming the task. Lifted after rendering, so templated values (for example
+/// `max_attempts: "{{ workload.attempts }}"`) work.
+fn take_retry(
+    label: &str,
+    config: &mut serde_json::Value,
+) -> Result<Option<crate::retry::RetryConfig>, ToolError> {
+    let Some(raw) = config.as_object_mut().and_then(|obj| obj.remove("retry")) else {
+        return Ok(None);
+    };
+    crate::retry::RetryConfig::from_value(&raw)
+        .map(Some)
+        .map_err(|e| {
+            let msg = match e {
+                ToolError::Configuration(m) => m,
+                other => other.to_string(),
+            };
+            ToolError::Configuration(format!("task_sequence: task '{label}': {msg}"))
+        })
 }
 
 impl Default for TaskSequenceTool {
@@ -211,6 +255,18 @@ impl Tool for TaskSequenceTool {
         // Running context that accumulates `set:` values across
         // tool items — the forward-only propagation surface.
         let mut running_ctx = ctx.clone();
+        // ⚠ noetl/travel#185: a sub-task is NOT the command — the sequence is.
+        // `command_id` is what lets a tool hand its command to the server to be
+        // finished later by a callback (`kind: playbook` + `return_result` asks
+        // the server to park under NOETL_PLAYBOOK_AWAIT_PARK, keyed on it). A
+        // sequence cannot be resumed by a callback: it builds its result with
+        // `pending_callback: None` and moves on, so a parked sub-task's result
+        // became the `{"status":"parked"}` placeholder and the child's real
+        // result was lost. Without `command_id` every sub-task awaits inline
+        // (it holds the slot, as before #559), its failure comes back as an
+        // `Err` the policy rules below can match, and the result is the child's.
+        // `command_id` has no other reader in this crate.
+        running_ctx.command_id = None;
 
         // Track context mutations from policy-rule `set:` so the
         // server can propagate them to subsequent steps.  Worker-side
@@ -350,15 +406,17 @@ impl Tool for TaskSequenceTool {
                 &task_ctx.variables,
                 task_ctx.template_metadata(),
             );
-            let rendered = self
+            let mut rendered = self
                 .template_engine
                 .render_value_with(&raw_task_config.config, &task_ctx_value)?;
+            let auth = raw_task_config.auth.or_else(|| take_auth(&mut rendered));
+            let retry = take_retry(&label, &mut rendered)?;
             let task_config = ToolConfig {
                 kind: raw_task_config.kind,
                 config: rendered,
                 timeout: raw_task_config.timeout,
-                retry: raw_task_config.retry,
-                auth: raw_task_config.auth,
+                retry,
+                auth,
             };
 
             // noetl/server#434 — a Rust `Err` must reach the policy engine.
@@ -958,6 +1016,28 @@ fn set_nested_var(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pipeline_task_keeps_its_auth_block() {
+        let mut cfg = serde_json::json!({
+            "method": "POST",
+            "url": "https://example.com",
+            "auth": { "type": "gcp_adc", "scopes": ["https://www.googleapis.com/auth/cloud-platform"] }
+        });
+        let auth = take_auth(&mut cfg).expect("auth lifted out of the task config");
+        assert!(matches!(auth.auth_type, crate::registry::AuthType::GcpAdc));
+        assert!(cfg.get("auth").is_none());
+        assert_eq!(cfg["url"], "https://example.com");
+
+        // A credential alias string is left for the tool, as before.
+        let mut cfg = serde_json::json!({ "url": "https://example.com", "auth": "pg_k8s" });
+        assert!(take_auth(&mut cfg).is_none());
+        assert_eq!(cfg["auth"], "pg_k8s");
+        // No auth: nothing changes.
+        let mut cfg = serde_json::json!({ "url": "https://example.com" });
+        assert!(take_auth(&mut cfg).is_none());
+    }
+
     use super::*;
 
     #[test]
@@ -1044,6 +1124,143 @@ mod tests {
             result.is_success(),
             "expected success, got: {:?}",
             result.error
+        );
+    }
+
+    /// noetl/travel#185 — a `kind: playbook` sub-task inside a tool list must
+    /// not park, even with NOETL_PLAYBOOK_AWAIT_PARK on and a command id on the
+    /// sequence's context. The control arm shows the same call DOES park when it
+    /// is the step's own tool, so the test can tell the two apart. The third arm
+    /// is profile.yaml's pattern: a failed child plus `do: continue` completes
+    /// the sequence. One test, serially, because the arms share a process env var.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_playbook_sub_task_awaits_inline_and_never_parks() {
+        use crate::tools::playbook::PlaybookTool;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        async fn server(execute_status: u16) -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/execute"))
+                .respond_with(
+                    ResponseTemplate::new(execute_status)
+                        .set_body_json(serde_json::json!({"execution_id": "99", "parked": true})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET")).and(path("/api/executions/99/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"execution_id": 99, "status": "COMPLETED", "is_cancelled": false})))
+                .mount(&server).await;
+            Mock::given(method("GET"))
+                .and(path("/api/executions/99"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"events": [
+                        {"event_type": "call.done", "node_name": "end",
+                         "result": {"status": "COMPLETED", "context": {"items": [1, 2]}}}
+                    ]}),
+                ))
+                .mount(&server)
+                .await;
+            server
+        }
+        let call = serde_json::json!({
+            "kind": "playbook", "path": "bench/child", "return_result": true,
+            "result_step": "end", "poll_interval": 1, "timeout": 30,
+            "spec": {"policy": {"rules": [
+                {"when": "{{ output.status == 'error' }}", "then": {"do": "continue"}}
+            ]}}
+        });
+        let ctx_for = |server: &MockServer| {
+            let mut ctx = ExecutionContext::new(1, "suggest_pois", server.uri());
+            ctx.command_id = Some("1:suggest_pois:2".into());
+            ctx
+        };
+        let sent_park = |reqs: &[wiremock::Request]| {
+            reqs.iter()
+                .filter(|r| r.url.path() == "/api/execute")
+                .any(|r| {
+                    serde_json::from_slice::<serde_json::Value>(&r.body)
+                        .ok()
+                        .map(|b| b.get("await_park").is_some())
+                        .unwrap_or(false)
+                })
+        };
+        std::env::set_var("NOETL_PLAYBOOK_AWAIT_PARK", "true");
+
+        // Control: the same call as the step's own tool parks.
+        let s = server(200).await;
+        let direct = ToolConfig {
+            kind: "playbook".into(),
+            config: call.clone(),
+            timeout: None,
+            retry: None,
+            auth: None,
+        };
+        let out = PlaybookTool::new()
+            .execute(&direct, &ctx_for(&s))
+            .await
+            .expect("direct call");
+        assert!(
+            sent_park(&s.received_requests().await.unwrap()),
+            "control: a top-level call asks to park"
+        );
+        assert_eq!(
+            out.data.as_ref().and_then(|d| d.get("status")),
+            Some(&serde_json::json!("parked"))
+        );
+
+        // Inside a list: no park request, and the child's real result comes back.
+        let s = server(200).await;
+        let seq = ToolConfig {
+            kind: "task_sequence".into(),
+            config: serde_json::json!([{"places": call.clone()}]),
+            timeout: None,
+            retry: None,
+            auth: None,
+        };
+        let out = TaskSequenceTool::new()
+            .execute(&seq, &ctx_for(&s))
+            .await
+            .expect("sequence");
+        assert!(
+            !sent_park(&s.received_requests().await.unwrap()),
+            "a sub-task must not ask to park"
+        );
+        assert!(out.is_success(), "got {:?}", out.error);
+        let places = out
+            .data
+            .as_ref()
+            .and_then(|d| d.get("places"))
+            .cloned()
+            .unwrap_or_default();
+        assert_ne!(
+            places.get("status"),
+            Some(&serde_json::json!("parked")),
+            "placeholder leaked: {places}"
+        );
+        assert_eq!(
+            places.get("items"),
+            Some(&serde_json::json!([1, 2])),
+            "child payload: {places}"
+        );
+
+        // profile.yaml's pattern: the child cannot start (HTTP 500) and the rule continues.
+        let s = server(500).await;
+        let out = TaskSequenceTool::new()
+            .execute(&seq, &ctx_for(&s))
+            .await
+            .expect("sequence");
+        std::env::remove_var("NOETL_PLAYBOOK_AWAIT_PARK");
+        assert!(
+            out.is_success(),
+            "do: continue must absorb a failed child, got {:?}",
+            out.error
+        );
+        assert_eq!(
+            out.data.as_ref().and_then(|d| d.get("places")),
+            Some(&serde_json::Value::Null)
         );
     }
 
@@ -1933,6 +2150,111 @@ mod tests {
             "error should name the missing jump target: {:?}",
             result.error
         );
+    }
+
+    // ---- product-fix plan #8: a pipeline task's own `retry:` ----
+
+    fn http_task_sequence(url: String, retry: serde_json::Value) -> ToolConfig {
+        ToolConfig {
+            kind: "task_sequence".to_string(),
+            config: serde_json::json!([
+                {"fetch": {"kind": "http", "method": "GET", "url": url, "retry": retry}},
+            ]),
+            timeout: None,
+            retry: None,
+            auth: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_task_retry_reruns_a_flaky_task() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // First two calls 503, then 200.
+        Mock::given(method("GET"))
+            .and(path("/flaky"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/flaky"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&server)
+            .await;
+
+        let config = http_task_sequence(
+            format!("{}/flaky", server.uri()),
+            serde_json::json!({"max_attempts": 3, "backoff": "fixed", "initial_delay_ms": 10}),
+        );
+        let result = TaskSequenceTool::new()
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .expect("execute ok");
+        assert!(
+            result.is_success(),
+            "retried to success: {:?}",
+            result.error
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn pipeline_task_without_retry_runs_once() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let config = ToolConfig {
+            kind: "task_sequence".to_string(),
+            config: serde_json::json!([
+                {"fetch": {"kind": "http", "method": "GET", "url": server.uri()}},
+            ]),
+            timeout: None,
+            retry: None,
+            auth: None,
+        };
+        let result = TaskSequenceTool::new()
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .expect("execute ok");
+        assert_eq!(result.status, ToolStatus::Error);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pipeline_task_retry_with_unknown_key_fails_loudly() {
+        let config = http_task_sequence(
+            "http://127.0.0.1:9/never".to_string(),
+            serde_json::json!({"max_attempts": 3, "retry_on_stauts": [503]}),
+        );
+        let err = TaskSequenceTool::new()
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Configuration(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("retry_on_stauts"), "{msg}");
+        assert!(msg.contains("'fetch'"), "{msg}");
+    }
+
+    #[test]
+    fn take_retry_lifts_the_block_out_of_the_payload() {
+        let mut cfg =
+            serde_json::json!({"url": "https://example.com", "retry": {"max_attempts": 2}});
+        let retry = take_retry("t", &mut cfg).unwrap().expect("retry lifted");
+        assert_eq!(retry.max_retries, 1);
+        assert!(cfg.get("retry").is_none());
+        let mut cfg = serde_json::json!({"url": "https://example.com"});
+        assert!(take_retry("t", &mut cfg).unwrap().is_none());
+        let mut cfg = serde_json::json!({"retry": true});
+        assert!(take_retry("t", &mut cfg).is_err());
     }
 }
 

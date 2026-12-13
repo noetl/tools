@@ -27,6 +27,14 @@ impl GcpAuth {
         }
     }
 
+    /// A `GcpAuth` backed by a fixed provider (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_provider(provider: Arc<dyn gcp_auth::TokenProvider>) -> Self {
+        Self {
+            provider: Arc::new(RwLock::new(Some(provider))),
+        }
+    }
+
     /// Initialize the provider lazily.
     async fn ensure_provider(&self) -> Result<(), ToolError> {
         // Check if already initialized

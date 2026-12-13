@@ -177,40 +177,19 @@ impl TemplateEngine {
     ) -> Result<serde_json::Value, ToolError> {
         match value {
             serde_json::Value::String(s) if Self::is_template(s) => {
-                let rendered = self.render_with(s, ctx)?;
-                // Try to parse as JSON first.
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&rendered) {
-                    return Ok(val);
-                }
-                // If the template is a single `{{ expr }}` whose
-                // rendered output isn't valid JSON (minijinja renders
-                // dicts/lists using Python-style repr, not JSON —
-                // e.g. `True` instead of `true`), retry with
-                // `|tojson` appended to produce a JSON-parseable
-                // string.  This keeps `set:` blocks in pipeline
-                // policy rules working: `{{ output.data }}` renders
-                // an object that subsequent tools can traverse.
-                let trimmed = s.trim();
-                if trimmed.starts_with("{{")
-                    && trimmed.ends_with("}}")
-                    && trimmed.matches("{{").count() == 1
-                {
-                    let inner = &trimmed[2..trimmed.len() - 2];
-                    // Only apply if there's no existing filter that
-                    // could conflict (e.g. user already wrote |tojson).
-                    if !inner.contains("|tojson") {
-                        let json_tmpl = format!("{{{{ {} | tojson }}}}", inner.trim());
-                        if let Ok(json_rendered) = self.render_with(&json_tmpl, ctx) {
-                            if let Ok(val) =
-                                serde_json::from_str::<serde_json::Value>(&json_rendered)
-                            {
-                                return Ok(val);
-                            }
-                        }
+                // A template that is exactly one `{{ expr }}` is that
+                // expression's value, not a parse of its text. Parsing
+                // the text turned a digits-only string into a number
+                // (noetl/tools#131) and, on the `| tojson` retry below,
+                // an undefined value into JSON null (noetl/tools#130).
+                // `| tojson` is the exception: the author asked for JSON
+                // text, and callers parse that text back into a value.
+                match single_interpolation(s) {
+                    Some(expr) if !expr_applies_tojson(expr) => {
+                        self.render_typed_expression(expr, ctx)
                     }
+                    _ => self.render_interpolated_text(s, ctx),
                 }
-                // Final fallback: return as a plain string value.
-                Ok(serde_json::json!(rendered))
             }
             serde_json::Value::Object(obj) => {
                 let mut result = serde_json::Map::new();
@@ -229,6 +208,128 @@ impl TemplateEngine {
             _ => Ok(value.clone()),
         }
     }
+
+    /// Evaluate one expression and keep the type it has in the context.
+    ///
+    /// Undefined (a missing name or attribute — minijinja's chainable
+    /// undefined, not an explicit null) renders as `""`, matching Jinja
+    /// and the Python runtime. An explicit null stays null. Numbers,
+    /// bools, objects and arrays stay themselves, and a string stays a
+    /// string even when its text is valid JSON.
+    fn render_typed_expression(
+        &self,
+        expr_src: &str,
+        ctx: &Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        let expr = self.env.compile_expression(expr_src)?;
+        // `eval` round-trips a minijinja `Value` (see `from_serialize`),
+        // so the `StepResultProxy` on `ctx` survives.
+        let value = expr.eval(ctx.clone())?;
+        if value.is_undefined() {
+            return Ok(serde_json::Value::String(String::new()));
+        }
+        // Same conversion as the `tojson` filter. A value minijinja can
+        // hold but JSON cannot (for example a NaN) becomes null, which
+        // is what `| tojson` already produced.
+        Ok(serde_json::to_value(&value).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Render a template that is not a single typed expression.
+    ///
+    /// Text that expands to JSON — `{"name": "{{ name }}"}`, or an
+    /// explicit `{{ expr | tojson }}` — is parsed, so those callers
+    /// still receive objects. Anything else is the rendered string.
+    fn render_interpolated_text(
+        &self,
+        template: &str,
+        ctx: &Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        let rendered = self.render_with(template, ctx)?;
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&rendered) {
+            return Ok(val);
+        }
+        // A single `{{ expr | tojson }}` whose rendered text was not
+        // valid JSON (minijinja's own rendering of dicts and lists is
+        // Python repr, so a filter in front of `tojson` can still
+        // produce that). Retry with `| tojson` appended. Bare
+        // `{{ output.data }}` never reaches here; `render_typed_expression`
+        // evaluates it, so `set:` blocks keep receiving an object.
+        let trimmed = template.trim();
+        if trimmed.starts_with("{{")
+            && trimmed.ends_with("}}")
+            && trimmed.matches("{{").count() == 1
+        {
+            let inner = &trimmed[2..trimmed.len() - 2];
+            // Skip when the author already wrote `|tojson` with no
+            // space; the spaced form is caught by the parse above
+            // when the filter's output is valid JSON.
+            if !inner.contains("|tojson") {
+                let json_tmpl = format!("{{{{ {} | tojson }}}}", inner.trim());
+                if let Ok(json_rendered) = self.render_with(&json_tmpl, ctx) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_rendered) {
+                        return Ok(val);
+                    }
+                }
+            }
+        }
+        Ok(serde_json::json!(rendered))
+    }
+}
+
+/// Inner expression when `template` is exactly one `{{ expr }}`,
+/// ignoring whitespace around the braces. `None` for literal text,
+/// `{% %}` blocks, and any template with more than one interpolation.
+fn single_interpolation(template: &str) -> Option<&str> {
+    let trimmed = template.trim();
+    if trimmed.starts_with("{{") && trimmed.ends_with("}}") && trimmed.matches("{{").count() == 1 {
+        Some(trimmed[2..trimmed.len() - 2].trim())
+    } else {
+        None
+    }
+}
+
+/// Whether `expr` applies the `tojson` filter (whitespace around `|`
+/// optional). A `|` inside a string literal is not a filter.
+fn expr_applies_tojson(expr: &str) -> bool {
+    let mut rest = expr;
+    let mut quote: Option<char> = None;
+    while let Some(c) = rest.chars().next() {
+        let c_len = c.len_utf8();
+        if let Some(q) = quote {
+            if c == '\\' {
+                let after = &rest[c_len..];
+                let skip = after.chars().next().map(char::len_utf8).unwrap_or(0);
+                rest = &after[skip..];
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            rest = &rest[c_len..];
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            rest = &rest[c_len..];
+            continue;
+        }
+        if c == '|' {
+            rest = rest[c_len..].trim_start();
+            if let Some(after) = rest.strip_prefix("tojson") {
+                let boundary = after
+                    .chars()
+                    .next()
+                    .map(|n| !n.is_ascii_alphanumeric() && n != '_')
+                    .unwrap_or(true);
+                if boundary {
+                    return true;
+                }
+            }
+            continue;
+        }
+        rest = &rest[c_len..];
+    }
+    false
 }
 
 impl Default for TemplateEngine {
@@ -831,5 +932,231 @@ mod tests {
             .render("{% if active %}yes{% else %}no{% endif %}", &ctx)
             .unwrap();
         assert_eq!(result, "no");
+    }
+
+    /// noetl/tools#130. A missing field is undefined. Jinja and the
+    /// Python runtime render that as `""`. The `| tojson` retry used
+    /// to serialize it as JSON null, and a shell `env:` value then
+    /// failed before the command (and its own guard) could run.
+    #[test]
+    fn test_undefined_single_expr_renders_empty_string() {
+        let engine = TemplateEngine::new();
+        let mut ctx = HashMap::new();
+        ctx.insert(
+            "workload".to_string(),
+            serde_json::json!({"empty": "", "obj": {"a": 1}}),
+        );
+
+        let empty = engine
+            .render_value(&serde_json::json!("{{ workload.empty }}"), &ctx)
+            .unwrap();
+        assert_eq!(empty, serde_json::json!(""));
+
+        let missing = engine
+            .render_value(&serde_json::json!("{{ workload.missing }}"), &ctx)
+            .unwrap();
+        assert_eq!(
+            missing,
+            serde_json::json!(""),
+            "a missing field renders as empty string, not null"
+        );
+
+        // The attribute chain from the ehgraph guard: workload has no
+        // mcp_resource, so the whole chain is undefined.
+        let chain = engine
+            .render_value(
+                &serde_json::json!("{{ workload.mcp_resource.metadata.name }}"),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(chain, serde_json::json!(""));
+
+        let with_default = engine
+            .render_value(
+                &serde_json::json!("{{ workload.missing | default('') }}"),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(with_default, serde_json::json!(""));
+
+        // An explicit null is a value in the context and stays null.
+        // Undefined is the absence of a value.
+        ctx.insert("explicit_null".to_string(), serde_json::Value::Null);
+        let null = engine
+            .render_value(&serde_json::json!("{{ explicit_null }}"), &ctx)
+            .unwrap();
+        assert!(null.is_null(), "explicit null stays null, got {null}");
+    }
+
+    /// noetl/tools#131. The rendered text of a single `{{ expr }}` must
+    /// not be parsed as JSON. A digits-only string (and the same for
+    /// "true", "null", "1.0") keeps the type it has in the context.
+    /// Values that really are numbers, bools, objects or arrays stay
+    /// those types.
+    #[test]
+    fn test_single_expr_preserves_context_type() {
+        let engine = TemplateEngine::new();
+        let mut ctx = HashMap::new();
+        ctx.insert(
+            "execution_id".to_string(),
+            serde_json::json!("387521147429720064"),
+        );
+        ctx.insert("flag_text".to_string(), serde_json::json!("true"));
+        ctx.insert("null_text".to_string(), serde_json::json!("null"));
+        ctx.insert("decimal_text".to_string(), serde_json::json!("1.0"));
+        ctx.insert("negative_text".to_string(), serde_json::json!("-1"));
+        ctx.insert("json_text".to_string(), serde_json::json!("{\"a\":1}"));
+        ctx.insert("list_text".to_string(), serde_json::json!("[1,2]"));
+        ctx.insert("replicas".to_string(), serde_json::json!(1));
+        ctx.insert("flag".to_string(), serde_json::json!(true));
+        ctx.insert("items".to_string(), serde_json::json!(["a", "b"]));
+        ctx.insert(
+            "obj".to_string(),
+            serde_json::json!({"item_name": "item1", "item_value": 100}),
+        );
+
+        let id = engine
+            .render_value(&serde_json::json!("{{ execution_id }}"), &ctx)
+            .unwrap();
+        assert_eq!(id, serde_json::json!("387521147429720064"));
+        assert!(
+            id.is_string(),
+            "digits-only string must not become a number"
+        );
+
+        // Prefixing makes the rendered text not a JSON token. That
+        // already stayed a string; it must keep doing so.
+        let prefixed = engine
+            .render_value(&serde_json::json!("x-{{ execution_id }}"), &ctx)
+            .unwrap();
+        assert_eq!(prefixed, serde_json::json!("x-387521147429720064"));
+
+        for (expr, expected) in [
+            ("{{ flag_text }}", serde_json::json!("true")),
+            ("{{ null_text }}", serde_json::json!("null")),
+            ("{{ decimal_text }}", serde_json::json!("1.0")),
+            ("{{ negative_text }}", serde_json::json!("-1")),
+            ("{{ json_text }}", serde_json::json!("{\"a\":1}")),
+            ("{{ list_text }}", serde_json::json!("[1,2]")),
+        ] {
+            let got = engine.render_value(&serde_json::json!(expr), &ctx).unwrap();
+            assert_eq!(got, expected, "{expr} must stay a string");
+        }
+
+        let replicas = engine
+            .render_value(&serde_json::json!("{{ replicas }}"), &ctx)
+            .unwrap();
+        assert_eq!(replicas, serde_json::json!(1));
+        assert!(replicas.is_number());
+
+        let flag = engine
+            .render_value(&serde_json::json!("{{ flag }}"), &ctx)
+            .unwrap();
+        assert_eq!(flag, serde_json::json!(true));
+
+        let items = engine
+            .render_value(&serde_json::json!("{{ items }}"), &ctx)
+            .unwrap();
+        assert_eq!(items, serde_json::json!(["a", "b"]));
+
+        let obj = engine
+            .render_value(&serde_json::json!("{{ obj }}"), &ctx)
+            .unwrap();
+        assert_eq!(
+            obj,
+            serde_json::json!({"item_name": "item1", "item_value": 100})
+        );
+
+        // A number that does not fit in an f64 mantissa must survive
+        // as a number when it really is a number, and as a string when
+        // it is a string. 387521147429720064 is exactly representable
+        // as i64 but not as an f64 integer.
+        let wide = serde_json::json!(387521147429720064_i64);
+        ctx.insert("wide".to_string(), wide.clone());
+        let got = engine
+            .render_value(&serde_json::json!("{{ wide }}"), &ctx)
+            .unwrap();
+        assert_eq!(got, wide);
+    }
+
+    /// Templates that are not a single expression, and an explicit
+    /// `| tojson` / `| fromjson`, still turn JSON text into values.
+    /// That is the path `set:` blocks and authored JSON payloads use.
+    #[test]
+    fn test_json_text_templates_still_parse() {
+        let engine = TemplateEngine::new();
+        let mut ctx = HashMap::new();
+        ctx.insert(
+            "execution_id".to_string(),
+            serde_json::json!("387521147429720064"),
+        );
+        ctx.insert("name".to_string(), serde_json::json!("World"));
+        ctx.insert("n".to_string(), serde_json::json!(7));
+        ctx.insert(
+            "output".to_string(),
+            serde_json::json!({"data": {"counter": 42, "label": "hi"}}),
+        );
+        ctx.insert("payload".to_string(), serde_json::json!("{\"a\":1}"));
+
+        let authored = engine
+            .render_value(
+                &serde_json::json!(
+                    r#"{"label": "x-{{ execution_id }}", "name": "{{ name }}", "n": {{ n }}}"#
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            authored,
+            serde_json::json!({
+                "label": "x-387521147429720064",
+                "name": "World",
+                "n": 7
+            })
+        );
+
+        let via_tojson = engine
+            .render_value(&serde_json::json!("{{ output.data | tojson }}"), &ctx)
+            .unwrap();
+        assert_eq!(
+            via_tojson,
+            serde_json::json!({"counter": 42, "label": "hi"}),
+            "| tojson on a single expression still parses back to the value"
+        );
+
+        // No space before the filter name. Same contract.
+        let via_tojson_tight = engine
+            .render_value(&serde_json::json!("{{ output.data|tojson }}"), &ctx)
+            .unwrap();
+        assert_eq!(
+            via_tojson_tight,
+            serde_json::json!({"counter": 42, "label": "hi"})
+        );
+
+        // `| tojson` of a digits-only string quotes it, so the legacy
+        // parse keeps the string. A bare `{{ execution_id }}` now does
+        // the same without the filter.
+        let quoted = engine
+            .render_value(&serde_json::json!("{{ execution_id | tojson }}"), &ctx)
+            .unwrap();
+        assert_eq!(quoted, serde_json::json!("387521147429720064"));
+
+        let via_fromjson = engine
+            .render_value(&serde_json::json!("{{ payload | fromjson }}"), &ctx)
+            .unwrap();
+        assert_eq!(via_fromjson, serde_json::json!({"a": 1}));
+
+        // A `|` inside a string is not the tojson filter.
+        let literal = engine
+            .render_value(&serde_json::json!("{{ 'a|tojson' }}"), &ctx)
+            .unwrap();
+        assert_eq!(literal, serde_json::json!("a|tojson"));
+
+        // Two interpolations are text, then parsed only when the whole
+        // rendered string is JSON. This one is not.
+        let joined = engine
+            .render_value(&serde_json::json!("{{ name }}-{{ execution_id }}"), &ctx)
+            .unwrap();
+        assert_eq!(joined, serde_json::json!("World-387521147429720064"));
     }
 }

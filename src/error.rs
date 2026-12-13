@@ -52,6 +52,55 @@ pub enum ToolError {
     /// Script evaluation error.
     #[error("Script error: {0}")]
     Script(String),
+
+    /// A side-effecting call failed after it may already have taken effect
+    /// (e.g. a Pub/Sub publish that timed out after sending, or was answered
+    /// with 5xx). Never retried by a `retry:` block: a re-run could repeat
+    /// the side effect. Displays like [`ToolError::ExecutionFailed`].
+    #[error("Execution failed: {0}")]
+    AmbiguousSideEffect(String),
+}
+
+impl ToolError {
+    /// Whether a tool-level `retry:` block may re-run the tool after this
+    /// error (product-fix plan #8).
+    ///
+    /// Transient classes — transport, database, I/O, process spawn, a generic
+    /// execution failure and a timeout — are retryable. Errors that a second
+    /// run cannot fix (bad configuration, template, JSON, auth, an unknown
+    /// tool, a script error) are not: retrying them only multiplies the noise.
+    /// An [`ToolError::AmbiguousSideEffect`] is never retryable: the failed
+    /// attempt may already have taken effect.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            ToolError::Http(_)
+                | ToolError::Database(_)
+                | ToolError::Io(_)
+                | ToolError::Process(_)
+                | ToolError::ExecutionFailed(_)
+                | ToolError::Timeout(_)
+        )
+    }
+
+    /// Short, stable category name, matched against a `retry_on:` filter.
+    pub fn category(&self) -> &'static str {
+        match self {
+            ToolError::NotFound(_) => "not_found",
+            ToolError::ExecutionFailed(_) => "execution",
+            ToolError::Timeout(_) => "timeout",
+            ToolError::Configuration(_) => "configuration",
+            ToolError::Template(_) => "template",
+            ToolError::Http(_) => "http",
+            ToolError::Database(_) => "database",
+            ToolError::Auth(_) => "auth",
+            ToolError::Process(_) => "process",
+            ToolError::Json(_) => "json",
+            ToolError::Io(_) => "io",
+            ToolError::Script(_) => "script",
+            ToolError::AmbiguousSideEffect(_) => "execution",
+        }
+    }
 }
 
 impl From<std::io::Error> for ToolError {
@@ -79,7 +128,8 @@ impl From<serde_json::Error> for ToolError {
 
 impl From<reqwest::Error> for ToolError {
     fn from(e: reqwest::Error) -> Self {
-        ToolError::Http(e.to_string())
+        // Never `e.to_string()`: it embeds the full request URL (F5).
+        ToolError::Http(crate::redact::reqwest_error(&e))
     }
 }
 
@@ -100,6 +150,34 @@ mod tests {
 
         let err = ToolError::Timeout(30);
         assert_eq!(err.to_string(), "Execution timed out after 30 seconds");
+
+        let err = ToolError::AmbiguousSideEffect("x".to_string());
+        assert_eq!(err.to_string(), "Execution failed: x");
+    }
+
+    #[test]
+    fn test_is_retryable_classification() {
+        for e in [
+            ToolError::Http("x".into()),
+            ToolError::Database("x".into()),
+            ToolError::Io("x".into()),
+            ToolError::Process("x".into()),
+            ToolError::ExecutionFailed("x".into()),
+            ToolError::Timeout(1),
+        ] {
+            assert!(e.is_retryable(), "{e:?} should be retryable");
+        }
+        for e in [
+            ToolError::Configuration("x".into()),
+            ToolError::Template("x".into()),
+            ToolError::Json("x".into()),
+            ToolError::Auth("x".into()),
+            ToolError::NotFound("x".into()),
+            ToolError::Script("x".into()),
+            ToolError::AmbiguousSideEffect("x".into()),
+        ] {
+            assert!(!e.is_retryable(), "{e:?} must not be retryable");
+        }
     }
 
     #[test]

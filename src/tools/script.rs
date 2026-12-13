@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::redact;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
@@ -199,7 +200,7 @@ impl ScriptTool {
     /// Create a new script tool.
     pub fn new() -> Self {
         Self {
-            http_client: reqwest::Client::new(),
+            http_client: crate::http_client::shared(),
             template_engine: TemplateEngine::new(),
         }
     }
@@ -327,10 +328,20 @@ impl ScriptTool {
                     .get(uri)
                     .send()
                     .await
-                    .map_err(|e| ToolError::Http(format!("Failed to fetch script: {}", e)))?
+                    .map_err(|e| {
+                        ToolError::Http(format!(
+                            "Failed to fetch script: {}",
+                            redact::reqwest_error(&e)
+                        ))
+                    })?
                     .text()
                     .await
-                    .map_err(|e| ToolError::Http(format!("Failed to read script: {}", e)))
+                    .map_err(|e| {
+                        ToolError::Http(format!(
+                            "Failed to read script: {}",
+                            redact::reqwest_error(&e)
+                        ))
+                    })
             }
             ScriptSourceType::Gcs | ScriptSourceType::S3 => {
                 // For GCS/S3, we would need the appropriate SDK

@@ -155,6 +155,7 @@ fn drain_kafka(
         // Kafka acks are offset commits, not id-addressable; manual mode
         // simply doesn't commit, so no ack ids ride back.
         ack_ids: Vec::new(),
+        ack_error: None,
     })
 }
 
