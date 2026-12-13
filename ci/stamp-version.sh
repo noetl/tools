@@ -22,6 +22,10 @@
 # worse than a failed build, which is why the verification below is an
 # assertion and not a log line.
 #
+# ALL OR NOTHING. Both new files are computed and verified in temp files first;
+# Cargo.toml and Cargo.lock are replaced only after every check has passed, so a
+# refusal never leaves a half-stamped checkout behind.
+#
 # Portability: runs on macOS (bash 3.2, BSD awk/diff) and Linux CI (GNU). Plain
 # POSIX awk only — no gawk extensions — and no `sed -i` (its flags differ).
 set -euo pipefail
@@ -45,19 +49,45 @@ if [[ ! "${VERSION}" =~ ${SEMVER_RE} ]]; then
   die "refusing a version that is not strict semver: '${VERSION}'"
 fi
 
+[[ -f Cargo.toml ]] || die "no Cargo.toml in $(pwd)"
+[[ -f Cargo.lock ]] || die "no Cargo.lock in $(pwd)"
+
 TOML_TMP=""
-LOCK_BEFORE=""
 LOCK_TMP=""
 cleanup() {
-  rm -f "${TOML_TMP}" "${LOCK_BEFORE}" "${LOCK_TMP}"
+  rm -f "${TOML_TMP}" "${LOCK_TMP}"
 }
 trap cleanup EXIT
+TOML_TMP="$(mktemp)"
+LOCK_TMP="$(mktemp)"
+
+# expect_one_line_diff OLD NEW LINE OLD_TEXT NEW_TEXT WHAT
+# NEW may differ from OLD in exactly one line (LINE, OLD_TEXT -> NEW_TEXT), or
+# not at all when OLD_TEXT == NEW_TEXT. Anything more is fatal. diff's status
+# is kept: 0 = identical, 1 = differs, >1 = diff itself failed.
+expect_one_line_diff() {
+  local rc=0 out expected
+  out="$(diff "$1" "$2")" || rc=$?
+  if [[ "${rc}" -gt 1 ]]; then
+    die "FAILED — could not diff $6 (diff exit ${rc})"
+  fi
+  if [[ "${rc}" -eq 0 ]]; then
+    [[ "$4" == "$5" ]] || die "FAILED — $6 would not change, but line $3 reads '$4'"
+    return 0
+  fi
+  expected="$3c$3"$'\n'"< $4"$'\n'"---"$'\n'"> $5"
+  if [[ "${out}" != "${expected}" ]]; then
+    echo "stamp-version: FAILED — $6 would change beyond line $3:" >&2
+    echo "${out}" >&2
+    exit 1
+  fi
+}
 
 # --- Cargo.toml: the `version` key of the [package] table, and nothing else ---
 # (A `version = ` line in [workspace.package], a dependency table or anywhere
 # else must not be touched or read back.)
 toml_package_key() {
-  # $1 = key; prints the quoted string value of that key in [package].
+  # $1 = key, $2 = file; prints the quoted string value of that key in [package].
   awk -v k="$1" '
     /^\[/ { inpkg = ($0 ~ /^\[package\][ \t]*(#.*)?$/); next }
     inpkg && $0 ~ ("^" k "[ \t]*=[ \t]*\"") {
@@ -67,30 +97,33 @@ toml_package_key() {
       print s
       exit
     }
-  ' Cargo.toml
+  ' "$2"
 }
 
-BEFORE="$(toml_package_key version)"
+BEFORE="$(toml_package_key version Cargo.toml)"
 [[ -n "${BEFORE}" ]] || die "could not read [package] version from Cargo.toml"
+NAME="$(toml_package_key name Cargo.toml)"
+[[ -n "${NAME}" ]] || die "could not read [package] name from Cargo.toml"
 
-TOML_VERSION_LINES="$(awk '
+# Prints: <count> <line-no of the first hit>
+TOML_HITS="$(awk '
   /^\[/ { inpkg = ($0 ~ /^\[package\][ \t]*(#.*)?$/); next }
-  inpkg && /^version[ \t]*=[ \t]*"/ { hits++ }
-  END { print hits + 0 }
+  inpkg && /^version[ \t]*=[ \t]*"/ { hits++; if (!first) first = NR }
+  END { print hits + 0, first + 0 }
 ' Cargo.toml)"
+read -r TOML_VERSION_LINES TOML_LINE <<<"${TOML_HITS}"
 [[ "${TOML_VERSION_LINES}" == "1" ]] \
   || die "FAILED — expected exactly one version line in Cargo.toml [package], found ${TOML_VERSION_LINES}"
-TOML_TMP="$(mktemp)"
-awk -v v="${VERSION}" '
-  /^\[/ { inpkg = ($0 ~ /^\[package\][ \t]*(#.*)?$/) }
-  inpkg && /^version[ \t]*=[ \t]*"/ { print "version = \"" v "\""; next }
-  { print }
-' Cargo.toml >"${TOML_TMP}"
-cat "${TOML_TMP}" >Cargo.toml
+TOML_OLD_TEXT="$(awk -v l="${TOML_LINE}" 'NR == l { print; exit }' Cargo.toml)"
 
-AFTER="$(toml_package_key version)"
+awk -v l="${TOML_LINE}" -v v="${VERSION}" \
+  'NR == l { print "version = \"" v "\""; next } { print }' Cargo.toml >"${TOML_TMP}"
+
+AFTER="$(toml_package_key version "${TOML_TMP}")"
 [[ "${AFTER}" == "${VERSION}" ]] \
-  || die "FAILED — Cargo.toml [package] still reads '${AFTER}', wanted '${VERSION}'"
+  || die "FAILED — stamped Cargo.toml [package] would read '${AFTER}', wanted '${VERSION}'"
+expect_one_line_diff Cargo.toml "${TOML_TMP}" "${TOML_LINE}" \
+  "${TOML_OLD_TEXT}" "version = \"${VERSION}\"" Cargo.toml
 
 # --- Cargo.lock: the ROOT package's version line, by text ---
 # ⚠⚠ Stamp the ROOT package's entry in Cargo.lock by text, and nothing else
@@ -101,18 +134,25 @@ AFTER="$(toml_package_key version)"
 # one-line version change. Cargo only needs the root entry's version to match
 # Cargo.toml for `--locked` to accept the lock; every dependency stays exactly
 # as committed.
-NAME="$(toml_package_key name)"
-[[ -n "${NAME}" ]] || die "could not read [package] name from Cargo.toml"
 
-# Prints: <root-candidates> <root-version-line-no> <root-version> <stale-refs>
-# The root is the [[package]] block named NAME with NO `source =` line; a
-# registry/git package of the same name carries a source and is not the root.
-# A dependency entry "NAME <root-version>[ (source)]" points at the root by
-# version, and would be left stale by a one-line stamp — counted so it aborts.
+# lock_root FILE NEW_VERSION
+# Prints: <root-candidates> <root-version-line-no> <root-version> <stale-refs> <sourced-at-new>
+# - The root is the [[package]] block named NAME with NO `source =` line; a
+#   registry/git package of the same name carries a source and is not the root.
+# - A stale ref is a dependency entry of the exact UNSOURCED form
+#   "NAME <root-version>": it points at the root by version and a one-line
+#   stamp would leave it dangling. "NAME <v> (registry+…)" names the sourced
+#   package, not the root, and is fine.
+# - sourced-at-new counts sourced NAME blocks already at NEW_VERSION: stamping
+#   the root to it would leave two same-name, same-version entries that an
+#   unsourced reference could no longer tell apart.
 lock_root() {
-  awk -v n="${NAME}" '
+  awk -v n="${NAME}" -v nv="$2" '
     function flush() {
-      if (inpkg && name == n && !src) { cnt++; rline = vl; rver = vv }
+      if (inpkg && name == n) {
+        if (!src) { cnt++; rline = vl; rver = vv }
+        else if (vv == nv) dup++
+      }
       inpkg = 0; indeps = 0
     }
     /^\[\[package\]\][ \t]*$/ { flush(); inpkg = 1; name = ""; src = 0; vl = 0; vv = ""; next }
@@ -127,17 +167,15 @@ lock_root() {
       flush()
       stale = 0
       if (cnt == 1) {
-        for (i = 1; i <= nd; i++) {
-          if (deps[i] == n " " rver || index(deps[i], n " " rver " (") == 1) stale++
-        }
+        for (i = 1; i <= nd; i++) if (deps[i] == n " " rver) stale++
       }
       if (rver == "") rver = "-"
-      printf "%d %d %s %d\n", cnt, rline, rver, stale
+      printf "%d %d %s %d %d\n", cnt, rline, rver, stale, dup + 0
     }
   ' "$1"
 }
 
-read -r CANDIDATES ROOT_LINE ROOT_OLD STALE <<<"$(lock_root Cargo.lock)"
+read -r CANDIDATES ROOT_LINE ROOT_OLD STALE DUP <<<"$(lock_root Cargo.lock "${VERSION}")"
 if [[ "${CANDIDATES}" -eq 0 ]]; then
   die "FAILED — Cargo.lock has no [[package]] entry for ${NAME} without a source (the workspace root); a text stamp cannot make it consistent"
 fi
@@ -148,41 +186,29 @@ if [[ "${ROOT_LINE}" -eq 0 || "${ROOT_OLD}" == "-" ]]; then
   die "FAILED — Cargo.lock's ${NAME} root entry has no version line"
 fi
 if [[ "${STALE}" -gt 0 ]]; then
-  die "FAILED — ${STALE} Cargo.lock dependency reference(s) name '${NAME} ${ROOT_OLD}'; stamping only the root entry would leave them stale"
+  die "FAILED — ${STALE} Cargo.lock dependency reference(s) name '${NAME} ${ROOT_OLD}' (the root, unsourced); stamping only the root entry would leave them stale"
+fi
+if [[ "${DUP}" -gt 0 ]]; then
+  die "FAILED — Cargo.lock already has a sourced ${NAME} ${VERSION} entry; stamping the root to the same version would make the two ambiguous"
 fi
 
-LOCK_BEFORE="$(mktemp)"
-LOCK_TMP="$(mktemp)"
-cp Cargo.lock "${LOCK_BEFORE}"
 awk -v l="${ROOT_LINE}" -v v="${VERSION}" \
   'NR == l { print "version = \"" v "\""; next } { print }' Cargo.lock >"${LOCK_TMP}"
-cat "${LOCK_TMP}" >Cargo.lock
 
 # Verify the SAME block: still the unique root, same line, new version.
-read -r V_CANDIDATES V_LINE V_VERSION V_STALE <<<"$(lock_root Cargo.lock)"
+read -r V_CANDIDATES V_LINE V_VERSION V_STALE V_DUP <<<"$(lock_root "${LOCK_TMP}" "${VERSION}")"
 if [[ "${V_CANDIDATES}" -ne 1 || "${V_LINE}" -ne "${ROOT_LINE}" || "${V_VERSION}" != "${VERSION}" ]]; then
-  die "FAILED — Cargo.lock's ${NAME} root entry reads '${V_VERSION}' (line ${V_LINE}), wanted '${VERSION}' (line ${ROOT_LINE})"
+  die "FAILED — stamped Cargo.lock's ${NAME} root entry would read '${V_VERSION}' (line ${V_LINE}), wanted '${VERSION}' (line ${ROOT_LINE})"
 fi
 
 # The lock may differ from the committed one in exactly ONE line: the root
 # package's version line. Anything more means something re-resolved, which is
-# the failure this exists to prevent — so it is fatal, not a warning. diff's
-# status is kept: 0 = identical, 1 = differs, >1 = diff itself failed.
-DIFF_RC=0
-LOCK_DIFF="$(diff "${LOCK_BEFORE}" Cargo.lock)" || DIFF_RC=$?
-if [[ "${DIFF_RC}" -gt 1 ]]; then
-  die "FAILED — could not diff Cargo.lock (diff exit ${DIFF_RC})"
-fi
-if [[ "${DIFF_RC}" -eq 0 ]]; then
-  [[ "${ROOT_OLD}" == "${VERSION}" ]] \
-    || die "FAILED — Cargo.lock did not change, but its ${NAME} version was '${ROOT_OLD}'"
-else
-  EXPECTED_DIFF="${ROOT_LINE}c${ROOT_LINE}"$'\n'"< version = \"${ROOT_OLD}\""$'\n'"---"$'\n'"> version = \"${VERSION}\""
-  if [[ "${LOCK_DIFF}" != "${EXPECTED_DIFF}" ]]; then
-    echo "stamp-version: FAILED — Cargo.lock changed beyond the ${NAME} version line (line ${ROOT_LINE}):" >&2
-    echo "${LOCK_DIFF}" >&2
-    exit 1
-  fi
-fi
+# the failure this exists to prevent — so it is fatal, not a warning.
+expect_one_line_diff Cargo.lock "${LOCK_TMP}" "${ROOT_LINE}" \
+  "version = \"${ROOT_OLD}\"" "version = \"${VERSION}\"" Cargo.lock
+
+# --- Every check passed: replace both files (contents only; modes are kept) ---
+cat "${TOML_TMP}" >Cargo.toml
+cat "${LOCK_TMP}" >Cargo.lock
 
 echo "stamp-version: Cargo.toml ${BEFORE} -> ${AFTER}, Cargo.lock ${NAME} ${ROOT_OLD} -> ${VERSION} (committed value is a floor; the tag is authoritative)"
