@@ -264,6 +264,13 @@ impl TaskSequenceTool {
         ctx: &ExecutionContext,
         provenance: Option<&ConfigProvenance>,
     ) -> Result<ToolResult, ToolError> {
+        // Opt-in handshake (noetl/tools#141): fail closed on an unsupported
+        // version, and run the credential-claim preflight on every raw
+        // sub-spec (per `for_task(index, label)`) before anything is lifted
+        // out of it (`retry`, `auth`) or dispatched.  Fixed generic errors.
+        if let Some(p) = provenance {
+            crate::provenance::check_task_sequence_claims(&config.config, p)?;
+        }
         let start = std::time::Instant::now();
 
         let tasks = self.parse_tasks(config)?;
@@ -2479,5 +2486,163 @@ mod provenance_tests {
             assert!(!err.contains("private_key") && !err.contains("pk"), "{err}");
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    fn publish_spec(endpoint: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut spec = json!({
+            "kind": "subscription", "source": "pubsub", "operation": "publish",
+            "endpoint": endpoint, "topic": "projects/p/topics/tpc", "data": "hello",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            spec[k] = v.clone();
+        }
+        spec
+    }
+
+    fn pipeline(entries: serde_json::Value) -> ToolConfig {
+        ToolConfig {
+            kind: "task_sequence".to_string(),
+            config: json!({ "tool_config": entries }),
+            timeout: None,
+            retry: None,
+            auth: None,
+        }
+    }
+
+    const SENTINEL: &str = "SENTINEL-VALUE-141";
+
+    fn assert_credential_rejected(r: Result<ToolResult, ToolError>, key: &str) {
+        let e = r.expect_err("expected the credential-policy error");
+        match &e {
+            ToolError::Configuration(m) => assert_eq!(
+                m,
+                crate::provenance::PUBLISH_CREDENTIAL_FIELD_ERROR,
+                "{key}: wrong error"
+            ),
+            other => panic!("{key}: expected a configuration error, got {other:?}"),
+        }
+        for text in [e.to_string(), format!("{e:?}")] {
+            assert!(!text.contains(key), "{key}: key echoed: {text}");
+            assert!(!text.contains(SENTINEL), "{key}: value echoed: {text}");
+        }
+    }
+
+    /// Review round 2, P1: a credential-supplied `retry` (valid or
+    /// malformed), `sink` or `timeout` on a sub-spec is rejected with the
+    /// fixed error before `take_retry` / `take_auth` or any dispatch.
+    #[tokio::test]
+    async fn credential_supplied_lifted_sub_spec_fields_are_rejected_before_dispatch() {
+        let server = server().await;
+        let ctx = ExecutionContext::default();
+        let tool = TaskSequenceTool::new();
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            ("retry", json!({ "max_attempts": 2 })),
+            ("retry", json!(SENTINEL)),
+            (
+                "retry",
+                json!({ "max_attempts": SENTINEL, "bogus": SENTINEL }),
+            ),
+            ("sink", json!(true)),
+            ("timeout", json!(SENTINEL)),
+            ("auth", json!({ "type": "bearer", "token": SENTINEL })),
+        ];
+        for (key, val) in cases {
+            let config = pipeline(json!([
+                { "emit": publish_spec(&server.uri(), json!({ key: val })) },
+            ]));
+            let p = ConfigProvenance::v1().task(
+                0,
+                "emit",
+                ConfigProvenance::v1().credential_injected(key),
+            );
+            assert_credential_rejected(tool.execute_with_provenance(&config, &ctx, &p).await, key);
+            // Nested one level deeper: same rejection.
+            let nested = pipeline(json!([{ "outer": {
+                "kind": "task_sequence",
+                "tool_config": [{ "emit": publish_spec(&server.uri(), json!({ key: val })) }],
+            } }]));
+            let p = ConfigProvenance::v1().task(
+                0,
+                "outer",
+                ConfigProvenance::v1().task(
+                    0,
+                    "emit",
+                    ConfigProvenance::v1().credential_injected(key),
+                ),
+            );
+            assert_credential_rejected(tool.execute_with_provenance(&nested, &ctx, &p).await, key);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Review round 2, P1: the root handshake version is authoritative.  A
+    /// supported child (direct or nested) cannot downgrade an unsupported
+    /// root; the sequence fails closed before any sub-task runs.
+    #[tokio::test]
+    async fn mixed_version_provenance_fails_closed() {
+        let server = server().await;
+        let ctx = ExecutionContext::default();
+        let tool = TaskSequenceTool::new();
+        let direct = pipeline(json!([
+            { "emit": publish_spec(&server.uri(), json!({ "private_key": "pk" })) },
+        ]));
+        let nested = pipeline(json!([{ "outer": {
+            "kind": "task_sequence",
+            "tool_config": [{ "emit": publish_spec(&server.uri(), json!({ "private_key": "pk" })) }],
+        } }]));
+        let leaf = || ConfigProvenance::v1().credential_injected("private_key");
+        for root in [0, 2, u32::MAX] {
+            let p = ConfigProvenance::with_version(root).task(0, "emit", leaf());
+            let e = tool
+                .execute_with_provenance(&direct, &ctx, &p)
+                .await
+                .unwrap_err();
+            assert!(
+                e.to_string().contains("unsupported config provenance"),
+                "{e}"
+            );
+            let p = ConfigProvenance::with_version(root).task(
+                0,
+                "outer",
+                ConfigProvenance::v1().task(0, "emit", leaf()),
+            );
+            let e = tool
+                .execute_with_provenance(&nested, &ctx, &p)
+                .await
+                .unwrap_err();
+            assert!(
+                e.to_string().contains("unsupported config provenance"),
+                "{e}"
+            );
+        }
+        // The child a sequence would hand to the subscription tool carries
+        // the root's version, so the tool itself rejects it too.
+        let p = ConfigProvenance::with_version(2).task(0, "emit", leaf());
+        let sub = crate::tools::SubscriptionTool::new();
+        let spec = publish_spec(&server.uri(), json!({ "private_key": "pk" }));
+        let sub_config = TaskSequenceTool::build_task_config("emit", &spec).unwrap();
+        let e = sub
+            .execute_with_provenance(&sub_config, &ctx, &p.for_task(0, "emit"))
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("unsupported config provenance"),
+            "{e}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // A supported root wins over an unsupported child version: the
+        // nested publish goes out normally.
+        let p = ConfigProvenance::v1().task(
+            0,
+            "outer",
+            ConfigProvenance::with_version(9).task(0, "emit", leaf()),
+        );
+        let out = tool
+            .execute_with_provenance(&nested, &ctx, &p)
+            .await
+            .unwrap();
+        assert!(out.is_success(), "{out:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

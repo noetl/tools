@@ -82,7 +82,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
-use crate::provenance::ConfigProvenance;
+use crate::provenance::{
+    ConfigProvenance, PUBLISH_CREDENTIAL_FIELD_ERROR, UNSUPPORTED_VERSION_ERROR,
+};
 use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
@@ -581,70 +583,6 @@ const PUBLISH_ALLOWED_KEYS: &[&str] = &[
     "sink",
 ];
 
-/// Inert credential auth material: the only top-level keys a credential may
-/// inject into a Pub/Sub publish config under the provenance handshake.
-///
-/// The worker flattens a `pubsub`-typed credential's data fields verbatim
-/// into the tool config (`auth_alias::apply_source_credential`, after
-/// stripping the `auth` alias).  These keys are **tolerated, not consumed**:
-/// they are accepted so that existing flattened Pub/Sub credentials keep
-/// working once the worker opts in to the handshake, but the publish path
-/// never reads them.  Publish authenticates only through the bearer
-/// `token` / `access_token` of the context secret named by `auth`
-/// (`pubsub_ops::bearer`) or through ambient ADC (`crate::auth::GcpAuth`,
-/// `gcp_auth::provider()`), never through these config keys.
-///
-/// The set is exactly:
-/// - the bearer shapes `token` / `access_token` (`pubsub_ops::bearer`'s
-///   field names; top-level `token` is the NATS field of
-///   [`SubscriptionConfig`], read only by the `nats` branch of
-///   [`build_source`], which `publish` never calls);
-/// - the `service_account_json` carrier;
-/// - the fields of the two Google credential-file formats this crate's
-///   `gcp_auth` parses, as Google / gcloud write them: `service_account`
-///   (`type`, `project_id`, `private_key_id`, `private_key`, `client_email`,
-///   `client_id`, `auth_uri`, `token_uri`, `auth_provider_x509_cert_url`,
-///   `client_x509_cert_url`, `universe_domain`) and `authorized_user`
-///   (`client_secret`, `refresh_token`, `quota_project_id`, `account`).
-///
-/// None of them is a routing, payload or control field: `publish` reads only
-/// `topic`, `project`, `endpoint`, `data`, `data_encoding`, `attributes`,
-/// `ordering_key`, `messages`, `auth` and `timeout_ms` (`project_id` is not
-/// `project`).  A future stage that wires a real credential-to-auth handoff
-/// must re-derive this set from what that handoff consumes.
-const PUBSUB_INERT_CREDENTIAL_KEYS: &[&str] = &[
-    // Bearer shapes.
-    "token",
-    "access_token",
-    // Service-account JSON carrier.
-    "service_account_json",
-    // Google `service_account` key file.
-    "type",
-    "project_id",
-    "private_key_id",
-    "private_key",
-    "client_email",
-    "client_id",
-    "auth_uri",
-    "token_uri",
-    "auth_provider_x509_cert_url",
-    "client_x509_cert_url",
-    "universe_domain",
-    // Google `authorized_user` file (gcloud ADC).
-    "client_secret",
-    "refresh_token",
-    "quota_project_id",
-    "account",
-];
-
-/// Fixed error for a credential-injected key outside
-/// [`PUBSUB_INERT_CREDENTIAL_KEYS`].  Names no publish field, so it can never
-/// echo the offending key (or its value).
-const PUBLISH_CREDENTIAL_FIELD_ERROR: &str =
-    "subscription[pubsub] publish: a credential supplied a field that credentials may not \
-     set (only inert credential material is tolerated; the key is not echoed; check the \
-     step's credential)";
-
 /// Fixed error for an unclaimed key outside [`PUBLISH_ALLOWED_KEYS`].  Never
 /// echoes the offending key or its value.
 const PUBLISH_UNKNOWN_KEY_ERROR: &str =
@@ -659,9 +597,9 @@ fn check_provenance_version(p: &ConfigProvenance) -> Result<(), ToolError> {
     if p.is_supported_version() {
         Ok(())
     } else {
-        Err(ToolError::Configuration(
-            "subscription: unsupported config provenance handshake version".into(),
-        ))
+        Err(ToolError::Configuration(format!(
+            "subscription: {UNSUPPORTED_VERSION_ERROR}"
+        )))
     }
 }
 
@@ -673,22 +611,44 @@ fn check_provenance_version(p: &ConfigProvenance) -> Result<(), ToolError> {
 /// The validated key set is the rendered `ToolConfig.config` keys plus
 /// `auth` when `ToolConfig.auth` (`typed_auth`) carries an `AuthConfig`
 /// block lifted out of the map, so both forms count as the one field `auth`.
-/// For each key:
 ///
-/// 1. credential-injected → allowed only if in
-///    [`PUBSUB_INERT_CREDENTIAL_KEYS`] (whatever else is claimed);
-/// 2. in [`PUBLISH_ALLOWED_KEYS`] → allowed;
-/// 3. worker-inserted → allowed;
-/// 4. otherwise rejected.
+/// 0. A `credential_injected` claim for `kind`, `source` or `operation` is
+///    rejected for every source and operation (a credential cannot pick
+///    them), matching the preflight
+///    [`check_credential_claims`](crate::provenance::check_credential_claims).
 ///
-/// A claim for a key absent from the map is ignored.  Errors are fixed
-/// strings: they never echo a key or a value.
+/// The rest applies only to `source: pubsub, operation: publish`:
+///
+/// 1. **Every** `credential_injected` claim must name a key in
+///    [`PUBSUB_INERT_CREDENTIAL_KEYS`](crate::provenance::PUBSUB_INERT_CREDENTIAL_KEYS), whether or not the key is still in
+///    the map: a credential-supplied `retry`, `timeout`, `kind` or `auth`
+///    block was already lifted into `ToolConfig` and is invisible here, but
+///    its claim still rejects (whatever else is claimed).
+///
+/// Then for each key of the validated set:
+///
+/// 2. credential-injected (and therefore inert) → allowed;
+/// 3. in [`PUBLISH_ALLOWED_KEYS`] → allowed;
+/// 4. worker-inserted → allowed (a `worker_inserted` claim for an absent
+///    key is ignored);
+/// 5. otherwise rejected.
+///
+/// Errors are fixed strings: they never echo a key or a value.
 fn check_publish_provenance(
     rendered: &serde_json::Value,
     typed_auth: bool,
     p: &ConfigProvenance,
 ) -> Result<(), ToolError> {
     check_provenance_version(p)?;
+    // A credential may never pick the source / operation (or the tool), so
+    // it cannot steer whether the check below applies.
+    if p.credential_injected_keys()
+        .any(|k| matches!(k, "kind" | "source" | "operation"))
+    {
+        return Err(ToolError::Configuration(
+            PUBLISH_CREDENTIAL_FIELD_ERROR.into(),
+        ));
+    }
     let Some(map) = rendered.as_object() else {
         return Ok(());
     };
@@ -697,18 +657,21 @@ fn check_publish_provenance(
     {
         return Ok(());
     }
+    if p.has_non_inert_credential_claim() {
+        return Err(ToolError::Configuration(
+            PUBLISH_CREDENTIAL_FIELD_ERROR.into(),
+        ));
+    }
     let keys = map
         .keys()
         .map(String::as_str)
         .chain(typed_auth.then_some("auth"));
     for key in keys {
-        if p.is_credential_injected(key) {
-            if !PUBSUB_INERT_CREDENTIAL_KEYS.contains(&key) {
-                return Err(ToolError::Configuration(
-                    PUBLISH_CREDENTIAL_FIELD_ERROR.into(),
-                ));
-            }
-        } else if !PUBLISH_ALLOWED_KEYS.contains(&key) && !p.is_worker_inserted(key) {
+        // A credential-injected key is inert by step 1.
+        if !p.is_credential_injected(key)
+            && !PUBLISH_ALLOWED_KEYS.contains(&key)
+            && !p.is_worker_inserted(key)
+        {
             return Err(ToolError::Configuration(PUBLISH_UNKNOWN_KEY_ERROR.into()));
         }
     }
@@ -3780,6 +3743,7 @@ mod tests {
 #[cfg(all(test, feature = "pubsub"))]
 mod provenance_tests {
     use super::*;
+    use crate::provenance::PUBSUB_INERT_CREDENTIAL_KEYS;
     use crate::registry::{AuthConfig, AuthType, ToolRegistry};
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
     use serde_json::json;
@@ -3989,7 +3953,7 @@ mod provenance_tests {
     }
 
     /// Inert credential material is accepted *and* has no effect: injecting
-    /// every key of [`PUBSUB_INERT_CREDENTIAL_KEYS`] (with sentinel values)
+    /// every key of [`PUBSUB_INERT_CREDENTIAL_KEYS`](crate::provenance::PUBSUB_INERT_CREDENTIAL_KEYS) (with sentinel values)
     /// publishes byte-for-byte the same request (path, body, auth header)
     /// as the same config without them, and nothing of them is sent.
     #[tokio::test]
@@ -4040,6 +4004,111 @@ mod provenance_tests {
         );
         let raw = format!("{:?} {}", b.headers, String::from_utf8_lossy(&b.body));
         assert!(!raw.contains(SENTINEL), "inert material was sent: {raw}");
+    }
+
+    /// Review round 2, P1: a credential claim rejects even when the key is
+    /// no longer in the validated map because `ToolConfig` (or the worker)
+    /// lifted it out: `retry`, `timeout`, `kind`, a typed `auth` block,
+    /// `on_provider_error`.  Nothing is sent.
+    #[tokio::test]
+    async fn opt_in_rejects_claims_for_lifted_credential_keys() {
+        let server = publish_server().await;
+        let mut config = tc(publish(&server.uri()));
+        config.retry =
+            Some(crate::retry::RetryConfig::from_value(&json!({ "max_attempts": 3 })).unwrap());
+        config.timeout = Some(5);
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        // Unclaimed, the lifted fields are the author's: accepted.
+        tool.execute_with_provenance(&config, &ctx, &ConfigProvenance::v1())
+            .await
+            .unwrap();
+        let sent = server.received_requests().await.unwrap().len();
+        for key in [
+            "retry",
+            "timeout",
+            "kind",
+            "auth",
+            "on_provider_error",
+            "sink",
+            "source",
+            "operation",
+        ] {
+            let p = ConfigProvenance::v1().credential_injected(key);
+            assert_credential_rejected(
+                tool.execute_with_provenance(&config, &ctx, &p).await,
+                key,
+                &[SECRET],
+            );
+        }
+        // The claim rejects whatever else is claimed alongside it.
+        let p = ConfigProvenance::v1()
+            .credential_injected("private_key")
+            .credential_injected("retry")
+            .worker_inserted("retry");
+        assert_credential_rejected(
+            tool.execute_with_provenance(&config, &ctx, &p).await,
+            "retry",
+            &[SECRET],
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), sent);
+    }
+
+    /// Review round 2, P2: inert credential keys cannot touch the bearer.
+    /// The mock server above is an `http://` emulator endpoint, which never
+    /// sends `Authorization`, so compare the bearer the real HTTPS path
+    /// would use (`pubsub_ops::bearer`) directly.
+    #[test]
+    fn opt_in_inert_credential_keys_do_not_change_the_bearer() {
+        const ALIAS: &str = "author_pubsub";
+        const BEARER: &str = "author-owned-bearer-141";
+        let mut ctx = ExecutionContext::default();
+        ctx.set_secret(ALIAS, json!({ "token": BEARER }).to_string());
+        let author = |auth: Option<&str>| {
+            let mut v = json!({
+                "source": "pubsub", "operation": "publish",
+                "endpoint": "https://pubsub.googleapis.com",
+                "topic": "projects/p/topics/tpc", "data": "hello",
+            });
+            if let Some(a) = auth {
+                v["auth"] = json!(a);
+            }
+            v
+        };
+        let tool = SubscriptionTool::new();
+        let parse = |v: serde_json::Value, p: &ConfigProvenance| {
+            let cfg = tool.parse_config(&tc(v), &ctx, Some(p)).unwrap();
+            pubsub_ops::bearer(&cfg, &ctx)
+        };
+
+        // Baseline: the author's alias secret supplies the bearer.
+        let base = parse(author(Some(ALIAS)), &ConfigProvenance::v1());
+        assert_eq!(base.as_deref(), Some(BEARER));
+
+        // Every inert key injected (credential-claimed, sentinel values,
+        // including top-level `token` / `access_token`): same bearer.
+        let inject = |mut v: serde_json::Value| {
+            let mut p = ConfigProvenance::v1();
+            for key in PUBSUB_INERT_CREDENTIAL_KEYS {
+                v[*key] = json!(format!("{SENTINEL}-{key}"));
+                p = p.credential_injected(*key);
+            }
+            (v, p)
+        };
+        let (v, p) = inject(author(Some(ALIAS)));
+        let with = parse(v, &p);
+        assert_eq!(with, base, "inert credential keys changed the bearer");
+
+        // Without an author alias, a top-level inert `token` /
+        // `access_token` does not become a bearer at all.
+        let (v, p) = inject(author(None));
+        assert_eq!(parse(v, &p), None);
+        for key in ["token", "access_token"] {
+            let mut v = author(None);
+            v[key] = json!(SENTINEL);
+            let p = ConfigProvenance::v1().credential_injected(key);
+            assert_eq!(parse(v, &p), None, "{key} became the bearer");
+        }
     }
 
     #[tokio::test]

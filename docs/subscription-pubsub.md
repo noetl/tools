@@ -275,12 +275,23 @@ above: unknown keys are ignored, apart from the misspelling check and the
 
 ### Handshake (for the worker)
 
-```rust
-use noetl_tools::provenance::ConfigProvenance;
+The stage-2 worker contract has three steps, in this order:
 
+```rust
+use noetl_tools::provenance::{check_credential_claims, ConfigProvenance};
+
+// 1. Record claims while building the raw map.
 let provenance = ConfigProvenance::v1()            // handshake version 1
     .worker_inserted("args")                       // only if the worker inserted it
-    .credential_injected("private_key");           // each key the credential merge added
+    .credential_injected("private_key");           // EVERY key the credential merge added
+
+// 2. Preflight on the RAW merged map, immediately after the credential merge
+//    and before anything else reads the map.
+check_credential_claims(&tool_config_value, &provenance)?;
+
+// 3. Only now: provider-policy extraction, `ToolConfig` deserialization,
+//    sink inspection, then dispatch with the same provenance.
+let tool_config: ToolConfig = serde_json::from_value(tool_config_value)?;
 registry.execute_from_config_with_provenance(&tool_config, &ctx, &provenance).await?;
 // or Tool::execute_with_provenance(&tool_config, &ctx, &provenance)
 ```
@@ -290,22 +301,51 @@ registry.execute_from_config_with_provenance(&tool_config, &ctx, &provenance).aw
 - Version: `ConfigProvenance::CURRENT_VERSION` is `1`. Any other version
   (`ConfigProvenance::with_version(n)`) fails with the generic configuration
   error `unsupported config provenance handshake version`. This applies to
-  every `subscription` operation, and the tool does not fall back to the
-  legacy behavior.
-- Record a key only when the worker actually inserted it and it is still in
-  the map that the tool receives (`ToolConfig.config`). A claim for a key
-  that is not in the map is ignored. For example, `ToolConfig` lifts `kind`
-  out of the map, so a `kind` claim has no effect.
-- Record `credential_injected` only for keys the credential merge actually
-  added. The merge never overwrites, so a key the author already set is the
-  author's key and must not be claimed.
+  the preflight, to every `subscription` operation and to the
+  `task_sequence` boundary, and nothing falls back to the legacy behavior.
+  The **root** version is authoritative: `for_task` hands each child (and,
+  recursively, its own task entries) the parent's version, so a child
+  recorded with another version can neither downgrade an unsupported root
+  nor change a supported one.
+- `credential_injected`: record **every key the credential merge
+  inserted**, even if a later step lifts it out of the map (`retry`,
+  `timeout` and an `auth` block are lifted by `ToolConfig`
+  deserialization; `on_provider_error` is removed by provider-policy
+  extraction; a `task_sequence` sub-spec's `retry` and `auth` block are
+  lifted by the sequence). The merge never overwrites, so a key the author
+  already set is the author's key and must not be claimed. A credential
+  claim is judged whether or not the key is still visible: a claim for a
+  key outside the inert set always rejects.
+- `worker_inserted`: record a key only when the worker actually inserted it.
+  This claim is matched against the map the tool receives
+  (`ToolConfig.config`); a `worker_inserted` claim for a key that is not in
+  that map is ignored (for example `kind`, which `ToolConfig` lifts out).
+- **Why the preflight must run first.** The worker acts on several fields
+  before the tool sees the config: it extracts `on_provider_error`, lifts
+  `retry` / `timeout` / `auth` during `ToolConfig` deserialization (a
+  malformed `retry` fails there with a parse error that can include the
+  value), marks the step sink-pending from `sink`, and the registry applies
+  `retry` around the dispatch. `check_credential_claims` rejects a
+  credential-supplied control field with the fixed generic credential error
+  before any of that, so the field never takes effect. The tool-side check
+  at dispatch is defense in depth and applies the same rule.
+- Preflight scope: a config that is, or may be, a Pub/Sub publish
+  (`kind: subscription`, unless `source` or `operation` is a literal other
+  than `pubsub` / `publish`; a templated value is enforced). A credential
+  claim for `kind`, `source` or `operation` is always rejected. Other
+  configs (NATS, Kafka, `http`, ...) are not checked in stage 1.
 - `task_sequence`: attach each pipeline entry's provenance with
-  `.task(index, label, child)`. The task-sequence tool dispatches entry
-  `index` with label `label` using `provenance.for_task(index, label)`, which
-  matches on both the index and the label. An entry without a matching
-  child gets an empty provenance with the same version. That is strict, not
-  legacy. The child describes the sub-spec map after `kind`, `set` and
-  `spec` are removed and an `auth` block and `retry` are lifted out.
+  `.task(index, label, child)`. The preflight and the task-sequence tool
+  both walk the pipeline (`tool_config`, else `tasks`) and use
+  `provenance.for_task(index, label)` for entry `index` with label `label`,
+  recursing into nested `task_sequence` specs. The task-sequence tool runs
+  the preflight on its raw sub-specs before it lifts or dispatches
+  anything. An entry without a matching child gets an empty provenance with
+  the root's version. That is strict, not legacy. A child's
+  `worker_inserted` claims describe the sub-spec map after `kind`, `set`
+  and `spec` are removed and an `auth` block and `retry` are lifted out.
+  Credential claims on the `task_sequence` envelope itself follow the same
+  inert-only rule.
 
 ### Rules (`source: pubsub`, `operation: publish` only)
 
@@ -324,8 +364,11 @@ string alias both count as the one field `auth`. Each key must pass:
    `quota_project_id`, `account`). A credential may **not** set `source`,
    `operation`, `auth`, `timeout_ms`, `project`, `endpoint`, `topic`,
    `data`, `data_encoding`, `attributes`, `ordering_key`, `messages`, `sink`
-   or any other key (including `scopes`, `url`, `brokers` and
-   `emulator_host`). A worker-inserted claim does not override this.
+   or any other key (including `scopes`, `url`, `brokers`,
+   `emulator_host`, and the lifted envelope fields `kind`, `retry`,
+   `timeout` and `on_provider_error`). Every credential claim is checked,
+   even for a key that is no longer in the map. A worker-inserted claim
+   does not override this.
 
    These keys are **tolerated, not used**. The worker copies every field of
    a `pubsub` credential into the tool config, so this set exists only so
