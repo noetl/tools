@@ -82,6 +82,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::provenance::ConfigProvenance;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
@@ -243,16 +244,27 @@ impl SubscriptionTool {
         }
     }
 
+    /// Render and decode the config.  `provenance` is `None` on the legacy
+    /// [`Tool::execute`] path (unchanged behavior) and `Some` only through the
+    /// opt-in [`Tool::execute_with_provenance`] handshake, which additionally
+    /// runs [`check_publish_provenance`].
     fn parse_config(
         &self,
         config: &ToolConfig,
         ctx: &ExecutionContext,
+        provenance: Option<&ConfigProvenance>,
     ) -> Result<SubscriptionConfig, ToolError> {
+        if let Some(p) = provenance {
+            check_provenance_version(p)?;
+        }
         let template_ctx = ctx.to_template_context();
         let rendered = self
             .template_engine
             .render_value(&config.config, &template_ctx)?;
         check_publish_keys(&rendered)?;
+        if let Some(p) = provenance {
+            check_publish_provenance(&rendered, config.auth.is_some(), p)?;
+        }
         serde_json::from_value(rendered).map_err(|e| config_error(&e))
     }
 
@@ -544,6 +556,136 @@ fn check_publish_keys(rendered: &serde_json::Value) -> Result<(), ToolError> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in provenance-aware validation (noetl/tools#141, stage 1)
+// ---------------------------------------------------------------------------
+
+/// Top-level keys a `source: pubsub, operation: publish` config may carry
+/// under the provenance handshake without any provenance claim: the fields
+/// the publish path reads, plus the author-declared step envelope `sink`.
+const PUBLISH_ALLOWED_KEYS: &[&str] = &[
+    // Publish fields (`SubscriptionConfig`).
+    "source",
+    "operation",
+    "auth",
+    "timeout_ms",
+    "project",
+    "endpoint",
+    "topic",
+    "data",
+    "data_encoding",
+    "attributes",
+    "ordering_key",
+    "messages",
+    // Author-declared step envelope.
+    "sink",
+];
+
+/// The only top-level keys a credential may inject into a Pub/Sub publish
+/// config under the provenance handshake: connection/auth material, never a
+/// routing, message or control field.  These are the bearer fields
+/// `pubsub_ops::bearer` reads (`token`, `access_token`) and the Google
+/// credential-JSON fields (service-account / authorized-user /
+/// external-account) that ADC (`crate::auth::GcpAuth`) consumes, plus the
+/// `scopes` / `service_account_json` carriers.  The publish path never reads
+/// any of them as a topic, project, endpoint or message field.  `project`,
+/// `endpoint` and every other publish field are deliberately **not** here.
+const PUBSUB_CREDENTIAL_SAFE_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "type",
+    "project_id",
+    "private_key_id",
+    "private_key",
+    "client_email",
+    "client_id",
+    "client_secret",
+    "refresh_token",
+    "auth_uri",
+    "token_uri",
+    "auth_provider_x509_cert_url",
+    "client_x509_cert_url",
+    "universe_domain",
+    "quota_project_id",
+    "audience",
+    "subject_token_type",
+    "service_account_impersonation_url",
+    "credential_source",
+    "scopes",
+    "service_account_json",
+];
+
+/// Reject a provenance handshake version this crate does not understand
+/// (fail closed: the caller asked for enforcement).
+fn check_provenance_version(p: &ConfigProvenance) -> Result<(), ToolError> {
+    if p.is_supported_version() {
+        Ok(())
+    } else {
+        Err(ToolError::Configuration(
+            "subscription: unsupported config provenance handshake version".into(),
+        ))
+    }
+}
+
+/// Provenance-aware validation of a rendered `source: pubsub,
+/// operation: publish` config — only reached through the opt-in
+/// [`Tool::execute_with_provenance`] handshake.  Other operations / sources
+/// are not checked (stage 1 scope).
+///
+/// The validated key set is the rendered `ToolConfig.config` keys plus
+/// `auth` when `ToolConfig.auth` (`typed_auth`) carries an `AuthConfig`
+/// block lifted out of the map, so both forms count as the one field `auth`.
+/// For each key:
+///
+/// 1. credential-injected → allowed only if in
+///    [`PUBSUB_CREDENTIAL_SAFE_KEYS`] (whatever else is claimed);
+/// 2. in [`PUBLISH_ALLOWED_KEYS`] → allowed;
+/// 3. worker-inserted → allowed;
+/// 4. otherwise rejected.
+///
+/// A claim for a key absent from the map is ignored.  Errors are fixed
+/// strings: they never echo a key or a value.
+fn check_publish_provenance(
+    rendered: &serde_json::Value,
+    typed_auth: bool,
+    p: &ConfigProvenance,
+) -> Result<(), ToolError> {
+    check_provenance_version(p)?;
+    let Some(map) = rendered.as_object() else {
+        return Ok(());
+    };
+    if map.get("operation").and_then(|v| v.as_str()) != Some("publish")
+        || map.get("source").and_then(|v| v.as_str()) != Some("pubsub")
+    {
+        return Ok(());
+    }
+    let keys = map
+        .keys()
+        .map(String::as_str)
+        .chain(typed_auth.then_some("auth"));
+    for key in keys {
+        if p.is_credential_injected(key) {
+            if !PUBSUB_CREDENTIAL_SAFE_KEYS.contains(&key) {
+                return Err(ToolError::Configuration(
+                    "subscription[pubsub] publish: a credential supplied a field credentials \
+                     may not set (only connection/auth fields are allowed; the key is not \
+                     echoed; check the step's credential)"
+                        .into(),
+                ));
+            }
+        } else if !PUBLISH_ALLOWED_KEYS.contains(&key) && !p.is_worker_inserted(key) {
+            return Err(ToolError::Configuration(
+                "subscription[pubsub] publish: the config has a top-level key that is not a \
+                 publish field (the key is not echoed); publish fields are source, operation, \
+                 auth, timeout_ms, project, endpoint, topic, data, data_encoding, attributes, \
+                 ordering_key, messages and sink"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Map a config deserialization error to a redacted message.
 ///
 /// serde's message text can include the rejected value (for example
@@ -693,7 +835,32 @@ impl Tool for SubscriptionTool {
         config: &ToolConfig,
         ctx: &ExecutionContext,
     ) -> Result<ToolResult, ToolError> {
-        let cfg = self.parse_config(config, ctx)?;
+        let cfg = self.parse_config(config, ctx, None)?;
+        self.run(cfg, ctx).await
+    }
+
+    /// Opt-in provenance handshake (noetl/tools#141): for a Pub/Sub
+    /// `publish`, only publish fields, `sink` and keys the caller proves it
+    /// inserted are accepted, and a credential may inject only
+    /// connection/auth fields.  See `docs/subscription-pubsub.md`.
+    async fn execute_with_provenance(
+        &self,
+        config: &ToolConfig,
+        ctx: &ExecutionContext,
+        provenance: &ConfigProvenance,
+    ) -> Result<ToolResult, ToolError> {
+        let cfg = self.parse_config(config, ctx, Some(provenance))?;
+        self.run(cfg, ctx).await
+    }
+}
+
+impl SubscriptionTool {
+    /// Dispatch a parsed config to its operation.
+    async fn run(
+        &self,
+        cfg: SubscriptionConfig,
+        ctx: &ExecutionContext,
+    ) -> Result<ToolResult, ToolError> {
         let execution_id = ctx.execution_id;
 
         match cfg.operation.as_str() {
@@ -3576,5 +3743,280 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ToolError::ExecutionFailed(_)), "{err}");
         assert!(err.is_retryable(), "{err}");
+    }
+}
+
+/// noetl/tools#141 stage 1: the opt-in provenance handshake.
+#[cfg(all(test, feature = "pubsub"))]
+mod provenance_tests {
+    use super::*;
+    use crate::registry::{AuthConfig, AuthType, ToolRegistry};
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const SECRET: &str = "customer-7-secret-value";
+
+    async fn publish_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/topics/tpc:publish"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "messageIds": ["m1"] })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn publish(endpoint: &str) -> serde_json::Value {
+        json!({
+            "source": "pubsub", "operation": "publish", "endpoint": endpoint,
+            "topic": "projects/p/topics/tpc", "data": "hello",
+        })
+    }
+
+    fn tc(value: serde_json::Value) -> ToolConfig {
+        ToolConfig {
+            kind: "subscription".to_string(),
+            config: value,
+            timeout: None,
+            retry: None,
+            auth: None,
+        }
+    }
+
+    async fn run(
+        value: serde_json::Value,
+        p: Option<&ConfigProvenance>,
+    ) -> Result<ToolResult, ToolError> {
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        match p {
+            None => tool.execute(&tc(value), &ctx).await,
+            Some(p) => tool.execute_with_provenance(&tc(value), &ctx, p).await,
+        }
+    }
+
+    /// The error is a configuration error that echoes neither the value nor,
+    /// when `key` is given (and is not itself named in the fixed field list
+    /// of the message), the key.
+    fn assert_generic(r: Result<ToolResult, ToolError>, key: Option<&str>) -> String {
+        let e = r.expect_err("expected a configuration error");
+        assert!(matches!(e, ToolError::Configuration(_)), "{key:?}: {e:?}");
+        let text = format!("{e} {e:?}");
+        assert!(!text.contains(SECRET), "{key:?}: value echoed: {text}");
+        if let Some(key) = key.filter(|k| !PUBLISH_ALLOWED_KEYS.contains(k)) {
+            assert!(!text.contains(key), "{key}: key echoed: {text}");
+        }
+        e.to_string()
+    }
+
+    #[tokio::test]
+    async fn opt_in_rejects_unknown_payload_keys_without_echo() {
+        let server = publish_server().await;
+        let p = ConfigProvenance::v1();
+        for key in ["content", "value", "msg_body", "random_field"] {
+            let mut v = publish(&server.uri());
+            v[key] = json!(SECRET);
+            let e = assert_generic(run(v, Some(&p)).await, Some(key));
+            assert!(e.contains("not a publish field"), "{key}: {e}");
+        }
+        // The legacy denylist still applies under opt-in.
+        let mut v = publish(&server.uri());
+        v["payload"] = json!(SECRET);
+        let e = assert_generic(run(v, Some(&p)).await, None);
+        assert!(e.contains("'payload', 'body' and 'headers'"), "{e}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn opt_in_attributes_only_with_content_is_rejected() {
+        // The #141 data-loss shape: `content` instead of `data`, plus
+        // attributes, would publish an attributes-only message.
+        let server = publish_server().await;
+        let v = json!({
+            "source": "pubsub", "operation": "publish", "endpoint": server.uri(),
+            "topic": "projects/p/topics/tpc", "attributes": { "k": "v" },
+            "content": SECRET,
+        });
+        assert_generic(run(v, Some(&ConfigProvenance::v1())).await, Some("content"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn opt_in_rejects_credential_injected_publish_fields() {
+        let server = publish_server().await;
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            ("data", json!(SECRET)),
+            ("attributes", json!({ "k": SECRET })),
+            ("data_encoding", json!("utf8")),
+            ("topic", json!("projects/p/topics/tpc")),
+            ("project", json!("p")),
+            ("endpoint", json!(server.uri())),
+            ("ordering_key", json!(SECRET)),
+            ("source", json!("pubsub")),
+            ("operation", json!("publish")),
+            ("auth", json!(SECRET)),
+            ("timeout_ms", json!(1000)),
+        ];
+        for (key, val) in cases {
+            let mut v = publish(&server.uri());
+            v[key] = val;
+            let p = ConfigProvenance::v1().credential_injected(key);
+            let e = assert_generic(run(v, Some(&p)).await, Some(key));
+            assert!(e.contains("credential"), "{key}: {e}");
+        }
+        // `messages` (with `data` removed so the batch alone is valid).
+        let mut v = publish(&server.uri());
+        v.as_object_mut().unwrap().remove("data");
+        v["messages"] = json!([{ "data": SECRET }]);
+        let p = ConfigProvenance::v1().credential_injected("messages");
+        assert_generic(run(v, Some(&p)).await, Some("messages"));
+        // A worker-inserted claim cannot launder a credential-injected key.
+        let mut v = publish(&server.uri());
+        v["content"] = json!(SECRET);
+        let p = ConfigProvenance::v1()
+            .credential_injected("content")
+            .worker_inserted("content");
+        assert_generic(run(v, Some(&p)).await, Some("content"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn opt_in_accepts_credential_injected_auth_fields_and_worker_keys() {
+        let server = publish_server().await;
+        let mut v = publish(&server.uri());
+        let mut p = ConfigProvenance::v1().worker_inserted("args");
+        for key in PUBSUB_CREDENTIAL_SAFE_KEYS {
+            v[*key] = json!("x");
+            p = p.credential_injected(*key);
+        }
+        v["args"] = json!({ "x": 1 });
+        v["sink"] = json!(true);
+        let out = run(v, Some(&p)).await.unwrap();
+        assert_eq!(out.data.unwrap()["message_id"], "m1");
+    }
+
+    #[tokio::test]
+    async fn opt_in_claims_must_match_visible_keys() {
+        let server = publish_server().await;
+        // A claim for a key that is not in the map (`kind`, which ToolConfig
+        // lifts out, or an `args` the worker did not insert) is ignored.
+        let p = ConfigProvenance::v1()
+            .worker_inserted("kind")
+            .worker_inserted("args")
+            .credential_injected("private_key");
+        run(publish(&server.uri()), Some(&p)).await.unwrap();
+        // An `args` the author wrote (no worker claim) is not exempt.
+        let mut v = publish(&server.uri());
+        v["args"] = json!({ "x": SECRET });
+        assert_generic(run(v, Some(&ConfigProvenance::v1())).await, Some("args"));
+        // A credential field with no credential claim is not exempt either.
+        let mut v = publish(&server.uri());
+        v["private_key"] = json!(SECRET);
+        assert_generic(
+            run(v, Some(&ConfigProvenance::v1())).await,
+            Some("private_key"),
+        );
+    }
+
+    #[tokio::test]
+    async fn opt_in_typed_auth_block_is_normalized_to_auth() {
+        let server = publish_server().await;
+        let mut config = tc(publish(&server.uri()));
+        config.auth = Some(AuthConfig {
+            auth_type: AuthType::Bearer,
+            credential: None,
+            token: Some(SECRET.to_string()),
+            username: None,
+            password: None,
+            header: None,
+            scopes: None,
+        });
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        // Author-declared typed `auth`: the allowlisted field `auth`.
+        tool.execute_with_provenance(&config, &ctx, &ConfigProvenance::v1())
+            .await
+            .unwrap();
+        // Claimed as credential-injected: rejected like a map-level `auth`.
+        let p = ConfigProvenance::v1().credential_injected("auth");
+        assert_generic(
+            tool.execute_with_provenance(&config, &ctx, &p).await,
+            Some("auth"),
+        );
+    }
+
+    #[tokio::test]
+    async fn opt_in_unknown_version_is_a_generic_error() {
+        let server = publish_server().await;
+        for version in [0, 2, u32::MAX] {
+            let p = ConfigProvenance::with_version(version);
+            let e = assert_generic(run(publish(&server.uri()), Some(&p)).await, None);
+            assert!(e.contains("unsupported config provenance"), "{e}");
+            // Checked for every operation, before rendering.
+            let poll = json!({ "source": "nats", "operation": "poll" });
+            assert!(run(poll, Some(&p)).await.is_err());
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn opt_in_does_not_change_non_publish_configs() {
+        // `poll` with an extra key: same outcome with and without the
+        // handshake (stage 1 checks only pubsub publish).
+        let v = json!({ "source": "nats", "operation": "poll", "content": "x" });
+        let a = run(v.clone(), None).await.unwrap_err().to_string();
+        let b = run(v, Some(&ConfigProvenance::v1()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(a, b);
+    }
+
+    #[tokio::test]
+    async fn no_handshake_behavior_is_unchanged() {
+        let server = publish_server().await;
+        // Unknown keys are still silently ignored on the legacy path...
+        let mut v = publish(&server.uri());
+        for key in ["content", "value", "msg_body", "args", "private_key"] {
+            v[key] = json!("ignored");
+        }
+        let out = run(v, None).await.unwrap();
+        assert_eq!(out.data.unwrap()["message_id"], "m1");
+        // ...including through the registry's legacy entry point.
+        let mut registry = ToolRegistry::new();
+        registry.register(SubscriptionTool::new());
+        let mut v = publish(&server.uri());
+        v["content"] = json!("ignored");
+        registry
+            .execute_from_config(&tc(v), &ExecutionContext::default())
+            .await
+            .unwrap();
+        // ...and the existing denylist / typo check is unchanged.
+        let mut v = publish(&server.uri());
+        v["payload"] = json!(SECRET);
+        let e = assert_generic(run(v, None).await, None);
+        assert!(e.contains("'payload', 'body' and 'headers'"), "{e}");
+        let mut v = publish(&server.uri());
+        v["atributes"] = json!({});
+        let e = run(v, None).await.unwrap_err().to_string();
+        assert!(e.contains("misspelled publish field"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn registry_with_provenance_reaches_the_tool() {
+        let server = publish_server().await;
+        let mut registry = ToolRegistry::new();
+        registry.register(SubscriptionTool::new());
+        let mut v = publish(&server.uri());
+        v["content"] = json!(SECRET);
+        let e = registry
+            .execute_from_config_with_provenance(
+                &tc(v),
+                &ExecutionContext::default(),
+                &ConfigProvenance::v1(),
+            )
+            .await;
+        assert_generic(e, Some("content"));
     }
 }

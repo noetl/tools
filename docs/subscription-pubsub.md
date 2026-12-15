@@ -42,7 +42,8 @@ up to 8 characters (or keys of up to 4), and for `data` only an insertion,
 deletion or transposition; so `date`, `org`, `message_id` and `topic_id` are
 not misspellings.  Top-level `payload`, `body` and `headers` are always
 rejected for a Pub/Sub publish (they are not publish fields and would
-otherwise be dropped, publishing a different message).  Every other unknown key is ignored, as for every other operation:
+otherwise be dropped, publishing a different message).  Without the opt-in
+[provenance handshake](#provenance-aware-validation-opt-in), every other unknown key is ignored, as for every other operation:
 step-envelope keys the worker injects (`args`, `sink`, `kind`, `name`, ...)
 and fields it merges in from a credential (`scopes`,
 `service_account_json`, service-account JSON fields such as `type`,
@@ -262,6 +263,78 @@ Retry such a publish yourself only if consumers deduplicate.  Failures known
 to happen before anything was sent (connect errors, configuration and
 validation errors) and definitive 4xx rejections keep their usual retry
 classification.
+
+## Provenance-aware validation (opt-in)
+
+Stage 1 of [noetl/tools#141](https://github.com/noetl/tools/issues/141).
+This check runs **only** when the caller uses the out-of-band handshake.
+Nothing in the config map turns it on, and `Tool::execute` /
+`ToolRegistry::execute` / `execute_from_config` behave exactly as described
+above: unknown keys are ignored, apart from the misspelling check and the
+`payload` / `body` / `headers` denylist.
+
+### Handshake (for the worker)
+
+```rust
+use noetl_tools::provenance::ConfigProvenance;
+
+let provenance = ConfigProvenance::v1()            // handshake version 1
+    .worker_inserted("args")                       // only if the worker inserted it
+    .credential_injected("private_key");           // each key the credential merge added
+registry.execute_from_config_with_provenance(&tool_config, &ctx, &provenance).await?;
+// or Tool::execute_with_provenance(&tool_config, &ctx, &provenance)
+```
+
+- `ConfigProvenance` cannot be serialized or deserialized. Only Rust code
+  can build it, so a playbook, the server or a credential cannot forge one.
+- Version: `ConfigProvenance::CURRENT_VERSION` is `1`. Any other version
+  (`ConfigProvenance::with_version(n)`) fails with the generic configuration
+  error `unsupported config provenance handshake version`. This applies to
+  every `subscription` operation, and the tool does not fall back to the
+  legacy behavior.
+- Record a key only when the worker actually inserted it and it is still in
+  the map that the tool receives (`ToolConfig.config`). A claim for a key
+  that is not in the map is ignored. For example, `ToolConfig` lifts `kind`
+  out of the map, so a `kind` claim has no effect.
+- Record `credential_injected` only for keys the credential merge actually
+  added. The merge never overwrites, so a key the author already set is the
+  author's key and must not be claimed.
+- `task_sequence`: attach each pipeline entry's provenance with
+  `.task(index, label, child)`. The task-sequence tool dispatches entry
+  `index` with label `label` using `provenance.for_task(index, label)`, which
+  matches on both the index and the label. An entry without a matching
+  child gets an empty provenance with the same version. That is strict, not
+  legacy. The child describes the sub-spec map after `kind`, `set` and
+  `spec` are removed and an `auth` block and `retry` are lifted out.
+
+### Rules (`source: pubsub`, `operation: publish` only)
+
+The checked key set is the rendered config map's keys. When `ToolConfig.auth`
+holds an `auth:` block, the set also includes `auth`: the block and the
+string alias both count as the one field `auth`. Each key must pass:
+
+1. **Credential-injected keys** are allowed only if they are connection/auth
+   fields: `token`, `access_token`, `scopes`, `service_account_json` and the
+   Google credential JSON fields `type`, `project_id`, `private_key_id`,
+   `private_key`, `client_email`, `client_id`, `client_secret`,
+   `refresh_token`, `auth_uri`, `token_uri`, `auth_provider_x509_cert_url`,
+   `client_x509_cert_url`, `universe_domain`, `quota_project_id`, `audience`,
+   `subject_token_type`, `service_account_impersonation_url` and
+   `credential_source`. A credential may **not** set `source`, `operation`,
+   `auth`, `timeout_ms`, `project`, `endpoint`, `topic`, `data`,
+   `data_encoding`, `attributes`, `ordering_key`, `messages` or any other
+   key. A worker-inserted claim does not override this.
+2. **Publish fields and envelope:** `source`, `operation`, `auth`,
+   `timeout_ms`, `project`, `endpoint`, `topic`, `data`, `data_encoding`,
+   `attributes`, `ordering_key`, `messages` and `sink`.
+3. **Worker-inserted keys** (`worker_inserted`), for example a defaulted
+   `args`.
+4. **Any other key is rejected.** This includes `content`, `value`,
+   `msg_body`, an `args` written by the author and a credential field
+   that has no credential claim.
+
+The misspelling and denylist check above runs first, unchanged. Errors are
+fixed strings that never include the offending key or its value.
 
 ## `extend` (lease extension)
 

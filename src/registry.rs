@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::provenance::ConfigProvenance;
 use crate::result::ToolResult;
 
 /// Configuration for tool execution.
@@ -157,6 +158,24 @@ pub trait Tool: Send + Sync {
         config: &ToolConfig,
         ctx: &ExecutionContext,
     ) -> Result<ToolResult, ToolError>;
+
+    /// Execute with caller-supplied key [`ConfigProvenance`] — the opt-in
+    /// handshake for provenance-aware config validation
+    /// ([noetl/tools#141](https://github.com/noetl/tools/issues/141)).
+    ///
+    /// The default ignores `provenance` and calls [`Tool::execute`], so a
+    /// tool that does not enforce anything behaves exactly as before.  Tools
+    /// that do (`subscription`) or that dispatch sub-tools (`task_sequence`)
+    /// override it.
+    async fn execute_with_provenance(
+        &self,
+        config: &ToolConfig,
+        ctx: &ExecutionContext,
+        provenance: &ConfigProvenance,
+    ) -> Result<ToolResult, ToolError> {
+        let _ = provenance;
+        self.execute(config, ctx).await
+    }
 }
 
 /// Registry of available tools.
@@ -218,18 +237,62 @@ impl ToolRegistry {
         config: &ToolConfig,
         ctx: &ExecutionContext,
     ) -> Result<ToolResult, ToolError> {
+        self.dispatch(name, config, ctx, None).await
+    }
+
+    /// Like [`execute`](Self::execute), but passes the caller's key
+    /// [`ConfigProvenance`] to [`Tool::execute_with_provenance`] (the opt-in
+    /// handshake of [noetl/tools#141](https://github.com/noetl/tools/issues/141)).
+    /// Retry handling is identical.
+    pub async fn execute_with_provenance(
+        &self,
+        name: &str,
+        config: &ToolConfig,
+        ctx: &ExecutionContext,
+        provenance: &ConfigProvenance,
+    ) -> Result<ToolResult, ToolError> {
+        self.dispatch(name, config, ctx, Some(provenance)).await
+    }
+
+    /// [`execute_with_provenance`](Self::execute_with_provenance) using
+    /// `config.kind` as the tool name.
+    pub async fn execute_from_config_with_provenance(
+        &self,
+        config: &ToolConfig,
+        ctx: &ExecutionContext,
+        provenance: &ConfigProvenance,
+    ) -> Result<ToolResult, ToolError> {
+        self.dispatch(&config.kind, config, ctx, Some(provenance))
+            .await
+    }
+
+    /// Shared body of `execute` / `execute_with_provenance`: `None` takes the
+    /// legacy [`Tool::execute`] path.
+    async fn dispatch(
+        &self,
+        name: &str,
+        config: &ToolConfig,
+        ctx: &ExecutionContext,
+        provenance: Option<&ConfigProvenance>,
+    ) -> Result<ToolResult, ToolError> {
         let tool = self
             .get(name)
             .ok_or_else(|| ToolError::NotFound(name.to_string()))?;
+        let tool = &tool;
+        let run = move || async move {
+            match provenance {
+                None => tool.execute(config, ctx).await,
+                Some(p) => tool.execute_with_provenance(config, ctx, p).await,
+            }
+        };
         match &config.retry {
-            None => tool.execute(config, ctx).await,
+            None => run().await,
             Some(policy) => {
-                let tool = &tool;
                 crate::retry::execute_with_retry(
                     name,
                     policy,
                     crate::retry::retry_budget_from_env(),
-                    move || tool.execute(config, ctx),
+                    run,
                 )
                 .await
             }

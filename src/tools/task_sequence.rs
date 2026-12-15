@@ -44,6 +44,7 @@ use std::collections::HashMap;
 
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
+use crate::provenance::ConfigProvenance;
 use crate::registry::{Tool, ToolConfig};
 use crate::result::{ToolResult, ToolStatus};
 use crate::template::TemplateEngine;
@@ -235,6 +236,33 @@ impl Tool for TaskSequenceTool {
         &self,
         config: &ToolConfig,
         ctx: &ExecutionContext,
+    ) -> Result<ToolResult, ToolError> {
+        self.run(config, ctx, None).await
+    }
+
+    /// Opt-in provenance handshake (noetl/tools#141): every sub-task is
+    /// dispatched through [`Tool::execute_with_provenance`] with the
+    /// provenance for its own pipeline entry,
+    /// [`ConfigProvenance::for_task`]`(index, label)` — an empty provenance of
+    /// the same version when the caller recorded none for that entry.
+    async fn execute_with_provenance(
+        &self,
+        config: &ToolConfig,
+        ctx: &ExecutionContext,
+        provenance: &ConfigProvenance,
+    ) -> Result<ToolResult, ToolError> {
+        self.run(config, ctx, Some(provenance)).await
+    }
+}
+
+impl TaskSequenceTool {
+    /// The pipeline body.  `provenance` is `None` on the legacy
+    /// [`Tool::execute`] path, which dispatches sub-tasks exactly as before.
+    async fn run(
+        &self,
+        config: &ToolConfig,
+        ctx: &ExecutionContext,
+        provenance: Option<&ConfigProvenance>,
     ) -> Result<ToolResult, ToolError> {
         let start = std::time::Instant::now();
 
@@ -434,7 +462,19 @@ impl Tool for TaskSequenceTool {
             // because the UNHANDLED outcome must stay byte-identical — see the
             // `ControlAction::Fail` arm.
             let mut transport_error: Option<crate::error::ToolError> = None;
-            let task_result = match registry.execute_from_config(&task_config, &task_ctx).await {
+            let dispatched = match provenance {
+                None => registry.execute_from_config(&task_config, &task_ctx).await,
+                Some(p) => {
+                    registry
+                        .execute_from_config_with_provenance(
+                            &task_config,
+                            &task_ctx,
+                            &p.for_task(idx, &label),
+                        )
+                        .await
+                }
+            };
+            let task_result = match dispatched {
                 Ok(r) => r,
                 Err(e) => {
                     let message = format!("{e:#}");
@@ -2345,5 +2385,99 @@ mod transport_errors_reach_the_policy {
             "the failed task must still be recorded rather than vanishing — a \
              handled failure is not a hidden one: {data:?}"
         );
+    }
+}
+
+/// noetl/tools#141 stage 1: provenance is forwarded per pipeline entry.
+#[cfg(all(test, feature = "pubsub"))]
+mod provenance_tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn sequence(endpoint: &str) -> ToolConfig {
+        let emit = |extra: serde_json::Value| {
+            let mut spec = json!({
+                "kind": "subscription", "source": "pubsub", "operation": "publish",
+                "endpoint": endpoint, "topic": "projects/p/topics/tpc", "data": "hello",
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                spec[k] = v.clone();
+            }
+            spec
+        };
+        ToolConfig {
+            kind: "task_sequence".to_string(),
+            config: json!({ "tool_config": [
+                // The worker merged a service-account field into entry 0.
+                { "first": emit(json!({ "private_key": "pk" })) },
+                // Entry 1 carries an author typo'd payload key.
+                { "second": emit(json!({ "content": "lost" })) },
+            ]}),
+            timeout: None,
+            retry: None,
+            auth: None,
+        }
+    }
+
+    async fn server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/topics/tpc:publish"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "messageIds": ["m1"] })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn sub_spec_provenance_is_matched_by_index_and_label() {
+        let server = server().await;
+        let config = sequence(&server.uri());
+        let ctx = ExecutionContext::default();
+        let tool = TaskSequenceTool::new();
+
+        // Legacy path: both publishes go out (`content` silently ignored).
+        let out = tool.execute(&config, &ctx).await.unwrap();
+        assert!(out.is_success(), "{out:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        // Opt in with the right per-entry claim: entry 0 passes, entry 1
+        // (`content`, unclaimed) fails before any request.
+        let p = ConfigProvenance::v1().task(
+            0,
+            "first",
+            ConfigProvenance::v1().credential_injected("private_key"),
+        );
+        // An unhandled sub-task failure surfaces as the sub-tool's `Err`.
+        let err = tool
+            .execute_with_provenance(&config, &ctx, &p)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a publish field"), "{err}");
+        assert!(!err.contains("content") && !err.contains("lost"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+
+        // A claim recorded under the wrong label (or the parent map) does
+        // not exempt entry 0's `private_key`.
+        for p in [
+            ConfigProvenance::v1().task(
+                0,
+                "second",
+                ConfigProvenance::v1().credential_injected("private_key"),
+            ),
+            ConfigProvenance::v1().credential_injected("private_key"),
+        ] {
+            let err = tool
+                .execute_with_provenance(&config, &ctx, &p)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not a publish field"), "{err}");
+            assert!(!err.contains("private_key") && !err.contains("pk"), "{err}");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 }
