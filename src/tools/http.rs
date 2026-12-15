@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::auth::{AuthCredentials, AuthResolver};
@@ -80,7 +81,28 @@ pub struct HttpConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
 
-    /// Whether to follow redirects (default: true).
+    /// Whether to follow 3xx redirects (default: `true`).
+    ///
+    /// * unset or `true`: on a tool built with [`HttpTool::new`], redirects
+    ///   are followed, up to reqwest's default limit of 10 hops, and the
+    ///   result is the final response.  On a tool built with
+    ///   [`HttpTool::with_client`], the injected client's own redirect
+    ///   policy applies as-is (a `Policy::none()` client returns the 3xx).
+    /// * `false`: the 3xx response itself is returned unfollowed, with its
+    ///   status code and (redacted) headers, `Location` included.  As with
+    ///   any non-2xx response the result status is an error
+    ///   (`"HTTP 302 response"`).
+    ///
+    /// `false` cannot be honoured by a tool built with
+    /// [`HttpTool::with_client`] (the injected client's redirect policy is
+    /// unknown); such a step fails with [`ToolError::Configuration`].
+    ///
+    /// On followed redirects to another host or port, reqwest strips
+    /// `Authorization`, `Cookie`, `Cookie2`, `Proxy-Authorization` and
+    /// `WWW-Authenticate` from the next request, but **not** custom
+    /// credential headers such as `X-Api-Key`, which are forwarded to the
+    /// redirect target.  Use `false` when that matters.
+    /// See "Redirects" on [`HttpTool`].
     #[serde(default = "default_follow_redirects")]
     pub follow_redirects: bool,
 
@@ -220,7 +242,8 @@ pub enum ResponseType {
 ///   redaction marker).
 ///
 /// When redirects are followed, these are the headers of the final
-/// response.
+/// response; with `follow_redirects: false` they are the headers of the
+/// 3xx response itself, redacted the same way.
 ///
 /// ## Behaviour change
 ///
@@ -280,34 +303,101 @@ pub enum ResponseType {
 /// and long-running-operation polling.  They may contain signed or
 /// tokenised URLs (OAuth `code`, pre-signed query strings, page tokens),
 /// which are then persisted as-is.  Redacting them is out of scope for F17.
+///
+/// # Redirects
+///
+/// On a tool built with [`HttpTool::new`], by default (`follow_redirects`
+/// unset or `true`) redirects are followed, up to 10 hops (reqwest's
+/// default policy), and the final response is returned.  On a tool built
+/// with [`HttpTool::with_client`], unset or `true` uses the injected
+/// client's redirect policy as-is, so a client built with
+/// `Policy::none()` still returns the 3xx response.  With `follow_redirects: false` the 3xx response is returned
+/// unfollowed: `status_code` is the 3xx code, `Location` is passed through
+/// unmodified (see "Known boundary") and the result status is an error
+/// (`"HTTP 302 response"`), like any other non-2xx response.
+///
+/// reqwest's redirect policy is per client, so [`HttpTool::new`] lazily
+/// builds a second, non-following client the first time a step asks for
+/// `follow_redirects: false`, and reuses it afterwards.  A tool built with
+/// [`HttpTool::with_client`] cannot know the injected client's policy, so a
+/// `follow_redirects: false` step on it fails with
+/// [`ToolError::Configuration`] rather than risk silently following.
+///
+/// On followed cross-host or cross-port redirects reqwest strips
+/// `Authorization`, `Cookie`, `Cookie2`, `Proxy-Authorization` and
+/// `WWW-Authenticate`, but custom credential headers such as `X-Api-Key` are sent on to the
+/// redirect target.  Set `follow_redirects: false` when that matters.
 pub struct HttpTool {
+    /// Client for followed requests (`follow_redirects` unset or `true`).
     client: reqwest::Client,
+    /// Non-following client for `follow_redirects: false`, built on first
+    /// use.  `None` for an injected client ([`HttpTool::with_client`]),
+    /// whose policy is unknown: such steps fail closed.
+    no_redirect_client: Option<OnceLock<reqwest::Client>>,
     auth_resolver: AuthResolver,
     template_engine: TemplateEngine,
 }
 
 impl HttpTool {
+    /// Builder shared by the following and the non-following clients, so
+    /// both get the same settings.
+    fn base_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder().timeout(Duration::from_secs(30))
+    }
+
     /// Create a new HTTP tool.
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_default();
+        let client = Self::base_builder().build().unwrap_or_default();
 
         Self {
             client,
+            no_redirect_client: Some(OnceLock::new()),
             auth_resolver: AuthResolver::new(),
             template_engine: TemplateEngine::new(),
         }
     }
 
     /// Create an HTTP tool with a custom client.
+    ///
+    /// The client is used as-is for every request.  Its redirect policy
+    /// cannot be inspected, so a step with `follow_redirects: false` fails
+    /// with [`ToolError::Configuration`] on a tool built this way.
     pub fn with_client(client: reqwest::Client) -> Self {
         Self {
             client,
+            no_redirect_client: None,
             auth_resolver: AuthResolver::new(),
             template_engine: TemplateEngine::new(),
         }
+    }
+
+    /// Pick the client that honours `config.follow_redirects`.
+    fn client_for(&self, config: &HttpConfig) -> Result<&reqwest::Client, ToolError> {
+        if config.follow_redirects {
+            return Ok(&self.client);
+        }
+        let Some(cell) = &self.no_redirect_client else {
+            return Err(ToolError::Configuration(
+                "follow_redirects: false cannot be honoured: this http tool uses an injected \
+                 client (HttpTool::with_client) whose redirect policy is unknown"
+                    .to_string(),
+            ));
+        };
+        if let Some(client) = cell.get() {
+            return Ok(client);
+        }
+        // Never fall back to a default client here: it would follow.
+        let client = Self::base_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| {
+                ToolError::Configuration(format!(
+                    "failed to build non-redirecting http client for follow_redirects: false: {e}"
+                ))
+            })?;
+        // A concurrent first use may have won the race; either client is
+        // equivalent, keep the stored one.
+        Ok(cell.get_or_init(|| client))
     }
 
     /// Execute an HTTP request.
@@ -320,7 +410,7 @@ impl HttpTool {
 
         // Build the request
         let method: Method = config.method.clone().into();
-        let mut request = self.client.request(method, &config.url);
+        let mut request = self.client_for(config)?.request(method, &config.url);
 
         // Set query parameters
         if !config.params.is_empty() {
@@ -489,6 +579,11 @@ impl Tool for HttpTool {
         ctx: &ExecutionContext,
     ) -> Result<ToolResult, ToolError> {
         let http_config = self.parse_config(config, ctx)?;
+
+        // Fail an unhonourable `follow_redirects: false` before doing any
+        // credential work; `request` selects the client again (cheap, the
+        // lazy client is cached).
+        self.client_for(&http_config)?;
 
         // Resolve authentication if configured
         let auth = if let Some(ref auth_config) = config.auth {
@@ -929,6 +1024,183 @@ mod tests {
             response_header(&result, "link"),
             Some("<https://h/p?page_token=abc>; rel=\"next\"")
         );
+    }
+
+    // --- follow_redirects (#145) ------------------------------------------
+
+    /// Mount `/start` -> 302 (Location `/final`, Set-Cookie) and `/final`
+    /// -> 200.  `final_hits` is the expected number of requests to `/final`.
+    async fn redirect_server(final_hits: u64) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/start"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .append_header("Set-Cookie", format!("hop={COOKIE_SECRET}").as_str())
+                    .append_header("Location", format!("{}/final", server.uri()).as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/final"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"done": true})),
+            )
+            .expect(final_hits)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// `/start` step config, with `follow_redirects` set when given.
+    fn redirect_config(server: &MockServer, follow: Option<bool>) -> ToolConfig {
+        let mut config = http_tool_config(format!("{}/start", server.uri()));
+        if let Some(follow) = follow {
+            config.config["follow_redirects"] = serde_json::json!(follow);
+        }
+        config
+    }
+
+    fn assert_followed(result: &ToolResult) {
+        assert!(result.is_success());
+        let data = result.data.as_ref().unwrap();
+        assert_eq!(data["status_code"], 200);
+        assert_eq!(data["data"], serde_json::json!({"done": true}));
+        assert_no_secret(result);
+    }
+
+    fn assert_unfollowed(result: &ToolResult, server: &MockServer) {
+        assert!(!result.is_success());
+        assert_eq!(result.error.as_deref(), Some("HTTP 302 response"));
+        assert_eq!(result.data.as_ref().unwrap()["status_code"], 302);
+        let location = format!("{}/final", server.uri());
+        assert_eq!(response_header(result, "location"), Some(location.as_str()));
+        assert_eq!(response_header(result, "set-cookie"), Some(REDACTED));
+        assert_no_secret(result);
+    }
+
+    #[tokio::test]
+    async fn follow_redirects_unset_follows() {
+        let server = redirect_server(1).await;
+        let result = HttpTool::new()
+            .execute(
+                &redirect_config(&server, None),
+                &ExecutionContext::default(),
+            )
+            .await
+            .expect("http tool executes");
+        assert_followed(&result);
+    }
+
+    #[tokio::test]
+    async fn follow_redirects_true_follows() {
+        let server = redirect_server(1).await;
+        let result = HttpTool::new()
+            .execute(
+                &redirect_config(&server, Some(true)),
+                &ExecutionContext::default(),
+            )
+            .await
+            .expect("http tool executes");
+        assert_followed(&result);
+    }
+
+    #[tokio::test]
+    async fn follow_redirects_false_returns_redirect_unfollowed() {
+        let server = redirect_server(0).await;
+        let result = HttpTool::new()
+            .execute(
+                &redirect_config(&server, Some(false)),
+                &ExecutionContext::default(),
+            )
+            .await
+            .expect("http tool executes");
+        assert_unfollowed(&result, &server);
+    }
+
+    /// The lazily built non-following client is reused, and the following
+    /// client is unaffected by it.
+    #[tokio::test]
+    async fn follow_redirects_false_reuses_lazy_client() {
+        let server = redirect_server(1).await;
+        let tool = HttpTool::new();
+        let ctx = ExecutionContext::default();
+        let unfollowed = redirect_config(&server, Some(false));
+        let lazy = || tool.no_redirect_client.as_ref().unwrap().get().unwrap() as *const _;
+        let result = tool.execute(&unfollowed, &ctx).await.unwrap();
+        assert_unfollowed(&result, &server);
+        let first = lazy();
+        let result = tool.execute(&unfollowed, &ctx).await.unwrap();
+        assert_unfollowed(&result, &server);
+        // The lazy client is populated on first use and the same instance
+        // is reused by the second request.
+        assert_eq!(first, lazy(), "lazy non-following client must be reused");
+        // One followed request on the same tool still follows.
+        let result = tool
+            .execute(&redirect_config(&server, None), &ctx)
+            .await
+            .unwrap();
+        assert_followed(&result);
+    }
+
+    #[tokio::test]
+    async fn injected_client_rejects_follow_redirects_false() {
+        let server = redirect_server(0).await;
+        let tool = HttpTool::with_client(reqwest::Client::new());
+        let err = tool
+            .execute(
+                &redirect_config(&server, Some(false)),
+                &ExecutionContext::default(),
+            )
+            .await
+            .expect_err("follow_redirects: false must fail closed");
+        match err {
+            ToolError::Configuration(msg) => {
+                assert!(msg.contains("follow_redirects"), "{msg}");
+                assert!(msg.contains("with_client"), "{msg}");
+            }
+            other => panic!("expected configuration error, got {other:?}"),
+        }
+    }
+
+    /// The injected-client rejection happens before auth resolution: an
+    /// unresolvable credential yields the configuration error, not an
+    /// auth error.
+    #[tokio::test]
+    async fn injected_client_rejects_follow_redirects_false_before_auth() {
+        let server = redirect_server(0).await;
+        let tool = HttpTool::with_client(reqwest::Client::new());
+        let mut config = redirect_config(&server, Some(false));
+        config.auth = Some(crate::registry::AuthConfig {
+            auth_type: crate::registry::AuthType::Bearer,
+            token: None,
+            credential: Some("missing".to_string()),
+            username: None,
+            password: None,
+            header: None,
+            scopes: None,
+        });
+        let err = tool
+            .execute(&config, &ExecutionContext::default())
+            .await
+            .expect_err("follow_redirects: false must fail closed");
+        assert!(
+            matches!(err, ToolError::Configuration(ref msg) if msg.contains("with_client")),
+            "expected configuration error before auth, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn injected_client_follows_when_unset() {
+        let server = redirect_server(1).await;
+        let result = HttpTool::with_client(reqwest::Client::new())
+            .execute(
+                &redirect_config(&server, None),
+                &ExecutionContext::default(),
+            )
+            .await
+            .expect("http tool executes");
+        assert_followed(&result);
     }
 
     fn csrf_mock() -> Mock {
