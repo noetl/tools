@@ -581,39 +581,77 @@ const PUBLISH_ALLOWED_KEYS: &[&str] = &[
     "sink",
 ];
 
-/// The only top-level keys a credential may inject into a Pub/Sub publish
-/// config under the provenance handshake: connection/auth material, never a
-/// routing, message or control field.  These are the bearer fields
-/// `pubsub_ops::bearer` reads (`token`, `access_token`) and the Google
-/// credential-JSON fields (service-account / authorized-user /
-/// external-account) that ADC (`crate::auth::GcpAuth`) consumes, plus the
-/// `scopes` / `service_account_json` carriers.  The publish path never reads
-/// any of them as a topic, project, endpoint or message field.  `project`,
-/// `endpoint` and every other publish field are deliberately **not** here.
-const PUBSUB_CREDENTIAL_SAFE_KEYS: &[&str] = &[
+/// Inert credential auth material: the only top-level keys a credential may
+/// inject into a Pub/Sub publish config under the provenance handshake.
+///
+/// The worker flattens a `pubsub`-typed credential's data fields verbatim
+/// into the tool config (`auth_alias::apply_source_credential`, after
+/// stripping the `auth` alias).  These keys are **tolerated, not consumed**:
+/// they are accepted so that existing flattened Pub/Sub credentials keep
+/// working once the worker opts in to the handshake, but the publish path
+/// never reads them.  Publish authenticates only through the bearer
+/// `token` / `access_token` of the context secret named by `auth`
+/// (`pubsub_ops::bearer`) or through ambient ADC (`crate::auth::GcpAuth`,
+/// `gcp_auth::provider()`), never through these config keys.
+///
+/// The set is exactly:
+/// - the bearer shapes `token` / `access_token` (`pubsub_ops::bearer`'s
+///   field names; top-level `token` is the NATS field of
+///   [`SubscriptionConfig`], read only by the `nats` branch of
+///   [`build_source`], which `publish` never calls);
+/// - the `service_account_json` carrier;
+/// - the fields of the two Google credential-file formats this crate's
+///   `gcp_auth` parses, as Google / gcloud write them: `service_account`
+///   (`type`, `project_id`, `private_key_id`, `private_key`, `client_email`,
+///   `client_id`, `auth_uri`, `token_uri`, `auth_provider_x509_cert_url`,
+///   `client_x509_cert_url`, `universe_domain`) and `authorized_user`
+///   (`client_secret`, `refresh_token`, `quota_project_id`, `account`).
+///
+/// None of them is a routing, payload or control field: `publish` reads only
+/// `topic`, `project`, `endpoint`, `data`, `data_encoding`, `attributes`,
+/// `ordering_key`, `messages`, `auth` and `timeout_ms` (`project_id` is not
+/// `project`).  A future stage that wires a real credential-to-auth handoff
+/// must re-derive this set from what that handoff consumes.
+const PUBSUB_INERT_CREDENTIAL_KEYS: &[&str] = &[
+    // Bearer shapes.
     "token",
     "access_token",
+    // Service-account JSON carrier.
+    "service_account_json",
+    // Google `service_account` key file.
     "type",
     "project_id",
     "private_key_id",
     "private_key",
     "client_email",
     "client_id",
-    "client_secret",
-    "refresh_token",
     "auth_uri",
     "token_uri",
     "auth_provider_x509_cert_url",
     "client_x509_cert_url",
     "universe_domain",
+    // Google `authorized_user` file (gcloud ADC).
+    "client_secret",
+    "refresh_token",
     "quota_project_id",
-    "audience",
-    "subject_token_type",
-    "service_account_impersonation_url",
-    "credential_source",
-    "scopes",
-    "service_account_json",
+    "account",
 ];
+
+/// Fixed error for a credential-injected key outside
+/// [`PUBSUB_INERT_CREDENTIAL_KEYS`].  Names no publish field, so it can never
+/// echo the offending key (or its value).
+const PUBLISH_CREDENTIAL_FIELD_ERROR: &str =
+    "subscription[pubsub] publish: a credential supplied a field that credentials may not \
+     set (only inert credential material is tolerated; the key is not echoed; check the \
+     step's credential)";
+
+/// Fixed error for an unclaimed key outside [`PUBLISH_ALLOWED_KEYS`].  Never
+/// echoes the offending key or its value.
+const PUBLISH_UNKNOWN_KEY_ERROR: &str =
+    "subscription[pubsub] publish: the config has a top-level key that is not a publish \
+     field (the key is not echoed); publish fields are source, operation, auth, timeout_ms, \
+     project, endpoint, topic, data, data_encoding, attributes, ordering_key, messages and \
+     sink";
 
 /// Reject a provenance handshake version this crate does not understand
 /// (fail closed: the caller asked for enforcement).
@@ -638,7 +676,7 @@ fn check_provenance_version(p: &ConfigProvenance) -> Result<(), ToolError> {
 /// For each key:
 ///
 /// 1. credential-injected → allowed only if in
-///    [`PUBSUB_CREDENTIAL_SAFE_KEYS`] (whatever else is claimed);
+///    [`PUBSUB_INERT_CREDENTIAL_KEYS`] (whatever else is claimed);
 /// 2. in [`PUBLISH_ALLOWED_KEYS`] → allowed;
 /// 3. worker-inserted → allowed;
 /// 4. otherwise rejected.
@@ -665,22 +703,13 @@ fn check_publish_provenance(
         .chain(typed_auth.then_some("auth"));
     for key in keys {
         if p.is_credential_injected(key) {
-            if !PUBSUB_CREDENTIAL_SAFE_KEYS.contains(&key) {
+            if !PUBSUB_INERT_CREDENTIAL_KEYS.contains(&key) {
                 return Err(ToolError::Configuration(
-                    "subscription[pubsub] publish: a credential supplied a field credentials \
-                     may not set (only connection/auth fields are allowed; the key is not \
-                     echoed; check the step's credential)"
-                        .into(),
+                    PUBLISH_CREDENTIAL_FIELD_ERROR.into(),
                 ));
             }
         } else if !PUBLISH_ALLOWED_KEYS.contains(&key) && !p.is_worker_inserted(key) {
-            return Err(ToolError::Configuration(
-                "subscription[pubsub] publish: the config has a top-level key that is not a \
-                 publish field (the key is not echoed); publish fields are source, operation, \
-                 auth, timeout_ms, project, endpoint, topic, data, data_encoding, attributes, \
-                 ordering_key, messages and sink"
-                    .into(),
-            ));
+            return Err(ToolError::Configuration(PUBLISH_UNKNOWN_KEY_ERROR.into()));
         }
     }
     Ok(())
@@ -841,8 +870,9 @@ impl Tool for SubscriptionTool {
 
     /// Opt-in provenance handshake (noetl/tools#141): for a Pub/Sub
     /// `publish`, only publish fields, `sink` and keys the caller proves it
-    /// inserted are accepted, and a credential may inject only
-    /// connection/auth fields.  See `docs/subscription-pubsub.md`.
+    /// inserted are accepted, and a credential may inject only inert
+    /// credential material (tolerated, never read by publish).  See
+    /// `docs/subscription-pubsub.md`.
     async fn execute_with_provenance(
         &self,
         config: &ToolConfig,
@@ -3751,6 +3781,7 @@ mod tests {
 mod provenance_tests {
     use super::*;
     use crate::registry::{AuthConfig, AuthType, ToolRegistry};
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -3796,18 +3827,42 @@ mod provenance_tests {
         }
     }
 
+    /// Sentinel values for the credential-policy tests: distinctive, so an
+    /// echo of an injected value (or of the author's data) cannot hide.
+    const SENTINEL: &str = "SENTINEL-VALUE-141";
+    const SENTINEL_DATA: &str = "SENTINEL-DATA-141";
+
     /// The error is a configuration error that echoes neither the value nor,
-    /// when `key` is given (and is not itself named in the fixed field list
-    /// of the message), the key.
+    /// when `key` is given, the key.
     fn assert_generic(r: Result<ToolResult, ToolError>, key: Option<&str>) -> String {
         let e = r.expect_err("expected a configuration error");
         assert!(matches!(e, ToolError::Configuration(_)), "{key:?}: {e:?}");
         let text = format!("{e} {e:?}");
         assert!(!text.contains(SECRET), "{key:?}: value echoed: {text}");
-        if let Some(key) = key.filter(|k| !PUBLISH_ALLOWED_KEYS.contains(k)) {
+        if let Some(key) = key {
             assert!(!text.contains(key), "{key}: key echoed: {text}");
         }
         e.to_string()
+    }
+
+    /// A credential-policy rejection: exactly the fixed
+    /// [`PUBLISH_CREDENTIAL_FIELD_ERROR`], and (checked independently of the
+    /// exact-text match) neither the injected `key` nor any of `sentinels`
+    /// appears in the error's `Display` or `Debug` form.
+    fn assert_credential_rejected(r: Result<ToolResult, ToolError>, key: &str, sentinels: &[&str]) {
+        let e = r.expect_err("expected a credential-policy error");
+        match &e {
+            ToolError::Configuration(m) => {
+                assert_eq!(m, PUBLISH_CREDENTIAL_FIELD_ERROR, "{key}: wrong error")
+            }
+            other => panic!("{key}: expected a configuration error, got {other:?}"),
+        }
+        for text in [e.to_string(), format!("{e:?}")] {
+            assert!(!text.contains(key), "{key}: key echoed: {text}");
+            for sentinel in sentinels {
+                assert!(!text.contains(sentinel), "{key}: value echoed: {text}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -3845,40 +3900,77 @@ mod provenance_tests {
     #[tokio::test]
     async fn opt_in_rejects_credential_injected_publish_fields() {
         let server = publish_server().await;
+        // The author's message carries its own sentinel, so neither the
+        // injected value nor any other config value may be echoed.
+        let base = || {
+            let mut v = publish(&server.uri());
+            v["data"] = json!(SENTINEL_DATA);
+            v
+        };
+        // Every publish field a credential might inject, with a sentinel
+        // value wherever the key still reaches the check (`source` and
+        // `operation` must keep the values that select pubsub publish).
         let cases: Vec<(&str, serde_json::Value)> = vec![
-            ("data", json!(SECRET)),
-            ("attributes", json!({ "k": SECRET })),
-            ("data_encoding", json!("utf8")),
-            ("topic", json!("projects/p/topics/tpc")),
-            ("project", json!("p")),
-            ("endpoint", json!(server.uri())),
-            ("ordering_key", json!(SECRET)),
+            ("data", json!(SENTINEL)),
+            ("attributes", json!({ "k": SENTINEL })),
+            ("data_encoding", json!(SENTINEL)),
+            ("topic", json!(format!("projects/p/topics/{SENTINEL}"))),
+            ("project", json!(SENTINEL)),
+            ("endpoint", json!(format!("http://{SENTINEL}.invalid"))),
+            ("ordering_key", json!(SENTINEL)),
             ("source", json!("pubsub")),
             ("operation", json!("publish")),
-            ("auth", json!(SECRET)),
-            ("timeout_ms", json!(1000)),
+            ("auth", json!(SENTINEL)),
+            ("timeout_ms", json!(SENTINEL)),
+            ("sink", json!(SENTINEL)),
         ];
         for (key, val) in cases {
-            let mut v = publish(&server.uri());
+            let mut v = base();
             v[key] = val;
             let p = ConfigProvenance::v1().credential_injected(key);
-            let e = assert_generic(run(v, Some(&p)).await, Some(key));
-            assert!(e.contains("credential"), "{key}: {e}");
+            assert_credential_rejected(run(v, Some(&p)).await, key, &[SENTINEL, SENTINEL_DATA]);
         }
         // `messages` (with `data` removed so the batch alone is valid).
-        let mut v = publish(&server.uri());
+        let mut v = base();
         v.as_object_mut().unwrap().remove("data");
-        v["messages"] = json!([{ "data": SECRET }]);
+        v["messages"] = json!([{ "data": SENTINEL }]);
         let p = ConfigProvenance::v1().credential_injected("messages");
-        assert_generic(run(v, Some(&p)).await, Some("messages"));
+        assert_credential_rejected(run(v, Some(&p)).await, "messages", &[SENTINEL]);
+        // Non-publish keys a credential may not inject either (an unknown
+        // payload-like key, a NATS / Kafka connection field, `scopes`).
+        for key in ["content", "url", "brokers", "scopes", "emulator_host"] {
+            let mut v = base();
+            v[key] = json!(SENTINEL);
+            let p = ConfigProvenance::v1().credential_injected(key);
+            assert_credential_rejected(run(v, Some(&p)).await, key, &[SENTINEL, SENTINEL_DATA]);
+        }
         // A worker-inserted claim cannot launder a credential-injected key.
-        let mut v = publish(&server.uri());
-        v["content"] = json!(SECRET);
+        let mut v = base();
+        v["content"] = json!(SENTINEL);
         let p = ConfigProvenance::v1()
             .credential_injected("content")
             .worker_inserted("content");
-        assert_generic(run(v, Some(&p)).await, Some("content"));
+        assert_credential_rejected(
+            run(v, Some(&p)).await,
+            "content",
+            &[SENTINEL, SENTINEL_DATA],
+        );
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The fixed credential-policy error names no publish field, so the
+    /// key-absence assertions above are meaningful for every case.
+    #[test]
+    fn credential_policy_error_names_no_field() {
+        for key in PUBLISH_ALLOWED_KEYS
+            .iter()
+            .chain(["messages", "content"].iter())
+        {
+            assert!(
+                !PUBLISH_CREDENTIAL_FIELD_ERROR.contains(key),
+                "{key} appears in the fixed error"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3886,7 +3978,7 @@ mod provenance_tests {
         let server = publish_server().await;
         let mut v = publish(&server.uri());
         let mut p = ConfigProvenance::v1().worker_inserted("args");
-        for key in PUBSUB_CREDENTIAL_SAFE_KEYS {
+        for key in PUBSUB_INERT_CREDENTIAL_KEYS {
             v[*key] = json!("x");
             p = p.credential_injected(*key);
         }
@@ -3894,6 +3986,60 @@ mod provenance_tests {
         v["sink"] = json!(true);
         let out = run(v, Some(&p)).await.unwrap();
         assert_eq!(out.data.unwrap()["message_id"], "m1");
+    }
+
+    /// Inert credential material is accepted *and* has no effect: injecting
+    /// every key of [`PUBSUB_INERT_CREDENTIAL_KEYS`] (with sentinel values)
+    /// publishes byte-for-byte the same request (path, body, auth header)
+    /// as the same config without them, and nothing of them is sent.
+    #[tokio::test]
+    async fn opt_in_inert_credential_keys_do_not_change_the_publish() {
+        let server = publish_server().await;
+        let author = || {
+            json!({
+                "source": "pubsub", "operation": "publish", "endpoint": server.uri(),
+                "topic": "tpc", "project": "p", "data": "hello",
+                "attributes": { "k": "v" }, "ordering_key": "ok-1",
+            })
+        };
+
+        // Baseline: the author's config alone, under the handshake.
+        let base = run(author(), Some(&ConfigProvenance::v1())).await.unwrap();
+
+        // Same config plus every inert credential key, credential-claimed.
+        let mut v = author();
+        let mut p = ConfigProvenance::v1();
+        for key in PUBSUB_INERT_CREDENTIAL_KEYS {
+            v[*key] = json!(format!("{SENTINEL}-{key}"));
+            p = p.credential_injected(*key);
+        }
+        let with = run(v, Some(&p)).await.unwrap();
+        assert_eq!(base.data, with.data, "tool result differs");
+        assert_eq!(with.data.unwrap()["topic"], "projects/p/topics/tpc");
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        let (a, b) = (&reqs[0], &reqs[1]);
+        assert_eq!(a.url, b.url, "topic / endpoint routing differs");
+        assert_eq!(a.url.path(), "/v1/projects/p/topics/tpc:publish");
+        let body_a: serde_json::Value = serde_json::from_slice(&a.body).unwrap();
+        let body_b: serde_json::Value = serde_json::from_slice(&b.body).unwrap();
+        assert_eq!(body_a, body_b, "published message differs");
+        assert_eq!(
+            body_a,
+            json!({ "messages": [{
+                "data": BASE64.encode("hello"),
+                "attributes": { "k": "v" },
+                "orderingKey": "ok-1",
+            }] })
+        );
+        assert_eq!(
+            a.headers.get("authorization"),
+            b.headers.get("authorization"),
+            "authentication differs"
+        );
+        let raw = format!("{:?} {}", b.headers, String::from_utf8_lossy(&b.body));
+        assert!(!raw.contains(SENTINEL), "inert material was sent: {raw}");
     }
 
     #[tokio::test]
@@ -3940,9 +4086,10 @@ mod provenance_tests {
             .unwrap();
         // Claimed as credential-injected: rejected like a map-level `auth`.
         let p = ConfigProvenance::v1().credential_injected("auth");
-        assert_generic(
+        assert_credential_rejected(
             tool.execute_with_provenance(&config, &ctx, &p).await,
-            Some("auth"),
+            "auth",
+            &[SECRET],
         );
     }
 

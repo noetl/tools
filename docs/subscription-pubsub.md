@@ -313,17 +313,31 @@ The checked key set is the rendered config map's keys. When `ToolConfig.auth`
 holds an `auth:` block, the set also includes `auth`: the block and the
 string alias both count as the one field `auth`. Each key must pass:
 
-1. **Credential-injected keys** are allowed only if they are connection/auth
-   fields: `token`, `access_token`, `scopes`, `service_account_json` and the
-   Google credential JSON fields `type`, `project_id`, `private_key_id`,
-   `private_key`, `client_email`, `client_id`, `client_secret`,
-   `refresh_token`, `auth_uri`, `token_uri`, `auth_provider_x509_cert_url`,
-   `client_x509_cert_url`, `universe_domain`, `quota_project_id`, `audience`,
-   `subject_token_type`, `service_account_impersonation_url` and
-   `credential_source`. A credential may **not** set `source`, `operation`,
-   `auth`, `timeout_ms`, `project`, `endpoint`, `topic`, `data`,
-   `data_encoding`, `attributes`, `ordering_key`, `messages` or any other
-   key. A worker-inserted claim does not override this.
+1. **Credential-injected keys** are allowed only if they are *inert
+   credential material* (`PUBSUB_INERT_CREDENTIAL_KEYS`): the bearer shapes
+   `token` and `access_token`, the `service_account_json` carrier, and the
+   fields of the two Google credential files the crate's ADC library
+   understands: `service_account` (`type`, `project_id`, `private_key_id`,
+   `private_key`, `client_email`, `client_id`, `auth_uri`, `token_uri`,
+   `auth_provider_x509_cert_url`, `client_x509_cert_url`, `universe_domain`)
+   and `authorized_user` (`client_secret`, `refresh_token`,
+   `quota_project_id`, `account`). A credential may **not** set `source`,
+   `operation`, `auth`, `timeout_ms`, `project`, `endpoint`, `topic`,
+   `data`, `data_encoding`, `attributes`, `ordering_key`, `messages`, `sink`
+   or any other key (including `scopes`, `url`, `brokers` and
+   `emulator_host`). A worker-inserted claim does not override this.
+
+   These keys are **tolerated, not used**. The worker copies every field of
+   a `pubsub` credential into the tool config, so this set exists only so
+   that existing credentials keep working once the worker turns on the
+   handshake. `publish` never reads any of them. It authenticates only with
+   the `token` / `access_token` of the context secret named by `auth`, or
+   with ambient Application Default Credentials. A top-level `token` is the
+   NATS field and only the `nats` source reads it. `project_id` is not
+   `project`. None of these keys changes the topic, the message, the
+   endpoint or the timeout. If a later stage passes credential fields to
+   the publish authentication, this set must be derived again from what
+   that code reads.
 2. **Publish fields and envelope:** `source`, `operation`, `auth`,
    `timeout_ms`, `project`, `endpoint`, `topic`, `data`, `data_encoding`,
    `attributes`, `ordering_key`, `messages` and `sink`.
