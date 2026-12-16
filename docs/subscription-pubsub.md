@@ -294,7 +294,8 @@ check_credential_claims(&tool_config_value, &provenance)?;
 //    sink inspection, then dispatch with the same provenance.
 let tool_config: ToolConfig = serde_json::from_value(tool_config_value)?;
 registry.execute_from_config_with_provenance(&tool_config, &ctx, &provenance).await?;
-// or Tool::execute_with_provenance(&tool_config, &ctx, &provenance)
+// or, with the Tool trait in scope and a tool value:
+// tool.execute_with_provenance(&tool_config, &ctx, &provenance).await?
 ```
 
 - `ConfigProvenance` cannot be serialized or deserialized. Only Rust code
