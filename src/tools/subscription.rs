@@ -277,9 +277,13 @@ impl SubscriptionTool {
                     &tctx,
                 )? {
                     Some(rendered) => rendered,
+                    // Not (statically) a publish: still never echo a
+                    // template error under the handshake; a template-valued
+                    // config may render into a publish (review round 4).
                     None => self
                         .template_engine
-                        .render_value_with(&config.config, &tctx)?,
+                        .render_value_with(&config.config, &tctx)
+                        .map_err(redacted_template_error)?,
                 }
             }
         };
@@ -698,13 +702,17 @@ fn check_publish_provenance(
     Ok(())
 }
 
-/// Fixed error for any template failure on the opted-in Pub/Sub publish
-/// path.  MiniJinja's message can quote the template source (an unknown
-/// filter name, an expression), so under the handshake it is never passed
-/// through.
+/// Fixed error for **every** template failure under the opt-in provenance
+/// handshake (`SubscriptionTool` and `TaskSequenceTool`, at every nesting
+/// level), whatever the config's source, operation or shape.  MiniJinja's
+/// message can quote the template source (an unknown filter name, an
+/// expression), and a templated `kind`, `source`, pipeline container or whole
+/// config can turn into a Pub/Sub publish only after rendering, so under the
+/// handshake the detail is never passed through.  The legacy path keeps
+/// MiniJinja's own error.
 pub(crate) const PUBLISH_TEMPLATE_ERROR: &str =
-    "subscription[pubsub] publish: a config value failed to render (the template and the \
-     error detail are not echoed under the provenance handshake)";
+    "a config value failed to render (the template and the error detail are not echoed \
+     under the provenance handshake)";
 
 /// Whether a **raw** (unrendered) subscription config is a Pub/Sub publish,
 /// judged from its literal `source` / `operation` alone.
@@ -739,7 +747,7 @@ pub(crate) fn raw_publish_scope(raw: &serde_json::Value) -> RawPublishScope {
     }
 }
 
-fn redacted_template_error(_: ToolError) -> ToolError {
+pub(crate) fn redacted_template_error(_: ToolError) -> ToolError {
     ToolError::Template(PUBLISH_TEMPLATE_ERROR.into())
 }
 
@@ -857,24 +865,6 @@ pub(crate) fn precheck_sequence_publish_keys(
         Some("task_sequence") => precheck_sequence_publish_keys(inner, child),
         _ => Ok(()),
     })
-}
-
-/// Whether a pipeline entry (`kind` plus its config with `kind` / `set` /
-/// `spec` removed) is, or contains at any depth, a subscription config that
-/// is or may become a Pub/Sub publish.
-pub(crate) fn may_contain_publish(kind: Option<&str>, inner: &serde_json::Value) -> bool {
-    match kind {
-        Some("subscription") => raw_publish_scope(inner) != RawPublishScope::Other,
-        Some("task_sequence") => {
-            let mut found = false;
-            let _ = for_each_sequence_entry(inner, &ConfigProvenance::v1(), &mut |k, i, _| {
-                found |= may_contain_publish(k, i);
-                Ok(())
-            });
-            found
-        }
-        _ => false,
-    }
 }
 
 /// The map a `task_sequence` hands its sub-tool for entry `spec`, before
@@ -4618,5 +4608,27 @@ mod provenance_tests {
         });
         let e = run(v, Some(&ConfigProvenance::v1())).await.unwrap_err();
         assert!(!e.to_string().contains("not a publish field"), "{e}");
+    }
+
+    /// Review round 4, P1: under the handshake every render failure is the
+    /// fixed error, whatever the config's scope: a literal non-publish, a
+    /// templated scope that renders to another source, and a template-valued
+    /// whole config.  The legacy path keeps MiniJinja's error.
+    #[tokio::test]
+    async fn opt_in_every_template_error_is_redacted() {
+        let cases = [
+            json!({ "source": "nats", "operation": "poll", "url": bad_template() }),
+            json!({ "source": "{{ 'nats' }}", "operation": "publish", "url": bad_template() }),
+            json!({ "source": "kafka", "topic": bad_template() }),
+            bad_template(),
+        ];
+        for v in cases {
+            let e = run(v.clone(), Some(&ConfigProvenance::v1()))
+                .await
+                .unwrap_err();
+            assert_fixed(e, PUBLISH_TEMPLATE_ERROR, &["url", "topic"]);
+            let e = run(v, None).await.unwrap_err();
+            assert!(e.to_string().contains(FILTER_SENTINEL), "{e}");
+        }
     }
 }

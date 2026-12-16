@@ -382,24 +382,34 @@ publish is checked on its **raw** keys before any of its values is rendered
 - Only then are the values rendered. A credential-claimed key (inert
   credential material that publish never reads) is **not rendered**; it is
   passed through verbatim, so its value is never evaluated as a template.
-- Any template failure on this path (an author publish field, a
-  worker-inserted key, a templated `source` / `operation`) is the fixed
-  error `subscription[pubsub] publish: a config value failed to render ...`,
-  which never includes the template text or the template engine's message.
+- **Every** template failure under the handshake, in `subscription` and
+  `task_sequence` at every nesting level, whatever the config's source,
+  operation or shape (a publish field, a worker-inserted key, a templated
+  `source` / `operation`, a non-publish config, a template-valued whole
+  config, a nested entry's templated `kind` or `tool_config` / `tasks`, an
+  `input`, a `set:` or policy-rule `set:` expression), is the one fixed
+  `ToolError::Template` error `a config value failed to render (the template
+  and the error detail are not echoed under the provenance handshake)`. It
+  never includes a key, the template text or the template engine's message.
+  This covers shapes that become a Pub/Sub publish only once rendered.
 - The rendered map is checked again by the same rules.
 - `task_sequence`: the boundary runs the raw check for every pipeline entry
   that is literally a publish, recursively through nested sequences and per
   `for_task(index, label)`, before anything in the pipeline is rendered or
   dispatched (so one bad entry rejects the pipeline before an earlier entry
-  runs). An entry with a templated `source` / `operation` is checked when it
-  is reached, after its `input` is resolved and before its other values are
-  rendered. For an entry that is, or contains, a possible publish, every
-  template failure (its `input`, its config, or a nested sequence that the
-  outer sequence renders) is the same fixed error; a nested entry whose
-  scope is templated can only be resolved by the inner sequence, so an
-  unrenderable value there surfaces as that fixed error.
-- Without the handshake, and for configs that cannot be a publish, rendering
-  and its error messages are exactly as before.
+  runs). An entry with a templated `source` / `operation` (or one that only
+  becomes a publish once an outer sequence renders its `kind` or pipeline)
+  is checked when it is reached, after its `input` is resolved and before
+  its other values are rendered.
+- Nested sequences: an outer sequence renders an inner sequence's whole
+  config before the inner one runs. Under the handshake it keeps every key
+  that a descendant entry's provenance (matched by `for_task(index, label)`
+  at each level, through entries whose literal `kind` is `task_sequence`)
+  claims as credential-injected verbatim, so a claimed inert credential
+  value is never evaluated at any level and a nested publish behaves like a
+  direct one. Everything else renders as before.
+- Without the handshake, rendering and its error messages are exactly as
+  before (MiniJinja's own error text).
 
 ### Rules (`source: pubsub`, `operation: publish` only)
 
