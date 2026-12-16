@@ -21,6 +21,7 @@ pub use noetl_locator as locator;
 pub mod context;
 pub mod error;
 pub mod http_client;
+pub mod provenance;
 pub mod redact;
 pub mod registry;
 pub mod result;

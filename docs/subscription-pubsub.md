@@ -42,8 +42,10 @@ up to 8 characters (or keys of up to 4), and for `data` only an insertion,
 deletion or transposition; so `date`, `org`, `message_id` and `topic_id` are
 not misspellings.  Top-level `payload`, `body` and `headers` are always
 rejected for a Pub/Sub publish (they are not publish fields and would
-otherwise be dropped, publishing a different message).  Every other unknown key is ignored, as for every other operation:
-step-envelope keys the worker injects (`args`, `sink`, `kind`, `name`, ...)
+otherwise be dropped, publishing a different message).  Without the opt-in
+[provenance handshake](#provenance-aware-validation-opt-in), every other unknown key is ignored, as for every other operation:
+keys the worker adds (`kind`, a defaulted `args`), step-envelope fields the
+author declares and the worker only reads (`sink`, `name`, ...)
 and fields it merges in from a credential (`scopes`,
 `service_account_json`, service-account JSON fields such as `type`,
 `private_key`, `token_uri`; NATS / Kafka connection fields) never cause a
@@ -262,6 +264,207 @@ Retry such a publish yourself only if consumers deduplicate.  Failures known
 to happen before anything was sent (connect errors, configuration and
 validation errors) and definitive 4xx rejections keep their usual retry
 classification.
+
+## Provenance-aware validation (opt-in)
+
+Stage 1 of [noetl/tools#141](https://github.com/noetl/tools/issues/141).
+This check runs **only** when the caller uses the out-of-band handshake.
+Nothing in the config map turns it on, and `Tool::execute` /
+`ToolRegistry::execute` / `execute_from_config` behave exactly as described
+above: unknown keys are ignored, apart from the misspelling check and the
+`payload` / `body` / `headers` denylist.
+
+### Handshake (for the worker)
+
+The stage-2 worker contract has three steps, in this order:
+
+```rust
+use noetl_tools::provenance::{check_credential_claims, ConfigProvenance};
+
+// 1. Record claims while building the raw map.
+let provenance = ConfigProvenance::v1()            // handshake version 1
+    .worker_inserted("args")                       // only if the worker inserted it
+    .credential_injected("private_key");           // EVERY key the credential merge added
+
+// 2. Preflight on the RAW merged map, immediately after the credential merge
+//    and before anything else reads the map.
+check_credential_claims(&tool_config_value, &provenance)?;
+
+// 3. Only now: provider-policy extraction, `ToolConfig` deserialization,
+//    sink inspection, then dispatch with the same provenance.
+let tool_config: ToolConfig = serde_json::from_value(tool_config_value)?;
+registry.execute_from_config_with_provenance(&tool_config, &ctx, &provenance).await?;
+// or, with the Tool trait in scope and a tool value:
+// tool.execute_with_provenance(&tool_config, &ctx, &provenance).await?
+```
+
+- `ConfigProvenance` cannot be serialized or deserialized. Only Rust code
+  can build it, so a playbook, the server or a credential cannot forge one.
+- Version: `ConfigProvenance::CURRENT_VERSION` is `1`. Any other version
+  (`ConfigProvenance::with_version(n)`) fails with the generic configuration
+  error `unsupported config provenance handshake version`. This applies to
+  the preflight, to every `subscription` operation and to the
+  `task_sequence` boundary, and nothing falls back to the legacy behavior.
+  The **root** version is authoritative: `for_task` hands each child (and,
+  recursively, its own task entries) the parent's version, so a child
+  recorded with another version can neither downgrade an unsupported root
+  nor change a supported one.
+- `credential_injected`: record **every key the credential merge
+  inserted**, even if a later step lifts it out of the map (`retry`,
+  `timeout` and an `auth` block are lifted by `ToolConfig`
+  deserialization; `on_provider_error` is removed by provider-policy
+  extraction; a `task_sequence` sub-spec's `retry` and `auth` block are
+  lifted by the sequence). Record the claims **from each actual successful
+  insertion**, not by comparing against the author's original config: the
+  merge first removes the `auth` and `credential` alias fields
+  (`apply_credential`) and only then copies the credential data with
+  `or_insert` (`apply_source_credential`), so credential data can reinsert
+  `auth` (including a typed `auth` block) or `credential` even though the
+  author wrote that name. Such a reinserted `auth` / `credential` **must**
+  be claimed (and is then rejected by the preflight with the fixed
+  credential error), otherwise the typed-`auth` normalization would treat
+  credential data as the author's. Apart from those two alias fields, the
+  merge never overwrites, so any other key the author already set is the
+  author's key and is not claimed. A credential claim is judged whether or
+  not the key is still visible: a claim for a key outside the inert set
+  always rejects. Stage 2 must test that a Pub/Sub credential whose data
+  carries `auth` gets the claim and the preflight's fixed rejection.
+- `worker_inserted` covers only keys the worker itself adds (`kind`, a
+  defaulted `args`). `sink`, `name` and the other step-envelope fields are
+  author-declared (the worker only reads `sink`), so the worker must never
+  record `worker_inserted("sink")`; `sink` is allowed on its own.
+- `worker_inserted`: record a key only when the worker actually inserted it.
+  This claim is matched against the map the tool receives
+  (`ToolConfig.config`); a `worker_inserted` claim for a key that is not in
+  that map is ignored (for example `kind`, which `ToolConfig` lifts out).
+- **Why the preflight must run first.** The worker acts on several fields
+  before the tool sees the config: it extracts `on_provider_error`, lifts
+  `retry` / `timeout` / `auth` during `ToolConfig` deserialization (a
+  malformed `retry` fails there with a parse error that can include the
+  value), marks the step sink-pending from `sink`, and the registry applies
+  `retry` around the dispatch. `check_credential_claims` rejects a
+  credential-supplied control field with the fixed generic credential error
+  before any of that, so the field never takes effect. The tool-side check
+  at dispatch is defense in depth and applies the same rule.
+- Preflight scope: a config that is, or may be, a Pub/Sub publish
+  (`kind: subscription`, unless `source` or `operation` is a literal other
+  than `pubsub` / `publish`; a templated value is enforced). A credential
+  claim for `kind` is rejected for **every** config, before `kind` is even
+  looked at, at the root and at every nested `task_sequence` entry, so a
+  credential-filled `kind` of any value cannot steer the scope test. A
+  credential claim for `source` or `operation` on a `subscription` config is
+  always rejected. Other configs (NATS, Kafka, `http`, ...) are otherwise
+  not checked in stage 1.
+- `task_sequence`: attach each pipeline entry's provenance with
+  `.task(index, label, child)`. The preflight and the task-sequence tool
+  both walk the pipeline (a bare array, or `tool_config`, else `tasks`) and use
+  `provenance.for_task(index, label)` for entry `index` with label `label`,
+  recursing into nested `task_sequence` specs. The task-sequence tool runs
+  the preflight on its raw sub-specs before it lifts or dispatches
+  anything. An entry without a matching child gets an empty provenance with
+  the root's version. That is strict, not legacy. A child's
+  `worker_inserted` claims describe the sub-spec map after `kind`, `set`
+  and `spec` are removed and an `auth` block and `retry` are lifted out.
+  Credential claims on the `task_sequence` envelope itself follow the same
+  inert-only rule.
+
+### Validation before rendering
+
+Under the handshake, a `subscription` config that is or may become a Pub/Sub
+publish is checked on its **raw** keys before any of its values is rendered
+(rendering never changes keys):
+
+- If `source` / `operation` are the literals `pubsub` / `publish`, the rules
+  below run on the raw map first. If either is a template (and neither is a
+  literal other value), only those two values are rendered first; when they
+  render to `pubsub` / `publish`, the rules run on the raw map before
+  anything else is rendered. Otherwise the config is not a publish and is
+  rendered as usual.
+- Only then are the values rendered. A credential-claimed key (inert
+  credential material that publish never reads) is **not rendered**; it is
+  passed through verbatim, so its value is never evaluated as a template.
+- **Every** template failure under the handshake, in `subscription` and
+  `task_sequence` at every nesting level, whatever the config's source,
+  operation or shape (a publish field, a worker-inserted key, a templated
+  `source` / `operation`, a non-publish config, a template-valued whole
+  config, a nested entry's templated `kind` or `tool_config` / `tasks`, an
+  `input`, a `set:` or policy-rule `set:` expression, or a dispatched
+  sub-tool's own second render of a value the sequence already rendered), is
+  the one fixed `ToolError::Template` error `a config value failed to render
+  (the template and the error detail are not echoed under the provenance
+  handshake)`. It
+  never includes a key, the template text or the template engine's message.
+  This covers shapes that become a Pub/Sub publish only once rendered.
+- The rendered map is checked again by the same rules.
+- `task_sequence`: the boundary runs the raw check for every pipeline entry
+  that is literally a publish, recursively through nested sequences and per
+  `for_task(index, label)`, before anything in the pipeline is rendered or
+  dispatched (so one bad entry rejects the pipeline before an earlier entry
+  runs). An entry with a templated `source` / `operation` is checked when
+  it is reached, after its `input` is resolved and before its other values
+  are rendered. An entry that only becomes a publish once an outer sequence
+  renders its `kind` or pipeline container is different: the outer sequence
+  renders that inner tree as a whole (ordinary descendant values included),
+  and the strict check runs at the inner boundary, after that outer render,
+  when the inner sequence is dispatched. Such dynamically shaped entries are
+  protected by the fixed redaction of every render failure, not by
+  validation before rendering.
+- Nested sequences: an outer sequence renders an inner sequence's whole
+  config before the inner one runs. Under the handshake it keeps every key
+  that a descendant entry's provenance (matched by `for_task(index, label)`
+  at each level, through entries whose literal `kind` is `task_sequence`)
+  claims as credential-injected verbatim, so a claimed inert credential
+  value is never evaluated at any level and a nested publish behaves like a
+  direct one. Everything else renders as before.
+- Without the handshake, rendering and its error messages are exactly as
+  before (MiniJinja's own error text).
+
+### Rules (`source: pubsub`, `operation: publish` only)
+
+The checked key set is the config map's keys (raw before rendering, then
+rendered). When `ToolConfig.auth`
+holds an `auth:` block, the set also includes `auth`: the block and the
+string alias both count as the one field `auth`. Each key must pass:
+
+1. **Credential-injected keys** are allowed only if they are *inert
+   credential material* (`PUBSUB_INERT_CREDENTIAL_KEYS`): the bearer shapes
+   `token` and `access_token`, the `service_account_json` carrier, and the
+   fields of the two Google credential files the crate's ADC library
+   understands: `service_account` (`type`, `project_id`, `private_key_id`,
+   `private_key`, `client_email`, `client_id`, `auth_uri`, `token_uri`,
+   `auth_provider_x509_cert_url`, `client_x509_cert_url`, `universe_domain`)
+   and `authorized_user` (`client_secret`, `refresh_token`,
+   `quota_project_id`, `account`). A credential may **not** set `source`,
+   `operation`, `auth`, `timeout_ms`, `project`, `endpoint`, `topic`,
+   `data`, `data_encoding`, `attributes`, `ordering_key`, `messages`, `sink`
+   or any other key (including `scopes`, `url`, `brokers`,
+   `emulator_host`, and the lifted envelope fields `kind`, `retry`,
+   `timeout` and `on_provider_error`). Every credential claim is checked,
+   even for a key that is no longer in the map. A worker-inserted claim
+   does not override this.
+
+   These keys are **tolerated, not used**. The worker copies every field of
+   a `pubsub` credential into the tool config, so this set exists only so
+   that existing credentials keep working once the worker turns on the
+   handshake. `publish` never reads any of them. It authenticates only with
+   the `token` / `access_token` of the context secret named by `auth`, or
+   with ambient Application Default Credentials. A top-level `token` is the
+   NATS field and only the `nats` source reads it. `project_id` is not
+   `project`. None of these keys changes the topic, the message, the
+   endpoint or the timeout. If a later stage passes credential fields to
+   the publish authentication, this set must be derived again from what
+   that code reads.
+2. **Publish fields and envelope:** `source`, `operation`, `auth`,
+   `timeout_ms`, `project`, `endpoint`, `topic`, `data`, `data_encoding`,
+   `attributes`, `ordering_key`, `messages` and `sink`.
+3. **Worker-inserted keys** (`worker_inserted`), for example a defaulted
+   `args`.
+4. **Any other key is rejected.** This includes `content`, `value`,
+   `msg_body`, an `args` written by the author and a credential field
+   that has no credential claim.
+
+The misspelling and denylist check above runs first, unchanged. Errors are
+fixed strings that never include the offending key or its value.
 
 ## `extend` (lease extension)
 
