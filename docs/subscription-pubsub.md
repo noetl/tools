@@ -44,7 +44,8 @@ not misspellings.  Top-level `payload`, `body` and `headers` are always
 rejected for a Pub/Sub publish (they are not publish fields and would
 otherwise be dropped, publishing a different message).  Without the opt-in
 [provenance handshake](#provenance-aware-validation-opt-in), every other unknown key is ignored, as for every other operation:
-step-envelope keys the worker injects (`args`, `sink`, `kind`, `name`, ...)
+keys the worker adds (`kind`, a defaulted `args`), step-envelope fields the
+author declares and the worker only reads (`sink`, `name`, ...)
 and fields it merges in from a credential (`scopes`,
 `service_account_json`, service-account JSON fields such as `type`,
 `private_key`, `token_uri`; NATS / Kafka connection fields) never cause a
@@ -312,10 +313,25 @@ registry.execute_from_config_with_provenance(&tool_config, &ctx, &provenance).aw
   `timeout` and an `auth` block are lifted by `ToolConfig`
   deserialization; `on_provider_error` is removed by provider-policy
   extraction; a `task_sequence` sub-spec's `retry` and `auth` block are
-  lifted by the sequence). The merge never overwrites, so a key the author
-  already set is the author's key and must not be claimed. A credential
-  claim is judged whether or not the key is still visible: a claim for a
-  key outside the inert set always rejects.
+  lifted by the sequence). Record the claims **from each actual successful
+  insertion**, not by comparing against the author's original config: the
+  merge first removes the `auth` and `credential` alias fields
+  (`apply_credential`) and only then copies the credential data with
+  `or_insert` (`apply_source_credential`), so credential data can reinsert
+  `auth` (including a typed `auth` block) or `credential` even though the
+  author wrote that name. Such a reinserted `auth` / `credential` **must**
+  be claimed (and is then rejected by the preflight with the fixed
+  credential error), otherwise the typed-`auth` normalization would treat
+  credential data as the author's. Apart from those two alias fields, the
+  merge never overwrites, so any other key the author already set is the
+  author's key and is not claimed. A credential claim is judged whether or
+  not the key is still visible: a claim for a key outside the inert set
+  always rejects. Stage 2 must test that a Pub/Sub credential whose data
+  carries `auth` gets the claim and the preflight's fixed rejection.
+- `worker_inserted` covers only keys the worker itself adds (`kind`, a
+  defaulted `args`). `sink`, `name` and the other step-envelope fields are
+  author-declared (the worker only reads `sink`), so the worker must never
+  record `worker_inserted("sink")`; `sink` is allowed on its own.
 - `worker_inserted`: record a key only when the worker actually inserted it.
   This claim is matched against the map the tool receives
   (`ToolConfig.config`); a `worker_inserted` claim for a key that is not in
@@ -332,11 +348,15 @@ registry.execute_from_config_with_provenance(&tool_config, &ctx, &provenance).aw
 - Preflight scope: a config that is, or may be, a Pub/Sub publish
   (`kind: subscription`, unless `source` or `operation` is a literal other
   than `pubsub` / `publish`; a templated value is enforced). A credential
-  claim for `kind`, `source` or `operation` is always rejected. Other
-  configs (NATS, Kafka, `http`, ...) are not checked in stage 1.
+  claim for `kind` is rejected for **every** config, before `kind` is even
+  looked at, at the root and at every nested `task_sequence` entry, so a
+  credential-filled `kind` of any value cannot steer the scope test. A
+  credential claim for `source` or `operation` on a `subscription` config is
+  always rejected. Other configs (NATS, Kafka, `http`, ...) are otherwise
+  not checked in stage 1.
 - `task_sequence`: attach each pipeline entry's provenance with
   `.task(index, label, child)`. The preflight and the task-sequence tool
-  both walk the pipeline (`tool_config`, else `tasks`) and use
+  both walk the pipeline (a bare array, or `tool_config`, else `tasks`) and use
   `provenance.for_task(index, label)` for entry `index` with label `label`,
   recursing into nested `task_sequence` specs. The task-sequence tool runs
   the preflight on its raw sub-specs before it lifts or dispatches
@@ -347,9 +367,44 @@ registry.execute_from_config_with_provenance(&tool_config, &ctx, &provenance).aw
   Credential claims on the `task_sequence` envelope itself follow the same
   inert-only rule.
 
+### Validation before rendering
+
+Under the handshake, a `subscription` config that is or may become a Pub/Sub
+publish is checked on its **raw** keys before any of its values is rendered
+(rendering never changes keys):
+
+- If `source` / `operation` are the literals `pubsub` / `publish`, the rules
+  below run on the raw map first. If either is a template (and neither is a
+  literal other value), only those two values are rendered first; when they
+  render to `pubsub` / `publish`, the rules run on the raw map before
+  anything else is rendered. Otherwise the config is not a publish and is
+  rendered as usual.
+- Only then are the values rendered. A credential-claimed key (inert
+  credential material that publish never reads) is **not rendered**; it is
+  passed through verbatim, so its value is never evaluated as a template.
+- Any template failure on this path (an author publish field, a
+  worker-inserted key, a templated `source` / `operation`) is the fixed
+  error `subscription[pubsub] publish: a config value failed to render ...`,
+  which never includes the template text or the template engine's message.
+- The rendered map is checked again by the same rules.
+- `task_sequence`: the boundary runs the raw check for every pipeline entry
+  that is literally a publish, recursively through nested sequences and per
+  `for_task(index, label)`, before anything in the pipeline is rendered or
+  dispatched (so one bad entry rejects the pipeline before an earlier entry
+  runs). An entry with a templated `source` / `operation` is checked when it
+  is reached, after its `input` is resolved and before its other values are
+  rendered. For an entry that is, or contains, a possible publish, every
+  template failure (its `input`, its config, or a nested sequence that the
+  outer sequence renders) is the same fixed error; a nested entry whose
+  scope is templated can only be resolved by the inner sequence, so an
+  unrenderable value there surfaces as that fixed error.
+- Without the handshake, and for configs that cannot be a publish, rendering
+  and its error messages are exactly as before.
+
 ### Rules (`source: pubsub`, `operation: publish` only)
 
-The checked key set is the rendered config map's keys. When `ToolConfig.auth`
+The checked key set is the config map's keys (raw before rendering, then
+rendered). When `ToolConfig.auth`
 holds an `auth:` block, the set also includes `auth`: the block and the
 string alias both count as the one field `auth`. Each key must pass:
 

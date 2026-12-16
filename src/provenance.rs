@@ -319,6 +319,20 @@ fn check_version(p: &ConfigProvenance) -> Result<(), ToolError> {
     }
 }
 
+/// The pipeline entries of a `task_sequence` config, in every shape
+/// `TaskSequenceTool::parse_tasks` accepts: a bare array, or an object with
+/// `tool_config` (preferred) or `tasks`.
+pub(crate) fn task_sequence_entries(config: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    match config {
+        serde_json::Value::Array(a) => Some(a),
+        serde_json::Value::Object(m) => m
+            .get("tool_config")
+            .or_else(|| m.get("tasks"))
+            .and_then(|v| v.as_array()),
+        _ => None,
+    }
+}
+
 fn credential_error() -> ToolError {
     ToolError::Configuration(PUBLISH_CREDENTIAL_FIELD_ERROR.into())
 }
@@ -328,15 +342,19 @@ fn check_claims(
     kind: Option<&str>,
     p: &ConfigProvenance,
 ) -> Result<(), ToolError> {
+    // A credential may never supply `kind`: reject that claim before `kind`
+    // selects the policy branch below, at the root and at every recursive
+    // child, so a credential-filled `kind` (any value) cannot steer it.
+    if p.is_credential_injected("kind") {
+        return Err(credential_error());
+    }
     let map = value.as_object();
     match kind {
         Some("task_sequence") => {
             if p.has_non_inert_credential_claim() {
                 return Err(credential_error());
             }
-            let entries = map
-                .and_then(|m| m.get("tool_config").or_else(|| m.get("tasks")))
-                .and_then(|v| v.as_array());
+            let entries = task_sequence_entries(value);
             for (index, entry) in entries.into_iter().flatten().enumerate() {
                 for (label, spec) in entry.as_object().into_iter().flatten() {
                     let child = p.for_task(index, label);
@@ -348,7 +366,7 @@ fn check_claims(
         }
         Some("subscription") => {
             if p.credential_injected_keys()
-                .any(|k| matches!(k, "kind" | "source" | "operation"))
+                .any(|k| matches!(k, "source" | "operation"))
             {
                 return Err(credential_error());
             }
@@ -539,6 +557,68 @@ mod tests {
         // A credential cannot pick the source to dodge the check.
         let p = ConfigProvenance::v1().credential_injected("source");
         assert_credential_rejected(check_credential_claims(&nats, &p), "source");
+    }
+
+    /// Review round 3, P2: a credential claim on `kind` rejects before `kind`
+    /// picks the policy branch, whatever value the credential filled in, at
+    /// the root and at every nested child, for every sequence shape.
+    #[test]
+    fn preflight_rejects_credential_claimed_kind_for_any_kind() {
+        let p = ConfigProvenance::v1().credential_injected("kind");
+        for raw in [
+            serde_json::json!({ "kind": "http", "url": "https://x" }),
+            serde_json::json!({ "kind": "postgres", "query": "select 1" }),
+            serde_json::json!({ "kind": "subscription", "source": "nats", "url": "nats://x" }),
+            serde_json::json!({ "kind": 7 }),
+            serde_json::json!({ "url": "https://x" }),
+        ] {
+            assert_credential_rejected(check_credential_claims(&raw, &p), "kind");
+        }
+        // Nested: a task_sequence child whose `kind` came from credential data.
+        let child_kind = || ConfigProvenance::v1().credential_injected("kind");
+        for field in ["tool_config", "tasks"] {
+            let raw = sequence(
+                field,
+                serde_json::json!([
+                    { "ok": { "kind": "python", "code": "x" } },
+                    { "fetch": { "kind": "http", "url": "https://x" } },
+                ]),
+            );
+            let p = ConfigProvenance::v1().task(1, "fetch", child_kind());
+            assert_credential_rejected(check_credential_claims(&raw, &p), "kind");
+            // The same pipeline without the claim passes.
+            check_credential_claims(&raw, &ConfigProvenance::v1()).unwrap();
+            // Two levels deep.
+            let raw = sequence(
+                field,
+                serde_json::json!([{ "outer": {
+                    "kind": "task_sequence",
+                    field: [{ "fetch": { "kind": "http", "url": "https://x" } }],
+                } }]),
+            );
+            let p = ConfigProvenance::v1().task(
+                0,
+                "outer",
+                ConfigProvenance::v1().task(0, "fetch", child_kind()),
+            );
+            assert_credential_rejected(check_credential_claims(&raw, &p), "kind");
+            let p = ConfigProvenance::v1().task(0, "outer", child_kind());
+            assert_credential_rejected(check_credential_claims(&raw, &p), "kind");
+        }
+        // The bare-array sequence shape (`ToolConfig.config` after `kind` is
+        // lifted) is walked too.
+        let bare = serde_json::json!([{ "fetch": { "kind": "http", "url": "https://x" } }]);
+        let p = ConfigProvenance::v1().task(0, "fetch", child_kind());
+        assert_credential_rejected(check_task_sequence_claims(&bare, &p), "kind");
+        let bare = serde_json::json!([{ "emit": {
+            "kind": "subscription", "source": "pubsub", "operation": "publish", "content": "x",
+        } }]);
+        let p = ConfigProvenance::v1().task(
+            0,
+            "emit",
+            ConfigProvenance::v1().credential_injected("content"),
+        );
+        assert_credential_rejected(check_task_sequence_claims(&bare, &p), "content");
     }
 
     #[test]

@@ -270,6 +270,10 @@ impl TaskSequenceTool {
         // out of it (`retry`, `auth`) or dispatched.  Fixed generic errors.
         if let Some(p) = provenance {
             crate::provenance::check_task_sequence_claims(&config.config, p)?;
+            // ... and the strict raw key / origin check of every entry that
+            // is literally a Pub/Sub publish (recursively), before any
+            // template in the pipeline is rendered.
+            super::subscription::precheck_sequence_publish_keys(&config.config, p)?;
         }
         let start = std::time::Instant::now();
 
@@ -413,6 +417,27 @@ impl TaskSequenceTool {
             // emits `input` (renamed from ToolSpec's `args` field);
             // fall back to `args` for robustness if `input` is
             // absent.
+            // Opt-in handshake (noetl/tools#141): when this entry is, or
+            // contains, a config that is or may become a Pub/Sub publish,
+            // no template failure below may echo template text; it becomes
+            // the fixed `PUBLISH_TEMPLATE_ERROR`.  The legacy path (and an
+            // entry that cannot be a publish) keeps today's errors.
+            let entry_kind = spec_obj.get("kind").and_then(|v| v.as_str());
+            let guarded = provenance.is_some()
+                && super::subscription::may_contain_publish(
+                    entry_kind,
+                    &super::subscription::sequence_entry_inner(&spec),
+                );
+            let redact = |r: Result<serde_json::Value, ToolError>| {
+                if guarded {
+                    r.map_err(|_| {
+                        ToolError::Template(super::subscription::PUBLISH_TEMPLATE_ERROR.into())
+                    })
+                } else {
+                    r
+                }
+            };
+
             let input_val = spec_obj.get("input").or_else(|| spec_obj.get("args"));
             if let Some(input_obj) = input_val.and_then(|v| v.as_object()) {
                 // Build the proxied context once (pre-injection
@@ -426,7 +451,7 @@ impl TaskSequenceTool {
                     task_ctx.template_metadata(),
                 );
                 for (key, val) in input_obj {
-                    let rendered = self.template_engine.render_value_with(val, &input_ctx)?;
+                    let rendered = redact(self.template_engine.render_value_with(val, &input_ctx))?;
                     task_ctx.variables.insert(key.clone(), rendered);
                 }
             }
@@ -441,9 +466,30 @@ impl TaskSequenceTool {
                 &task_ctx.variables,
                 task_ctx.template_metadata(),
             );
-            let mut rendered = self
-                .template_engine
-                .render_value_with(&raw_task_config.config, &task_ctx_value)?;
+            // Under the handshake a (possible) Pub/Sub publish sub-spec is
+            // validated on its raw keys before its values are rendered, and
+            // its credential-claimed inert keys are never rendered
+            // (`prepare_publish_config`, per `for_task(idx, label)`).
+            let prepared = match provenance {
+                Some(p) if guarded && raw_task_config.kind == "subscription" => {
+                    super::subscription::prepare_publish_config(
+                        &self.template_engine,
+                        &raw_task_config.config,
+                        false,
+                        &["retry"],
+                        &p.for_task(idx, &label),
+                        &task_ctx_value,
+                    )?
+                }
+                _ => None,
+            };
+            let mut rendered = match prepared {
+                Some(rendered) => rendered,
+                None => redact(
+                    self.template_engine
+                        .render_value_with(&raw_task_config.config, &task_ctx_value),
+                )?,
+            };
             let auth = raw_task_config.auth.or_else(|| take_auth(&mut rendered));
             let retry = take_retry(&label, &mut rendered)?;
             let task_config = ToolConfig {
@@ -2450,14 +2496,14 @@ mod provenance_tests {
         assert!(out.is_success(), "{out:?}");
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
 
-        // Opt in with the right per-entry claim: entry 0 passes, entry 1
-        // (`content`, unclaimed) fails before any request.
+        // Opt in with the right per-entry claim for entry 0: entry 1
+        // (`content`, unclaimed) fails the boundary's raw pre-check (review
+        // round 3, P1), so the pipeline is rejected before entry 0 runs.
         let p = ConfigProvenance::v1().task(
             0,
             "first",
             ConfigProvenance::v1().credential_injected("private_key"),
         );
-        // An unhandled sub-task failure surfaces as the sub-tool's `Err`.
         let err = tool
             .execute_with_provenance(&config, &ctx, &p)
             .await
@@ -2465,17 +2511,43 @@ mod provenance_tests {
             .to_string();
         assert!(err.contains("not a publish field"), "{err}");
         assert!(!err.contains("content") && !err.contains("lost"), "{err}");
-        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        // With a per-entry claim for both entries, both publishes go out.
+        let p = ConfigProvenance::v1()
+            .task(
+                0,
+                "first",
+                ConfigProvenance::v1().credential_injected("private_key"),
+            )
+            .task(
+                1,
+                "second",
+                ConfigProvenance::v1().worker_inserted("content"),
+            );
+        let out = tool
+            .execute_with_provenance(&config, &ctx, &p)
+            .await
+            .unwrap();
+        assert!(out.is_success(), "{out:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        let both = |p0: ConfigProvenance| {
+            p0.task(
+                1,
+                "second",
+                ConfigProvenance::v1().worker_inserted("content"),
+            )
+        };
 
         // A claim recorded under the wrong label (or the parent map) does
         // not exempt entry 0's `private_key`.
         for p in [
-            ConfigProvenance::v1().task(
+            both(ConfigProvenance::v1().task(
                 0,
                 "second",
                 ConfigProvenance::v1().credential_injected("private_key"),
-            ),
-            ConfigProvenance::v1().credential_injected("private_key"),
+            )),
+            both(ConfigProvenance::v1().credential_injected("private_key")),
         ] {
             let err = tool
                 .execute_with_provenance(&config, &ctx, &p)
@@ -2485,7 +2557,7 @@ mod provenance_tests {
             assert!(err.contains("not a publish field"), "{err}");
             assert!(!err.contains("private_key") && !err.contains("pk"), "{err}");
         }
-        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
     }
 
     fn publish_spec(endpoint: &str, extra: serde_json::Value) -> serde_json::Value {
@@ -2644,5 +2716,183 @@ mod provenance_tests {
             .unwrap();
         assert!(out.is_success(), "{out:?}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    // ---- Review round 3, P1: validate before rendering ----
+
+    const FILTER_SENTINEL: &str = "SENTINEL_SECRET_141";
+
+    fn bad_template() -> serde_json::Value {
+        json!(format!("{{{{ 1 | {FILTER_SENTINEL} }}}}"))
+    }
+
+    fn assert_fixed(e: ToolError, want: &str, keys: &[&str]) {
+        let msg = match &e {
+            ToolError::Configuration(m) | ToolError::Template(m) => m.clone(),
+            other => panic!("unexpected error kind: {other:?}"),
+        };
+        assert_eq!(msg, want, "{e:?}");
+        for text in [e.to_string(), format!("{e:?}")] {
+            assert!(!text.contains(FILTER_SENTINEL), "sentinel echoed: {text}");
+            for key in keys {
+                assert!(!text.contains(key), "{key}: key echoed: {text}");
+            }
+        }
+    }
+
+    /// `spec` as entry 0 of a pipeline, directly and nested one level deep,
+    /// with `leaf` as the entry's provenance in both.
+    fn direct_and_nested(
+        spec: serde_json::Value,
+        leaf: ConfigProvenance,
+    ) -> [(ToolConfig, ConfigProvenance); 2] {
+        [
+            (
+                pipeline(json!([{ "emit": spec.clone() }])),
+                ConfigProvenance::v1().task(0, "emit", leaf.clone()),
+            ),
+            (
+                pipeline(json!([{ "outer": {
+                    "kind": "task_sequence", "tool_config": [{ "emit": spec }],
+                } }])),
+                ConfigProvenance::v1().task(
+                    0,
+                    "outer",
+                    ConfigProvenance::v1().task(0, "emit", leaf),
+                ),
+            ),
+        ]
+    }
+
+    /// An unknown sub-spec key with an unrenderable value gets the fixed
+    /// unknown-key error before any rendering, directly and nested, for a
+    /// literal and a templated `source`; the legacy path is unchanged.
+    #[tokio::test]
+    async fn unknown_sub_spec_key_is_rejected_before_rendering() {
+        let server = server().await;
+        let ctx = ExecutionContext::default();
+        let tool = TaskSequenceTool::new();
+        for source in [json!("pubsub"), json!("{{ 'pubsub' }}")] {
+            let spec = publish_spec(
+                &server.uri(),
+                json!({ "content": bad_template(), "source": source }),
+            );
+            let templated = source.as_str() != Some("pubsub");
+            for (n, (config, p)) in direct_and_nested(spec.clone(), ConfigProvenance::v1())
+                .into_iter()
+                .enumerate()
+            {
+                let e = tool
+                    .execute_with_provenance(&config, &ctx, &p)
+                    .await
+                    .unwrap_err();
+                // A nested entry whose scope is templated can only be
+                // resolved by the inner sequence, after the outer one has
+                // rendered it, so it gets the (equally fixed) template error.
+                let want = if templated && n == 1 {
+                    super::super::subscription::PUBLISH_TEMPLATE_ERROR
+                } else {
+                    super::super::subscription::PUBLISH_UNKNOWN_KEY_ERROR
+                };
+                assert_fixed(e, want, &["content"]);
+            }
+            // Legacy path: unchanged (renders first; MiniJinja's own error).
+            let e = tool
+                .execute(&pipeline(json!([{ "emit": spec }])), &ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, ToolError::Template(_)), "{e:?}");
+            assert!(e.to_string().contains(FILTER_SENTINEL), "{e}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A claimed inert credential value is never rendered for a direct
+    /// publish sub-spec (it publishes); nested, the outer sequence renders
+    /// the inner one and any failure is the fixed template error.  Without
+    /// the claim it is the fixed unknown-key error.  The sentinel never
+    /// appears in an error or a request.
+    #[tokio::test]
+    async fn claimed_inert_credential_value_is_never_echoed() {
+        let server = server().await;
+        let ctx = ExecutionContext::default();
+        let tool = TaskSequenceTool::new();
+        let spec = publish_spec(&server.uri(), json!({ "private_key": bad_template() }));
+        let leaf = ConfigProvenance::v1().credential_injected("private_key");
+        let [(direct, pd), (nested, pn)] = direct_and_nested(spec.clone(), leaf);
+        let out = tool
+            .execute_with_provenance(&direct, &ctx, &pd)
+            .await
+            .unwrap();
+        assert!(out.is_success(), "{out:?}");
+        let e = tool
+            .execute_with_provenance(&nested, &ctx, &pn)
+            .await
+            .unwrap_err();
+        assert_fixed(
+            e,
+            super::super::subscription::PUBLISH_TEMPLATE_ERROR,
+            &["private_key"],
+        );
+        for (config, p) in direct_and_nested(spec, ConfigProvenance::v1()) {
+            let e = tool
+                .execute_with_provenance(&config, &ctx, &p)
+                .await
+                .unwrap_err();
+            assert_fixed(
+                e,
+                super::super::subscription::PUBLISH_UNKNOWN_KEY_ERROR,
+                &["private_key"],
+            );
+        }
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(!String::from_utf8_lossy(&reqs[0].body).contains(FILTER_SENTINEL));
+    }
+
+    /// Template failures in an allowed publish field, a claimed `input`, or
+    /// a templated `source` of a (possible) publish sub-spec are the fixed
+    /// template error, directly and nested; a non-publish entry keeps its
+    /// ordinary error.
+    #[tokio::test]
+    async fn publish_sub_spec_template_errors_are_redacted() {
+        let server = server().await;
+        let ctx = ExecutionContext::default();
+        let tool = TaskSequenceTool::new();
+        let cases = [
+            (json!({ "data": bad_template() }), ConfigProvenance::v1()),
+            (
+                json!({ "input": { "x": bad_template() } }),
+                ConfigProvenance::v1().worker_inserted("input"),
+            ),
+            (json!({ "source": bad_template() }), ConfigProvenance::v1()),
+            (
+                json!({ "source": "{{ src }}", "input": { "src": bad_template() } }),
+                ConfigProvenance::v1().worker_inserted("input"),
+            ),
+        ];
+        for (extra, leaf) in cases {
+            let spec = publish_spec(&server.uri(), extra);
+            for (config, p) in direct_and_nested(spec, leaf.clone()) {
+                let e = tool
+                    .execute_with_provenance(&config, &ctx, &p)
+                    .await
+                    .unwrap_err();
+                assert_fixed(e, super::super::subscription::PUBLISH_TEMPLATE_ERROR, &[]);
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        // Not a publish: today's error text, even under the handshake.
+        let nats = json!({ "kind": "subscription", "source": "nats", "operation": "poll",
+            "url": bad_template() });
+        let e = tool
+            .execute_with_provenance(
+                &pipeline(json!([{ "poll": nats }])),
+                &ctx,
+                &ConfigProvenance::v1(),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains(FILTER_SENTINEL), "{e}");
     }
 }

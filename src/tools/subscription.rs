@@ -256,13 +256,33 @@ impl SubscriptionTool {
         ctx: &ExecutionContext,
         provenance: Option<&ConfigProvenance>,
     ) -> Result<SubscriptionConfig, ToolError> {
-        if let Some(p) = provenance {
-            check_provenance_version(p)?;
-        }
         let template_ctx = ctx.to_template_context();
-        let rendered = self
-            .template_engine
-            .render_value(&config.config, &template_ctx)?;
+        let rendered = match provenance {
+            // Legacy path: byte-for-byte the v6.4.3 rendering.
+            None => self
+                .template_engine
+                .render_value(&config.config, &template_ctx)?,
+            // Handshake: a (possible) Pub/Sub publish is checked strictly on
+            // its raw keys *before* anything is rendered, and its rendering
+            // never echoes template text (`prepare_publish_config`).
+            Some(p) => {
+                check_provenance_version(p)?;
+                let tctx = TemplateEngine::build_context(&template_ctx);
+                match prepare_publish_config(
+                    &self.template_engine,
+                    &config.config,
+                    config.auth.is_some(),
+                    &[],
+                    p,
+                    &tctx,
+                )? {
+                    Some(rendered) => rendered,
+                    None => self
+                        .template_engine
+                        .render_value_with(&config.config, &tctx)?,
+                }
+            }
+        };
         check_publish_keys(&rendered)?;
         if let Some(p) = provenance {
             check_publish_provenance(&rendered, config.auth.is_some(), p)?;
@@ -585,7 +605,7 @@ const PUBLISH_ALLOWED_KEYS: &[&str] = &[
 
 /// Fixed error for an unclaimed key outside [`PUBLISH_ALLOWED_KEYS`].  Never
 /// echoes the offending key or its value.
-const PUBLISH_UNKNOWN_KEY_ERROR: &str =
+pub(crate) const PUBLISH_UNKNOWN_KEY_ERROR: &str =
     "subscription[pubsub] publish: the config has a top-level key that is not a publish \
      field (the key is not echoed); publish fields are source, operation, auth, timeout_ms, \
      project, endpoint, topic, data, data_encoding, attributes, ordering_key, messages and \
@@ -673,6 +693,220 @@ fn check_publish_provenance(
             && !p.is_worker_inserted(key)
         {
             return Err(ToolError::Configuration(PUBLISH_UNKNOWN_KEY_ERROR.into()));
+        }
+    }
+    Ok(())
+}
+
+/// Fixed error for any template failure on the opted-in Pub/Sub publish
+/// path.  MiniJinja's message can quote the template source (an unknown
+/// filter name, an expression), so under the handshake it is never passed
+/// through.
+pub(crate) const PUBLISH_TEMPLATE_ERROR: &str =
+    "subscription[pubsub] publish: a config value failed to render (the template and the \
+     error detail are not echoed under the provenance handshake)";
+
+/// Whether a **raw** (unrendered) subscription config is a Pub/Sub publish,
+/// judged from its literal `source` / `operation` alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RawPublishScope {
+    /// Both are the literals `pubsub` / `publish`.
+    Publish,
+    /// Missing (`operation` defaults to `poll`; `source` is required), not
+    /// a string, or a literal other than `pubsub` / `publish`.
+    Other,
+    /// At least one is a template and neither is a literal other value: it
+    /// may become a publish once rendered.
+    Undecided,
+}
+
+pub(crate) fn raw_publish_scope(raw: &serde_json::Value) -> RawPublishScope {
+    let Some(map) = raw.as_object() else {
+        return RawPublishScope::Other;
+    };
+    let mut undecided = false;
+    for (key, want) in [("source", "pubsub"), ("operation", "publish")] {
+        match map.get(key).and_then(|v| v.as_str()) {
+            Some(s) if TemplateEngine::is_template(s) => undecided = true,
+            Some(s) if s == want => {}
+            _ => return RawPublishScope::Other,
+        }
+    }
+    if undecided {
+        RawPublishScope::Undecided
+    } else {
+        RawPublishScope::Publish
+    }
+}
+
+fn redacted_template_error(_: ToolError) -> ToolError {
+    ToolError::Template(PUBLISH_TEMPLATE_ERROR.into())
+}
+
+/// The strict key / origin check on a raw publish map whose scope is known
+/// to be Pub/Sub publish: the same checks the rendered map gets
+/// ([`check_publish_keys`], then [`check_publish_provenance`]), on the raw
+/// keys (rendering never changes keys).  `lifted` names keys the caller
+/// lifts out of the map before the sub-tool sees it (a `task_sequence`
+/// sub-spec's `retry`), which the rendered-map check never sees either.
+fn check_raw_publish_keys(
+    map: &serde_json::Map<String, serde_json::Value>,
+    typed_auth: bool,
+    lifted: &[&str],
+    p: &ConfigProvenance,
+) -> Result<(), ToolError> {
+    let mut probe = map.clone();
+    for key in lifted {
+        probe.remove(*key);
+    }
+    probe.insert("source".into(), "pubsub".into());
+    probe.insert("operation".into(), "publish".into());
+    let probe = serde_json::Value::Object(probe);
+    check_publish_keys(&probe)?;
+    check_publish_provenance(&probe, typed_auth, p)
+}
+
+/// Opt-in handshake only: validate, then render, a raw config that is or
+/// may become a Pub/Sub publish.
+///
+/// * Credential claims for `kind` / `source` / `operation` reject first.
+/// * Scope: [`RawPublishScope::Other`] returns `Ok(None)` (the caller
+///   renders as usual).  `Undecided` renders only `source` / `operation`
+///   (a failure is the fixed [`PUBLISH_TEMPLATE_ERROR`]) and returns
+///   `Ok(None)` unless they render to `pubsub` / `publish`.
+/// * For a publish, the strict key / origin check runs on the raw keys
+///   **before** any other value is rendered, so an unknown or disallowed
+///   key is rejected by its fixed error and its value is never rendered.
+/// * Then every value is rendered except credential-claimed keys: those are
+///   inert credential material that publish never reads, so they are kept
+///   verbatim and never evaluated as templates.  Any rendering failure is
+///   the fixed [`PUBLISH_TEMPLATE_ERROR`] (no template text, no detail).
+///
+/// The rendered map is still checked again by the caller.
+pub(crate) fn prepare_publish_config(
+    engine: &TemplateEngine,
+    raw: &serde_json::Value,
+    typed_auth: bool,
+    lifted: &[&str],
+    p: &ConfigProvenance,
+    tctx: &minijinja::Value,
+) -> Result<Option<serde_json::Value>, ToolError> {
+    check_provenance_version(p)?;
+    if p.credential_injected_keys()
+        .any(|k| matches!(k, "kind" | "source" | "operation"))
+    {
+        return Err(ToolError::Configuration(
+            PUBLISH_CREDENTIAL_FIELD_ERROR.into(),
+        ));
+    }
+    let Some(map) = raw.as_object() else {
+        return Ok(None);
+    };
+    match raw_publish_scope(raw) {
+        RawPublishScope::Other => return Ok(None),
+        RawPublishScope::Publish => {}
+        RawPublishScope::Undecided => {
+            for (key, want) in [("source", "pubsub"), ("operation", "publish")] {
+                let Some(v) = map.get(key) else {
+                    return Ok(None);
+                };
+                let r = engine
+                    .render_value_with(v, tctx)
+                    .map_err(redacted_template_error)?;
+                if r.as_str() != Some(want) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    check_raw_publish_keys(map, typed_auth, lifted, p)?;
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        let r = if p.is_credential_injected(k) {
+            v.clone()
+        } else {
+            engine
+                .render_value_with(v, tctx)
+                .map_err(redacted_template_error)?
+        };
+        out.insert(k.clone(), r);
+    }
+    Ok(Some(serde_json::Value::Object(out)))
+}
+
+/// Opt-in handshake, `task_sequence` boundary: the strict raw key / origin
+/// check for every pipeline entry that is literally a Pub/Sub publish,
+/// recursing into nested `task_sequence` specs, each against
+/// [`ConfigProvenance::for_task`]`(index, label)`, before anything in the
+/// pipeline is rendered.  (Entries whose `source` / `operation` are
+/// templated are checked by [`prepare_publish_config`] at dispatch, before
+/// their remaining values are rendered.)
+pub(crate) fn precheck_sequence_publish_keys(
+    config: &serde_json::Value,
+    p: &ConfigProvenance,
+) -> Result<(), ToolError> {
+    for_each_sequence_entry(config, p, &mut |kind, inner, child| match kind {
+        Some("subscription") if raw_publish_scope(inner) == RawPublishScope::Publish => {
+            check_raw_publish_keys(
+                inner.as_object().expect("publish scope"),
+                false,
+                &["retry"],
+                child,
+            )
+        }
+        Some("task_sequence") => precheck_sequence_publish_keys(inner, child),
+        _ => Ok(()),
+    })
+}
+
+/// Whether a pipeline entry (`kind` plus its config with `kind` / `set` /
+/// `spec` removed) is, or contains at any depth, a subscription config that
+/// is or may become a Pub/Sub publish.
+pub(crate) fn may_contain_publish(kind: Option<&str>, inner: &serde_json::Value) -> bool {
+    match kind {
+        Some("subscription") => raw_publish_scope(inner) != RawPublishScope::Other,
+        Some("task_sequence") => {
+            let mut found = false;
+            let _ = for_each_sequence_entry(inner, &ConfigProvenance::v1(), &mut |k, i, _| {
+                found |= may_contain_publish(k, i);
+                Ok(())
+            });
+            found
+        }
+        _ => false,
+    }
+}
+
+/// The map a `task_sequence` hands its sub-tool for entry `spec`, before
+/// rendering: `spec` without `kind`, `set` and `spec`
+/// (`TaskSequenceTool::build_task_config`).
+pub(crate) fn sequence_entry_inner(spec: &serde_json::Value) -> serde_json::Value {
+    match spec.as_object() {
+        Some(m) => {
+            let mut inner = m.clone();
+            inner.remove("kind");
+            inner.remove("set");
+            inner.remove("spec");
+            serde_json::Value::Object(inner)
+        }
+        None => spec.clone(),
+    }
+}
+
+/// Visitor over `(kind, inner config, entry provenance)` of each pipeline entry.
+type SequenceEntryVisitor<'a> =
+    dyn FnMut(Option<&str>, &serde_json::Value, &ConfigProvenance) -> Result<(), ToolError> + 'a;
+
+fn for_each_sequence_entry(
+    config: &serde_json::Value,
+    p: &ConfigProvenance,
+    f: &mut SequenceEntryVisitor<'_>,
+) -> Result<(), ToolError> {
+    let entries = crate::provenance::task_sequence_entries(config);
+    for (index, entry) in entries.into_iter().flatten().enumerate() {
+        for (label, spec) in entry.as_object().into_iter().flatten() {
+            let kind = spec.get("kind").and_then(|v| v.as_str());
+            f(kind, &sequence_entry_inner(spec), &p.for_task(index, label))?;
         }
     }
     Ok(())
@@ -4234,5 +4468,155 @@ mod provenance_tests {
             )
             .await;
         assert_generic(e, Some("content"));
+    }
+
+    // ---- Review round 3, P1: validate before rendering ----
+
+    const FILTER_SENTINEL: &str = "SENTINEL_SECRET_141";
+
+    fn bad_template() -> serde_json::Value {
+        json!(format!("{{{{ 1 | {FILTER_SENTINEL} }}}}"))
+    }
+
+    /// `e` is exactly `want`, and its `Display` / `Debug` forms carry neither
+    /// the filter sentinel nor any key in `keys`.
+    fn assert_fixed(e: ToolError, want: &str, keys: &[&str]) {
+        let msg = match &e {
+            ToolError::Configuration(m) | ToolError::Template(m) => m.clone(),
+            other => panic!("unexpected error kind: {other:?}"),
+        };
+        assert_eq!(msg, want, "{e:?}");
+        for text in [e.to_string(), format!("{e:?}")] {
+            assert!(!text.contains(FILTER_SENTINEL), "sentinel echoed: {text}");
+            for key in keys {
+                assert!(!text.contains(key), "{key}: key echoed: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_scope_follows_literal_source_and_operation() {
+        use RawPublishScope::*;
+        let scope = |v: serde_json::Value| raw_publish_scope(&v);
+        assert_eq!(
+            scope(json!({"source": "pubsub", "operation": "publish"})),
+            Publish
+        );
+        assert_eq!(scope(json!({"source": "pubsub"})), Other); // defaults to poll
+        assert_eq!(scope(json!({"operation": "publish"})), Other);
+        assert_eq!(
+            scope(json!({"source": "nats", "operation": "{{ op }}"})),
+            Other
+        );
+        assert_eq!(scope(json!({"source": "pubsub", "operation": 1})), Other);
+        assert_eq!(
+            scope(json!({"source": "{{ s }}", "operation": "publish"})),
+            Undecided
+        );
+        assert_eq!(
+            scope(json!({"source": "pubsub", "operation": "{% if x %}publish{% endif %}"})),
+            Undecided
+        );
+        assert_eq!(scope(json!([])), Other);
+    }
+
+    /// An unknown key whose value would fail to render is rejected by the
+    /// fixed unknown-key error before rendering, directly and when
+    /// `source` / `operation` are templated; the legacy path still renders
+    /// first and keeps today's (echoing) template error.
+    #[tokio::test]
+    async fn opt_in_unknown_key_is_rejected_before_rendering() {
+        let server = publish_server().await;
+        let p = ConfigProvenance::v1();
+        let mut v = publish(&server.uri());
+        v["content"] = bad_template();
+        let e = run(v.clone(), Some(&p)).await.unwrap_err();
+        assert_fixed(e, PUBLISH_UNKNOWN_KEY_ERROR, &["content"]);
+        // Templated scope fields that render to pubsub / publish.
+        let mut t = v.clone();
+        t["source"] = json!("{{ 'pub' ~ 'sub' }}");
+        t["operation"] = json!("{{ 'publish' }}");
+        let e = run(t, Some(&p)).await.unwrap_err();
+        assert_fixed(e, PUBLISH_UNKNOWN_KEY_ERROR, &["content"]);
+        // The legacy denylist keeps its precedence on the raw map.
+        let mut d = v.clone();
+        d["payload"] = bad_template();
+        let e = run(d, Some(&p)).await.unwrap_err();
+        assert!(
+            e.to_string().contains("'payload', 'body' and 'headers'"),
+            "{e}"
+        );
+        assert!(!e.to_string().contains(FILTER_SENTINEL), "{e}");
+        // Legacy path: unchanged v6.4.3 behavior (renders first; the
+        // template error is MiniJinja's own).
+        let e = run(v, None).await.unwrap_err();
+        assert!(matches!(e, ToolError::Template(_)), "{e:?}");
+        assert!(e.to_string().contains(FILTER_SENTINEL), "{e}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A credential-claimed inert key is tolerated and never rendered, so a
+    /// template-looking credential value can neither fail nor leak; an
+    /// unclaimed copy of the same key is rejected before rendering.
+    #[tokio::test]
+    async fn opt_in_claimed_inert_credential_value_is_not_rendered() {
+        let server = publish_server().await;
+        let mut v = publish(&server.uri());
+        v["private_key"] = bad_template();
+        v["token"] = json!("{{ secret_token }}");
+        let p = ConfigProvenance::v1()
+            .credential_injected("private_key")
+            .credential_injected("token");
+        let out = run(v.clone(), Some(&p)).await.unwrap();
+        assert!(out.is_success(), "{out:?}");
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body = String::from_utf8_lossy(&reqs[0].body).to_string();
+        assert!(
+            !body.contains(FILTER_SENTINEL) && !body.contains("secret_token"),
+            "{body}"
+        );
+        // Unclaimed: the fixed unknown-key error, nothing rendered.
+        let e = run(v, Some(&ConfigProvenance::v1())).await.unwrap_err();
+        assert_fixed(e, PUBLISH_UNKNOWN_KEY_ERROR, &["private_key"]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Any template failure on the opted-in publish path — an author publish
+    /// field, a worker-inserted key, or a templated `source` / `operation`
+    /// — is the fixed template error.
+    #[tokio::test]
+    async fn opt_in_publish_template_errors_are_redacted() {
+        let server = publish_server().await;
+        let p = ConfigProvenance::v1();
+        let mut v = publish(&server.uri());
+        v["data"] = bad_template();
+        let e = run(v, Some(&p)).await.unwrap_err();
+        assert_fixed(e, PUBLISH_TEMPLATE_ERROR, &[]);
+        let mut v = publish(&server.uri());
+        v["args"] = json!({ "x": bad_template() });
+        let e = run(v, Some(&ConfigProvenance::v1().worker_inserted("args")))
+            .await
+            .unwrap_err();
+        assert_fixed(e, PUBLISH_TEMPLATE_ERROR, &["args"]);
+        for key in ["source", "operation"] {
+            let mut v = publish(&server.uri());
+            v[key] = bad_template();
+            let e = run(v, Some(&p)).await.unwrap_err();
+            assert_fixed(e, PUBLISH_TEMPLATE_ERROR, &[]);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A templated `source` that renders to something other than `pubsub`
+    /// is out of scope: no strict check, ordinary rendering.
+    #[tokio::test]
+    async fn opt_in_templated_non_pubsub_source_is_not_publish_checked() {
+        let v = json!({
+            "source": "{{ 'nats' }}", "operation": "publish", "url": "nats://127.0.0.1:1",
+            "content": "x",
+        });
+        let e = run(v, Some(&ConfigProvenance::v1())).await.unwrap_err();
+        assert!(!e.to_string().contains("not a publish field"), "{e}");
     }
 }
