@@ -387,9 +387,11 @@ publish is checked on its **raw** keys before any of its values is rendered
   operation or shape (a publish field, a worker-inserted key, a templated
   `source` / `operation`, a non-publish config, a template-valued whole
   config, a nested entry's templated `kind` or `tool_config` / `tasks`, an
-  `input`, a `set:` or policy-rule `set:` expression), is the one fixed
-  `ToolError::Template` error `a config value failed to render (the template
-  and the error detail are not echoed under the provenance handshake)`. It
+  `input`, a `set:` or policy-rule `set:` expression, or a dispatched
+  sub-tool's own second render of a value the sequence already rendered), is
+  the one fixed `ToolError::Template` error `a config value failed to render
+  (the template and the error detail are not echoed under the provenance
+  handshake)`. It
   never includes a key, the template text or the template engine's message.
   This covers shapes that become a Pub/Sub publish only once rendered.
 - The rendered map is checked again by the same rules.
@@ -397,10 +399,15 @@ publish is checked on its **raw** keys before any of its values is rendered
   that is literally a publish, recursively through nested sequences and per
   `for_task(index, label)`, before anything in the pipeline is rendered or
   dispatched (so one bad entry rejects the pipeline before an earlier entry
-  runs). An entry with a templated `source` / `operation` (or one that only
-  becomes a publish once an outer sequence renders its `kind` or pipeline)
-  is checked when it is reached, after its `input` is resolved and before
-  its other values are rendered.
+  runs). An entry with a templated `source` / `operation` is checked when
+  it is reached, after its `input` is resolved and before its other values
+  are rendered. An entry that only becomes a publish once an outer sequence
+  renders its `kind` or pipeline container is different: the outer sequence
+  renders that inner tree as a whole (ordinary descendant values included),
+  and the strict check runs at the inner boundary, after that outer render,
+  when the inner sequence is dispatched. Such dynamically shaped entries are
+  protected by the fixed redaction of every render failure, not by
+  validation before rendering.
 - Nested sequences: an outer sequence renders an inner sequence's whole
   config before the inner one runs. Under the handshake it keeps every key
   that a descendant entry's provenance (matched by `for_task(index, label)`

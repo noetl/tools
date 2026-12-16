@@ -614,6 +614,21 @@ impl TaskSequenceTool {
                             &p.for_task(idx, &label),
                         )
                         .await
+                        // Review round 5, P2: most sub-tools render their
+                        // (already sequence-rendered) config a second time, so
+                        // a value that survives this sequence's render can
+                        // still fail in the sub-tool and carry MiniJinja's
+                        // detail (template text included). Under the
+                        // handshake that error is redacted to the fixed
+                        // `PUBLISH_TEMPLATE_ERROR` before it is stored in the
+                        // ToolResult or returned; the category stays
+                        // `ToolError::Template`. Other errors are unchanged.
+                        .map_err(|e| match e {
+                            e @ crate::error::ToolError::Template(_) => {
+                                super::subscription::redacted_template_error(e)
+                            }
+                            other => other,
+                        })
                 }
             };
             let task_result = match dispatched {
@@ -3106,5 +3121,37 @@ mod provenance_tests {
             let e = tool.execute(&config, &ctx).await.unwrap_err();
             assert!(e.to_string().contains(FILTER_SENTINEL), "{e}");
         }
+    }
+
+    /// Review round 5, P2: a value that survives the sequence's own render
+    /// (`{% raw %}` keeps it literal) but fails in the dispatched sub-tool's
+    /// second render is redacted under the handshake, directly and nested,
+    /// keeping the `Template` category; the legacy path still returns
+    /// MiniJinja's detail.
+    #[tokio::test]
+    async fn sub_tool_second_render_error_is_redacted_under_handshake() {
+        let ctx = ExecutionContext::default();
+        let tool = TaskSequenceTool::new();
+        let raw = format!("{{% raw %}}{{{{ 1 | {FILTER_SENTINEL} }}}}{{% endraw %}}");
+        let entry = json!({ "kind": "noop", "message": raw });
+        let direct = pipeline(json!([{ "e": entry.clone() }]));
+        let nested = pipeline(json!([{ "outer": {
+            "kind": "task_sequence", "tool_config": [{ "e": entry }],
+        } }]));
+        let p = ConfigProvenance::v1();
+        let p_nested = ConfigProvenance::v1().task(0, "outer", ConfigProvenance::v1());
+        for (config, prov) in [(&direct, &p), (&nested, &p_nested)] {
+            let e = tool
+                .execute_with_provenance(config, &ctx, prov)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, ToolError::Template(_)), "{e:?}");
+            assert_fixed(e, super::super::subscription::PUBLISH_TEMPLATE_ERROR, &[]);
+        }
+        // Legacy: the sequence renders `{% raw %}` away, NoopTool's second
+        // render fails, and MiniJinja's detail (with the sentinel) surfaces.
+        let e = tool.execute(&direct, &ctx).await.unwrap_err();
+        assert!(matches!(e, ToolError::Template(_)), "{e:?}");
+        assert!(e.to_string().contains(FILTER_SENTINEL), "{e}");
     }
 }
