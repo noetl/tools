@@ -834,14 +834,21 @@ again (a direct delayed nack is not cancelled by a later
 `modifyAckDeadline 0`).  Before releasing the buffer, the shutdown closes
 that registration and waits (within `within`) for the direct settles
 already registered, so a failed direct ack restores its message in time
-to be released with the rest.  A buffered message whose direct settle is
-still pending at the release (registered after it closed, or unresolved
-when `within` ran out) is left to that settle and counted in
-`left_to_direct_settles`: its lease is kept past teardown, and if the
-settle ends as a failed ack the message is released
-(`modifyAckDeadline 0`) from the direct path in the background, bounded
-by `settle_timeout` — it is never left hidden under its current lease
-(a failed release is counted in `releases_unconfirmed` in the stats).
+to be released with the rest.  A buffered message whose settle is still
+pending at the release is left to that settle and counted in
+`left_to_direct_settles`: a direct settle registered after registration
+closed or unresolved when `within` ran out, or an ack / nack the driver
+accepted and was still sending at the deadline.  The latter is handed
+back to its caller together with its pending registration, and the
+caller re-sends it directly.  Only messages with such an explicit, live
+owner are handed off.  Each keeps its lease past teardown until its
+settle resolves: a confirmed ack settles it; a failed ack, or a caller
+cancelled at any point (including a future dropped on a thread outside
+the runtime), releases it (`modifyAckDeadline 0`) in the background on
+the source's runtime.  The release is a bounded attempt
+(`settle_timeout`), not a guarantee: if it fails, or cannot run because
+the runtime has shut down, it is counted in `releases_unconfirmed` in the
+stats and the message redelivers when its current lease ends.
 
 Concurrent and repeated calls are safe, including cancelled ones.  The
 first call atomically chooses the mode and the deadline and hands them to

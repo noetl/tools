@@ -1573,11 +1573,19 @@ async fn poll_never_hands_out_a_lapsed_or_max_lease_message_at_the_boundary() {
     let (cfg, _) = cfg.validated();
     let shared = Arc::new(Shared::new(cfg.lease_params()));
     let (tx, _cmds) = tokio::sync::mpsc::channel(driver::SETTLE_QUEUE_MAX);
+    let transport = Arc::new(FakeT(Fake::new()));
+    let release = releaser(
+        &shared,
+        &transport,
+        cfg.settle_timeout,
+        tokio::runtime::Handle::current(),
+    );
     let h = PersistentHandle {
-        transport: Arc::new(FakeT(Fake::new())),
+        transport,
         shared: shared.clone(),
         cmd: tx,
         settle_timeout: cfg.settle_timeout,
+        release,
     };
     let t0 = Instant::now();
     {
@@ -1909,12 +1917,19 @@ fn start_shared(
     let (tx, rx) = tokio::sync::mpsc::channel(driver::SETTLE_QUEUE_MAX);
     let t = Arc::new(FakeT(fake.clone()));
     let settle_timeout = cfg.settle_timeout;
+    let release = releaser(
+        &shared,
+        &t,
+        settle_timeout,
+        tokio::runtime::Handle::current(),
+    );
     tokio::spawn(Driver::new(t.clone(), shared.clone(), cfg, rx).run());
     let h = Arc::new(PersistentHandle {
         transport: t,
         shared: shared.clone(),
         cmd: tx,
         settle_timeout,
+        release,
     });
     (h, shared)
 }
@@ -3842,5 +3857,186 @@ async fn handed_off_direct_ack_that_succeeds_is_not_released() {
     let core = shared.core();
     assert!(core.handoff.is_empty());
     assert!(core.leases.is_empty());
+    assert_eq!(core.leases.inflight_len(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Codex review round 9 regressions (noetl/tools#143)
+// ---------------------------------------------------------------------------
+
+/// A `NackBuffered` shutdown (3 s) while the driver holds an ack of the
+/// buffered `b` (accepted before the channel closed) whose request stalls
+/// for 5 s: still pending at the deadline.  `a` and `c` stay buffered.
+/// Returns the handle, its shared state, the ack caller and the shutdown.
+async fn driver_ack_of_buffered_pending_at_the_deadline(
+    fake: &Arc<Fake>,
+) -> (
+    Arc<PersistentHandle<FakeT>>,
+    Arc<Shared>,
+    tokio::task::JoinHandle<Result<AckReport, ToolError>>,
+    tokio::task::JoinHandle<ShutdownReport>,
+) {
+    fake.script(0, Ok(msgs(&["a", "b", "c"])));
+    let (h, shared) = start_shared(fake, PersistentConfig::default());
+    settle_for(1).await;
+    *fake.ack_delay.lock().unwrap() = s(5);
+    let ack = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["b"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    {
+        let core = shared.core();
+        assert!(core.leases.is_settling("b"), "accepted by the driver");
+        assert!(!core.direct_owner("b"), "owned by the driver, not a guard");
+    }
+    assert!(!h.cmd.is_closed());
+    let stop = {
+        let h = h.clone();
+        tokio::spawn(async move { h.shutdown(ShutdownMode::NackBuffered, s(3)).await })
+    };
+    (h, shared, ack, stop)
+}
+
+/// After a hand-off resolved: nothing is left in the local maps.
+fn assert_handoff_cleaned(shared: &Shared) {
+    let core = shared.core();
+    assert!(core.handoff.is_empty(), "hand-off ended");
+    assert!(core.direct_owned.is_empty(), "no guard left");
+    assert!(core.leases.is_empty(), "no lease retained");
+    assert_eq!(core.leases.inflight_len(), 0, "every ticket ended");
+}
+
+/// The shutdown's report and state for `b` once it was handed off.
+fn assert_driver_ack_handed_off(r: &ShutdownReport, fake: &Fake, shared: &Shared) {
+    assert!(r.timed_out, "{r:?}");
+    assert_eq!(r.left_to_direct_settles, 1, "`b` reported: {r:?}");
+    // `a` and `c`: their release is cut by the deadline the ack used up.
+    assert_eq!(r.nacked_buffered + r.nack_errors, 2, "{r:?}");
+    assert_eq!(zero_modacks(fake, "b"), 0, "not released under its ack");
+    let core = shared.core();
+    assert!(core.finished);
+}
+
+/// Codex review round 9 P2-1: a buffered ack accepted by the driver and
+/// still pending at the shutdown deadline is handed back to its caller
+/// with its registration (`Reply::Fallback` + `Tracked`): when the direct
+/// re-send succeeds, the message is settled — never nacked — and its
+/// retained lease and hand-off entry are cleaned up.
+#[tokio::test(start_paused = true)]
+async fn driver_owned_ack_pending_at_the_deadline_that_succeeds_is_cleaned_up() {
+    let fake = Fake::with_idle(ms(50));
+    let (_h, shared, ack, stop) = driver_ack_of_buffered_pending_at_the_deadline(&fake).await;
+    let r = stop.await.unwrap();
+    assert_driver_ack_handed_off(&r, &fake, &shared);
+    {
+        let core = shared.core();
+        assert!(core.handoff.contains("b"));
+        assert!(core.direct_owner("b"), "transferred to its caller's guard");
+        assert!(core.leases.is_settling("b"));
+    }
+    ack.await.unwrap().unwrap();
+    settle_for(100).await;
+    assert_eq!(zero_modacks(&fake, "b"), 0, "acked, never nacked");
+    assert_eq!(fake.acks().len(), 2, "abandoned, then re-sent directly");
+    assert_handoff_cleaned(&shared);
+    assert_eq!(shared.core().stats.releases_unconfirmed, 0);
+}
+
+/// Codex review round 9 P2-1: as above, but the direct re-send fails: the
+/// message is released (`modifyAckDeadline 0`) instead of staying hidden
+/// under its lease, and the local state is cleaned up.
+#[tokio::test(start_paused = true)]
+async fn driver_owned_ack_pending_at_the_deadline_that_fails_is_released() {
+    let fake = Fake::with_idle(ms(50));
+    // The driver's (abandoned) request never reaches its result.
+    fake.ack_results
+        .lock()
+        .unwrap()
+        .push_back(Err(unavailable()));
+    let (_h, shared, ack, stop) = driver_ack_of_buffered_pending_at_the_deadline(&fake).await;
+    let r = stop.await.unwrap();
+    assert_driver_ack_handed_off(&r, &fake, &shared);
+    assert!(ack.await.unwrap().is_err());
+    settle_for(100).await;
+    assert_eq!(zero_modacks(&fake, "b"), 1, "released after the failed ack");
+    assert_handoff_cleaned(&shared);
+    assert_eq!(shared.core().stats.releases_unconfirmed, 0);
+}
+
+/// Codex review round 9 P2-1: the caller of such an ack is cancelled —
+/// during its direct re-send (after the report), or before the teardown
+/// (its reply can no longer be delivered).  Either way the guard resolves
+/// the ack as failed and releases the message; nothing is left behind.
+#[tokio::test(start_paused = true)]
+async fn driver_owned_ack_pending_at_the_deadline_whose_caller_is_cancelled_is_released() {
+    // Cancelled during the direct re-send.
+    let fake = Fake::with_idle(ms(50));
+    let (_h, shared, ack, stop) = driver_ack_of_buffered_pending_at_the_deadline(&fake).await;
+    let r = stop.await.unwrap();
+    assert_driver_ack_handed_off(&r, &fake, &shared);
+    settle_for(10).await;
+    assert_eq!(fake.acks().len(), 2, "the re-send is in flight");
+    ack.abort();
+    let _ = ack.await;
+    settle_for(100).await;
+    assert_eq!(zero_modacks(&fake, "b"), 1, "released after cancellation");
+    assert_handoff_cleaned(&shared);
+    assert_eq!(shared.core().stats.releases_unconfirmed, 0);
+
+    // Cancelled before the teardown hands it back.
+    let fake = Fake::with_idle(ms(50));
+    let (_h, shared, ack, stop) = driver_ack_of_buffered_pending_at_the_deadline(&fake).await;
+    settle_for(1000).await;
+    ack.abort();
+    let _ = ack.await;
+    let r = stop.await.unwrap();
+    assert!(r.timed_out, "{r:?}");
+    assert_eq!(r.left_to_direct_settles, 1, "{r:?}");
+    settle_for(100).await;
+    assert_eq!(zero_modacks(&fake, "b"), 1, "released by the dropped guard");
+    assert_eq!(fake.acks().len(), 1, "never re-sent");
+    assert_handoff_cleaned(&shared);
+    assert_eq!(shared.core().stats.releases_unconfirmed, 0);
+}
+
+/// Codex review round 9 P3-1: a handed-off direct ack whose future is
+/// dropped after the release snapshot on a thread outside any runtime
+/// (while the source's runtime is still live) still releases the message:
+/// the release is spawned on the stored runtime handle, not counted as
+/// unconfirmed.
+#[tokio::test(start_paused = true)]
+async fn handed_off_direct_ack_dropped_outside_the_runtime_is_released() {
+    let fake = Fake::with_idle(ms(50));
+    let (h, shared, slow_ack, stop) = shutdown_flushing_with_buffered(&fake, s(3)).await;
+    *fake.ack_delay.lock().unwrap() = s(5);
+    let mut direct: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AckReport, ToolError>> + Send>,
+    > = Box::pin({
+        let h = h.clone();
+        async move { h.ack(&ids(&["b"]), AckDisposition::Ack).await }
+    });
+    tokio::select! {
+        _ = &mut direct => panic!("the direct ack is still pending"),
+        () = settle_for(10) => {}
+    }
+    assert!(shared.core().direct_owner("b"));
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert_eq!(r.left_to_direct_settles, 1, "{r:?}");
+    assert!(shared.core().handoff.contains("b"));
+    // Post-snapshot cancellation, outside an entered runtime.
+    std::thread::spawn(move || drop(direct)).join().unwrap();
+    settle_for(100).await;
+    assert_eq!(
+        zero_modacks(&fake, "b"),
+        1,
+        "released on the source runtime"
+    );
+    let core = shared.core();
+    assert_eq!(core.stats.releases_unconfirmed, 0, "{:?}", core.stats);
+    assert!(core.handoff.is_empty());
+    assert!(core.direct_owned.is_empty());
+    assert!(!core.leases.contains("b"));
     assert_eq!(core.leases.inflight_len(), 0);
 }

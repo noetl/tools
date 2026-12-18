@@ -27,7 +27,7 @@
 
 #![cfg_attr(not(feature = "pubsub"), allow(dead_code))]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -480,14 +480,19 @@ pub struct ShutdownReport {
     /// Outstanding messages left to their current lease (not settled, not
     /// nacked; they redeliver when it ends).
     pub unsettled_released: u64,
-    /// Buffered messages not released by the shutdown because a direct
-    /// `ack()` of them (made once the settle channel was closed) was
-    /// still pending at the buffer release: started after the release
-    /// phase began, or still unresolved when `within` ran out.  Each is
-    /// left to that settle; if it ends failed with an ack among the failed
-    /// settles, the message is released (`modifyAckDeadline 0`) from the
-    /// direct path in the background, bounded by `settle_timeout`
-    /// (failures counted in [`PersistentStats::releases_unconfirmed`]).
+    /// Buffered messages not released by the shutdown because an `ack()`
+    /// / nack of them was still pending at the buffer release: a direct
+    /// one (made once the settle channel was closed) started after the
+    /// release phase began or unresolved when `within` ran out, or one the
+    /// driver had accepted and was still sending at that point (handed
+    /// back to its caller, which re-sends it directly).  Each is left to
+    /// that settle; if it ends failed with an ack among the failed settles
+    /// (or its caller is cancelled), the message is released
+    /// (`modifyAckDeadline 0`) in the background on the source's runtime —
+    /// a bounded attempt (`settle_timeout`).  Should that attempt fail or
+    /// not run (the runtime is gone), it is counted in
+    /// [`PersistentStats::releases_unconfirmed`] and the message
+    /// redelivers when its current lease ends.
     pub left_to_direct_settles: u64,
     /// `within` elapsed before every step completed.
     pub timed_out: bool,
@@ -566,10 +571,17 @@ pub(crate) struct Core {
     /// The shutdown's buffer-release phase started: direct settles
     /// registered from now on are not waited for.
     pub direct_closed: bool,
-    /// Buffered ids the shutdown left to a pending direct settle (see
+    /// Buffered ids the shutdown left to a pending settle (see
     /// [`ShutdownReport::left_to_direct_settles`]); their leases outlive
-    /// the driver until those settles resolve.
+    /// the driver until those settles resolve.  Every one is owned by a
+    /// live [`Tracked`] guard (`direct_owned`): a direct settle's, or one
+    /// the driver handed to its settle caller with [`Reply::Fallback`]
+    /// at teardown; an id no guard owns is never kept.
     pub handoff: HashSet<String>,
+    /// Pending settle registrations ([`LeaseTable::begin_settle`]) per id
+    /// held by live [`Tracked`] guards: explicit direct-settle ownership.
+    /// Each guard counts its ids once, and uncounts each as it resolves.
+    pub direct_owned: HashMap<String, u32>,
     /// Largest number of settle callers the driver queued.
     #[cfg(test)]
     pub settle_backlog_peak: usize,
@@ -595,6 +607,30 @@ impl Core {
         self.stats.lease_expirations += ex.handed_out as u64;
         self.stats.releases_unconfirmed += ex.releases_given_up as u64;
         !ex.buffered_max_lease.is_empty()
+    }
+
+    /// A [`Tracked`] guard took one registration of each of `ids`.
+    pub fn own(&mut self, ids: &[String]) {
+        for id in ids {
+            *self.direct_owned.entry(id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    /// A [`Tracked`] guard resolved its registration of each of `ids`.
+    pub fn disown(&mut self, ids: &[String]) {
+        for id in ids {
+            if let Some(n) = self.direct_owned.get_mut(id) {
+                *n -= 1;
+                if *n == 0 {
+                    self.direct_owned.remove(id);
+                }
+            }
+        }
+    }
+
+    /// A live [`Tracked`] guard holds a pending settle of `id`.
+    pub fn direct_owner(&self, id: &str) -> bool {
+        self.direct_owned.contains_key(id)
     }
 }
 
@@ -643,6 +679,7 @@ impl Shared {
                 direct_open: 0,
                 direct_closed: false,
                 handoff: HashSet::new(),
+                direct_owned: HashMap::new(),
                 #[cfg(test)]
                 settle_backlog_peak: 0,
             }),
@@ -778,7 +815,10 @@ impl Drop for Ticket {
 
 /// A direct settle registered in the lease table ([`LeaseTable::begin_settle`])
 /// because it started while the driver still tracked the ids (the settle
-/// channel closed by a `NackBuffered` shutdown that is still flushing).
+/// channel closed by a `NackBuffered` shutdown that is still flushing), or
+/// the registrations of handed-off ids the driver transferred to its settle
+/// caller at teardown ([`Reply::Fallback`]).  Its ids are counted in
+/// `Core::direct_owned` while it holds them.
 /// Each registered id is resolved exactly once, as the driver's
 /// `on_chunk` does: per chunk, `settle_ok` on a confirmed result (a nack
 /// of a fenced id excepted), `settle_failed` otherwise, and a buffered id
@@ -790,9 +830,11 @@ impl Drop for Ticket {
 /// by the shutdown: a failed ack restores the buffered entry in time for
 /// the release.  A buffered id the release left to a still-pending settle
 /// (`Core::handoff`) is released by the guard itself, through `release`,
-/// when its settles end failed with an ack among them — so it is never
-/// left hidden under its current lease.
-struct Tracked {
+/// when its settles end failed with an ack among them: a bounded attempt
+/// (`settle_timeout`) on the source's runtime, even when the guard is
+/// dropped outside it; should that fail, or the runtime be gone, the
+/// message redelivers when its current lease ends.
+pub(crate) struct Tracked {
     shared: Arc<Shared>,
     /// Registered ids not resolved yet (one entry per `begin_settle`).
     ids: Vec<String>,
@@ -806,9 +848,40 @@ struct Tracked {
 }
 
 /// Sends a release of `(ids, ticket seq)` reserved in the coordinator.
-type Releaser = Box<dyn Fn(Vec<String>, u64) + Send + Sync>;
+pub(crate) type Releaser = Arc<dyn Fn(Vec<String>, u64) + Send + Sync>;
+
+impl std::fmt::Debug for Tracked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Counts only: never ids.
+        f.debug_struct("Tracked")
+            .field("ids", &self.ids.len())
+            .field("was_ack", &self.was_ack)
+            .field("counted", &self.counted)
+            .finish_non_exhaustive()
+    }
+}
 
 impl Tracked {
+    /// Take ownership of one registration of each of `ids` (already begun
+    /// in the lease table), counting them in `Core::direct_owned`.
+    fn new(
+        shared: Arc<Shared>,
+        core: &mut Core,
+        ids: Vec<String>,
+        was_ack: bool,
+        counted: bool,
+        release: Releaser,
+    ) -> Self {
+        core.own(&ids);
+        Self {
+            shared,
+            ids,
+            was_ack,
+            counted,
+            release,
+        }
+    }
+
     /// Resolve one registered settle of each id of `chunk` (`ok(id)`: it
     /// was confirmed).  Returns whether a buffer entry was dropped, and
     /// the handed-off ids to release (with their ticket, reserved here).
@@ -824,6 +897,7 @@ impl Tracked {
                 mine.push(self.ids.swap_remove(pos));
             }
         }
+        core.disown(&mine);
         resolve_settles(core, &mine, self.was_ack, ok)
     }
 
@@ -843,6 +917,7 @@ impl Drop for Tracked {
             if self.counted {
                 core.direct_open = core.direct_open.saturating_sub(1);
             }
+            core.disown(&ids);
             if ids.is_empty() {
                 (false, None)
             } else {
@@ -875,7 +950,6 @@ fn resolve_settles(
     ok: impl Fn(&str) -> bool,
 ) -> (bool, Option<(Vec<String>, u64)>) {
     let mut unbuffer: HashSet<&str> = HashSet::new();
-    let mut release: Vec<String> = Vec::new();
     for id in ids {
         let drop_entry = if ok(id) {
             core.leases.settle_ok(id)
@@ -885,49 +959,98 @@ fn resolve_settles(
         if drop_entry {
             unbuffer.insert(id.as_str());
         }
-        if core.handoff.contains(id) {
-            if core.leases.is_buffered(id) {
-                core.leases.release(std::slice::from_ref(id));
-                core.handoff.remove(id);
-                release.push(id.clone());
-            } else if !core.leases.contains(id) {
-                // Settled, or dropped after failed nacks.
-                core.handoff.remove(id);
-            }
-            // Otherwise other settles of the id are still pending.
-        }
     }
     let unbuffered = !unbuffer.is_empty();
     if unbuffered {
         core.buffer
             .retain(|e| !unbuffer.contains(e.ack_id.as_str()));
     }
-    let rel = (!release.is_empty()).then(|| {
+    (unbuffered, settle_handoff(core, ids))
+}
+
+/// After settles of `ids` resolved (direct or through the driver): a
+/// handed-off id (`Core::handoff`) whose settles all ended leaves the
+/// hand-off; one restored to buffered (an ack failed) is dropped and
+/// returned for release, with a coordinator ticket reserved here (so the
+/// release keeps its place among later nacks of the id).
+pub(crate) fn settle_handoff(core: &mut Core, ids: &[String]) -> Option<(Vec<String>, u64)> {
+    let mut release: Vec<String> = Vec::new();
+    for id in ids {
+        if !core.handoff.contains(id) {
+            continue;
+        }
+        if core.leases.is_buffered(id) {
+            core.leases.release(std::slice::from_ref(id));
+            core.handoff.remove(id);
+            release.push(id.clone());
+        } else if !core.leases.contains(id) {
+            // Settled, or dropped after failed nacks.
+            core.handoff.remove(id);
+        }
+        // Otherwise other settles of the id are still pending.
+    }
+    (!release.is_empty()).then(|| {
         let seq = core.leases.reserve(&release, 0);
         (release, seq)
-    });
-    (unbuffered, rel)
+    })
+}
+
+/// What [`Tracked`] guards (and the driver) use to release handed-off ids:
+/// a background task on the source's runtime `rt` — stored, so a guard
+/// dropped outside an entered runtime (another thread, a destructor) still
+/// starts it while that runtime lives — bounded by `timeout`.  The ticket
+/// is owned before the task is spawned: should the runtime be shutting
+/// down and drop the task unpolled, the ticket still ends and the ids are
+/// counted in `releases_unconfirmed` (they redeliver when their current
+/// lease ends).
+pub(crate) fn releaser<T: PullTransport>(
+    shared: &Arc<Shared>,
+    t: &Arc<T>,
+    timeout: Duration,
+    rt: tokio::runtime::Handle,
+) -> Releaser {
+    let shared = shared.clone();
+    let t = t.clone();
+    Arc::new(move |ids: Vec<String>, seq: u64| {
+        let job = ReleaseJob {
+            left: ids.len() as u64,
+            ticket: Ticket {
+                shared: shared.clone(),
+                seq,
+                ids,
+                handed: false,
+            },
+        };
+        rt.spawn(release_handed_off(t.clone(), job, timeout));
+    })
+}
+
+/// A handed-off release in progress: its ticket, and how many ids are not
+/// accounted for yet (counted in `releases_unconfirmed` if the release is
+/// dropped before it ends, e.g. by a runtime shutting down).
+struct ReleaseJob {
+    ticket: Ticket,
+    left: u64,
+}
+
+impl Drop for ReleaseJob {
+    fn drop(&mut self) {
+        if self.left > 0 {
+            self.ticket.shared.core().stats.releases_unconfirmed += self.left;
+        }
+    }
 }
 
 /// Release (`modifyAckDeadline 0`) buffered ids a shutdown left to a
-/// direct ack that then failed, under the coordinator ticket `seq`
-/// reserved for them: sent once it is the oldest left for each id, all
-/// within `timeout`.  Failures (or running out of time) are counted in
+/// pending ack that then failed (or whose guard was dropped), under the
+/// coordinator ticket reserved for them (`job`): sent once it is the
+/// oldest left for each id, all within `timeout`.  Failures (or running out of time) are counted in
 /// `releases_unconfirmed`; the message then redelivers when its current
 /// lease ends.
-async fn release_handed_off<T: PullTransport>(
-    shared: Arc<Shared>,
-    t: Arc<T>,
-    ids: Vec<String>,
-    seq: u64,
-    timeout: Duration,
-) {
-    let ticket = Ticket {
-        shared: shared.clone(),
-        seq,
-        ids: ids.clone(),
-        handed: false,
-    };
+async fn release_handed_off<T: PullTransport>(t: Arc<T>, mut job: ReleaseJob, timeout: Duration) {
+    let shared = job.ticket.shared.clone();
+    let seq = job.ticket.seq;
+    let ids = job.ticket.ids.clone();
     let deadline = deadline_after(Instant::now(), timeout);
     let ids = loop {
         let notified = shared.ops_done.notified();
@@ -941,22 +1064,25 @@ async fn release_handed_off<T: PullTransport>(
             }
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
-            shared.core().stats.releases_unconfirmed += ids.len() as u64;
+            // `job` counts what is left as unconfirmed.
             return;
         }
     };
+    // Ids resolved meanwhile need no release.
+    job.left = ids.len() as u64;
     for chunk in t.chunk_ack_ids(&ids) {
         let n = chunk.len() as u64;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            shared.core().stats.releases_unconfirmed += n;
-            continue;
+            // `job` counts what is left as unconfirmed.
+            break;
         }
         shared
             .core()
             .leases
             .mark_sent(&chunk, seq, Instant::now(), false);
         let r = run_verb(&*t, Verb::Modack(0), &chunk, left).await;
+        job.left -= n;
         {
             let mut core = shared.core();
             // A nack: no fence whatever the outcome.
@@ -976,7 +1102,7 @@ async fn release_handed_off<T: PullTransport>(
         }
         shared.ops_done.notify_waiters();
     }
-    drop(ticket);
+    drop(job);
 }
 
 // ---------------------------------------------------------------------------
@@ -991,6 +1117,8 @@ pub(crate) struct PersistentHandle<T: PullTransport> {
     /// Bounded ([`SETTLE_QUEUE_MAX`]): settles feel backpressure.
     cmd: mpsc::Sender<Command>,
     settle_timeout: Duration,
+    /// Releases handed-off ids on the source's runtime ([`releaser`]).
+    release: Releaser,
 }
 
 /// Spawn the driver for `transport` and return the handle.  Must be called
@@ -1017,6 +1145,7 @@ pub(crate) fn spawn<T: PullTransport>(
     let shared = Arc::new(Shared::new(cfg.lease_params()));
     let (tx, rx) = mpsc::channel(SETTLE_QUEUE_MAX);
     let settle_timeout = cfg.settle_timeout;
+    let release = releaser(&shared, &transport, settle_timeout, rt.clone());
     let driver = Driver::new(transport.clone(), shared.clone(), cfg, rx);
     rt.spawn(driver.run());
     Ok(Arc::new(PersistentHandle {
@@ -1024,6 +1153,7 @@ pub(crate) fn spawn<T: PullTransport>(
         shared,
         cmd: tx,
         settle_timeout,
+        release,
     }))
 }
 
@@ -1109,36 +1239,6 @@ impl<T: PullTransport> PersistentHandle<T> {
         self.transport.source_name()
     }
 
-    /// What a [`Tracked`] guard uses to release handed-off ids: a
-    /// background task bounded by `settle_timeout` (outside a runtime the
-    /// ticket is ended at once and the ids counted as unconfirmed).
-    fn releaser(&self) -> Releaser {
-        let shared = self.shared.clone();
-        let t = self.transport.clone();
-        let timeout = self.settle_timeout;
-        Box::new(
-            move |ids: Vec<String>, seq: u64| match tokio::runtime::Handle::try_current() {
-                Ok(rt) => {
-                    rt.spawn(release_handed_off(
-                        shared.clone(),
-                        t.clone(),
-                        ids,
-                        seq,
-                        timeout,
-                    ));
-                }
-                Err(_) => {
-                    {
-                        let mut core = shared.core();
-                        core.leases.end_ticket(&ids, seq, false);
-                        core.stats.releases_unconfirmed += ids.len() as u64;
-                    }
-                    shared.ops_done.notify_waiters();
-                }
-            },
-        )
-    }
-
     /// Reserve a ticket for a nack of `ids` (see [`LeaseTable::reserve`]).
     fn ticket(&self, core: &mut Core, ids: &[String], secs: u32) -> Ticket {
         Ticket {
@@ -1163,11 +1263,13 @@ impl<T: PullTransport> PersistentHandle<T> {
     /// `nacked` / `fenced_nacks` per id of a successful chunk,
     /// `settle_errors` per failed chunk, `unknown_settles` per id not
     /// outstanding here).  `prior`: an error the driver already reported
-    /// for ids it resolved (it wins).  `tracked`: the settle was registered
-    /// in the lease table here (the driver still tracked the ids); its
-    /// lease state and buffer entries follow each chunk's outcome as in the
-    /// driver.  `None` when the driver already registered it (a hand-back,
-    /// whose leases the driver dropped) or no longer tracks anything.
+    /// for ids it resolved (it wins).  `tracked`: the settle's registrations
+    /// in the lease table — made here (the driver still tracked the ids),
+    /// or, on a hand-back, those of ids the shutdown left to it, which the
+    /// driver transferred; their lease state and buffer entries follow
+    /// each chunk's outcome as in the driver.  `None` when the driver
+    /// resolved or dropped every registration (a hand-back of ids whose
+    /// leases it dropped) or no longer tracks anything.
     #[allow(clippy::too_many_arguments)]
     async fn direct_settle(
         &self,
@@ -1374,13 +1476,14 @@ impl<T: PullTransport> PersistentHandle<T> {
                         if counted {
                             core.direct_open += 1;
                         }
-                        Tracked {
-                            shared: self.shared.clone(),
-                            ids: ids.clone(),
-                            was_ack: verb == Verb::Ack,
+                        Tracked::new(
+                            self.shared.clone(),
+                            &mut core,
+                            ids.clone(),
+                            verb == Verb::Ack,
                             counted,
-                            release: self.releaser(),
-                        }
+                            self.release.clone(),
+                        )
                     });
                     (ticket, tracked)
                 };
@@ -1415,24 +1518,27 @@ impl<T: PullTransport> PersistentHandle<T> {
         if let Some(t) = ticket.as_mut() {
             t.handed = true;
         }
-        let prior = match tokio::time::timeout_at(deadline, rx).await {
+        let (prior, tracked) = match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Reply::Done(r))) => return r,
-            // The driver exited before resolving it: call directly.
-            Ok(Ok(Reply::Fallback(prior))) => prior,
+            // The driver exited before resolving it: call directly.  With
+            // the registrations of ids the shutdown left to this settle
+            // (`Core::handoff`), which now follow the direct outcome.
+            Ok(Ok(Reply::Fallback(prior, tracked))) => (prior, tracked),
             // Dropped without an answer (the driver died): what it may
             // have resolved is unknown.
             Ok(Err(_)) => {
                 let missing = ticket.as_ref().is_some_and(|t| {
                     self.shared.core().leases.ticket_ids(&ids, t.seq).len() < ids.len()
                 });
-                missing.then(|| {
+                let prior = missing.then(|| {
                     format!(
                         "subscription[{}] {} not confirmed: the source stopped while sending it \
                          (it may still apply)",
                         self.name(),
                         verb.name()
                     )
-                })
+                });
+                (prior, None)
             }
             Err(_) => {
                 return Err(format!(
@@ -1447,8 +1553,9 @@ impl<T: PullTransport> PersistentHandle<T> {
             t.handed = false;
         }
         // The driver registered this settle itself (and dropped its
-        // leases when it handed it back): not registered again.
-        self.direct_settle(&ids, verb, ticket, None, deadline, wait, prior)
+        // leases when it handed it back, but for handed-off ids, whose
+        // registrations come back in `tracked`): not registered again.
+        self.direct_settle(&ids, verb, ticket, tracked, deadline, wait, prior)
             .await
     }
 }

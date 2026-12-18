@@ -68,8 +68,8 @@ pub(crate) const SETTLE_CHUNK_CONCURRENCY: usize = 4;
 use super::backoff::Backoff;
 use super::transport::{ErrorClass, PullTransport, Received, TransportError};
 use super::{
-    Buffered, PersistentConfig, Shared, ShutdownMode, ShutdownReport, SourceHealth, DROP_GRACE,
-    EMPTY_PULL_MIN_SPACING, LEASE_RETRY,
+    Buffered, PersistentConfig, Releaser, Shared, ShutdownMode, ShutdownReport, SourceHealth,
+    Tracked, DROP_GRACE, EMPTY_PULL_MIN_SPACING, LEASE_RETRY,
 };
 
 /// A settle / lease request verb.
@@ -169,8 +169,13 @@ pub(crate) enum Reply {
     /// The driver exited before resolving every id.  A nack's caller sends
     /// the ids still holding its ticket directly (in its original place);
     /// the others were resolved or abandoned by the driver, with this
-    /// redacted error, if any.  An ack's caller re-sends every id.
-    Fallback(Option<String>),
+    /// redacted error, if any.  An ack's caller re-sends every id.  The
+    /// guard carries the caller's still-pending registrations of ids the
+    /// shutdown left to it (`Core::handoff`), so their leases follow the
+    /// direct outcome; dropping it (the caller is gone or cancelled)
+    /// resolves them as failed, which releases a buffered message whose
+    /// ack failed.
+    Fallback(Option<String>, Option<Tracked>),
 }
 
 struct PendingSettle {
@@ -312,6 +317,9 @@ pub(crate) struct Driver<T: PullTransport> {
     /// counts the settles confirmed (or failed) from then until it is
     /// published.
     settle_base: (u64, u64),
+    /// Releases handed-off ids whose settle ended failed (see
+    /// [`super::releaser`]).
+    release: Releaser,
 }
 
 impl<T: PullTransport> Driver<T> {
@@ -321,7 +329,15 @@ impl<T: PullTransport> Driver<T> {
         cfg: PersistentConfig,
         rx: mpsc::Receiver<Command>,
     ) -> Self {
+        // Built inside the runtime the driver runs on (see `spawn`).
+        let release = super::releaser(
+            &shared,
+            &t,
+            cfg.settle_timeout,
+            tokio::runtime::Handle::current(),
+        );
         Self {
+            release,
             t,
             shared,
             cfg,
@@ -900,7 +916,7 @@ impl<T: PullTransport> Driver<T> {
         let failed = u64::from(r.is_err());
         let (mut acked, mut nacked, mut fenced) = (0u64, 0u64, 0u64);
         let mut complete: Vec<usize> = Vec::new();
-        let (fenced_now, cleared) = {
+        let (fenced_now, cleared, rel) = {
             let mut core = self.shared.core();
             // The nack's ticket ends; one with an unknown outcome may still
             // apply: a positive one fences its ids.  A confirmed ack clears
@@ -987,7 +1003,11 @@ impl<T: PullTransport> Driver<T> {
             core.stats.settle_errors += failed;
             core.settled_ok += acked + nacked;
             core.settle_failures += failed;
-            (fenced_now, cleared)
+            // A handed-off id (only once a shutdown released the buffer)
+            // restored to buffered by a failed ack is released, as on the
+            // direct path.
+            let rel = super::settle_handoff(&mut core, &chunk);
+            (fenced_now, cleared, rel)
         };
         b.failed += failed;
         b.fenced_nacks += fenced;
@@ -1000,6 +1020,9 @@ impl<T: PullTransport> Driver<T> {
             if let Some(reply) = b.callers[i].reply.take() {
                 let _ = reply.send(Reply::Done(err.map_or(Ok(()), Err)));
             }
+        }
+        if let Some((ids, seq)) = rel {
+            (self.release)(ids, seq);
         }
         if fenced_now {
             super::ensure_janitor(&self.shared);
@@ -1237,20 +1260,30 @@ impl<T: PullTransport> Driver<T> {
         //    in flight (a direct call) is left to that nack.  The release
         //    is recorded in the coordinator while it is sent, so a later
         //    direct nack of the id waits for it.
+        let held = self.held_ids();
         let (release, stuck): (Vec<String>, u64) = {
             let mut core = self.shared.core();
-            // A buffered entry whose direct settle is still pending
-            // (registered after the wait above, or the deadline was hit) is
+            // A buffered entry with a settle still pending (the deadline
+            // was hit, or a direct one registered after the wait above) is
             // handed off to that settle: its lease is kept past teardown,
-            // and should the settle end as a failed ack, the direct path
-            // releases it (see `Tracked`), so it is never left hidden.
+            // and should the settle end as a failed ack, it is released
+            // (see `Tracked`).  Ownership is explicit: a direct settle's
+            // live guard (`Core::direct_owned`), or a settle the driver
+            // holds, whose registration teardown transfers to its caller
+            // with `Reply::Fallback` (or, its caller gone, resolves as
+            // failed).  A settling entry with neither (cannot normally
+            // happen) is not handed off: teardown drops it.
             let entries: Vec<String> = core.buffer.drain(..).map(|b| b.ack_id).collect();
             let (buffered, settling): (Vec<String>, Vec<String>) = entries
                 .into_iter()
                 .filter(|id| core.leases.contains(id))
                 .partition(|id| core.leases.is_buffered(id));
-            r.left_to_direct_settles = settling.len() as u64;
-            core.handoff.extend(settling);
+            let owned: Vec<String> = settling
+                .into_iter()
+                .filter(|id| core.direct_owner(id) || held.contains(id))
+                .collect();
+            r.left_to_direct_settles = owned.len() as u64;
+            core.handoff.extend(owned);
             core.leases.release(&buffered);
             let (busy, free): (Vec<String>, Vec<String>) = buffered
                 .into_iter()
@@ -1345,12 +1378,29 @@ impl<T: PullTransport> Driver<T> {
         r
     }
 
+    /// Ids with a settle the driver holds unresolved (queued, or in the
+    /// settle batch).
+    fn held_ids(&self) -> HashSet<String> {
+        let mut held: HashSet<String> = HashSet::new();
+        for c in &self.queue {
+            held.extend(c.ids.iter().cloned());
+        }
+        if let Some(b) = &self.settle {
+            held.extend(b.index.keys().map(|(_, id)| id.clone()));
+        }
+        held
+    }
+
     /// Final cleanup: drop every in-flight lease request and settle chunk
     /// (fencing positive ones, whose outcome is now unknown), hand every
     /// settle caller not answered yet back to the direct path
     /// ([`Reply::Fallback`]: a nack keeps its ticket for the ids not sent,
-    /// so it is sent in its original place), then drop every lease.
-    /// Direct callers' requests in the coordinator are not touched.
+    /// so it is sent in its original place), then drop every lease.  A
+    /// caller's still-pending registrations of handed-off ids
+    /// (`Core::handoff`) go back with it in a [`Tracked`] guard, so their
+    /// leases are kept and follow its direct outcome; only handed-off ids a
+    /// live guard owns keep their leases.  Direct callers' requests in the
+    /// coordinator are not touched.
     /// Returns `(leases dropped, unconfirmed releases among them)`; the
     /// latter are also counted in `releases_unconfirmed`.
     fn teardown(&mut self) -> (u64, u64) {
@@ -1358,15 +1408,47 @@ impl<T: PullTransport> Driver<T> {
         self.lease_ops = FuturesUnordered::new();
         let batch = self.settle.take();
         let queue = std::mem::take(&mut self.queue);
-        let mut replies: Vec<(oneshot::Sender<Reply>, Option<String>)> = Vec::new();
+        let mut replies: Vec<(oneshot::Sender<Reply>, Option<String>, Option<Tracked>)> =
+            Vec::new();
         let out = {
-            let mut core = self.shared.core();
+            let mut guard = self.shared.core();
+            let core = &mut *guard;
             core.buffer.clear();
+            // The caller's still-pending registrations of handed-off ids,
+            // transferred to it.
+            let release = &self.release;
+            let shared = &self.shared;
+            let transfer =
+                |core: &mut super::Core, c: &PendingSettle, pending: &dyn Fn(&str) -> bool| {
+                    let ids: Vec<String> = c
+                        .ids
+                        .iter()
+                        .filter(|id| core.handoff.contains(*id) && pending(id))
+                        .cloned()
+                        .collect();
+                    (!ids.is_empty()).then(|| {
+                        Tracked::new(
+                            shared.clone(),
+                            core,
+                            ids,
+                            c.verb == Verb::Ack,
+                            false,
+                            release.clone(),
+                        )
+                    })
+                };
             if let Some(mut b) = batch {
-                for (i, c) in b.callers.iter_mut().enumerate() {
-                    let Some(reply) = c.reply.take() else {
+                for i in 0..b.callers.len() {
+                    let Some(reply) = b.callers[i].reply.take() else {
                         continue;
                     };
+                    let c = &b.callers[i];
+                    let index = &b.index;
+                    let tracked = transfer(core, c, &|id: &str| {
+                        index
+                            .get(&(c.verb, id.to_string()))
+                            .is_some_and(|v| v.contains(&i))
+                    });
                     let st = &b.state[i];
                     // An ack is re-sent in full (harmless); a nack only for
                     // the ids it still holds a ticket for.
@@ -1389,12 +1471,13 @@ impl<T: PullTransport> Driver<T> {
                         }
                         _ => None,
                     };
-                    replies.push((reply, err));
+                    replies.push((reply, err, tracked));
                 }
             }
             for mut c in queue {
                 if let Some(reply) = c.reply.take() {
-                    replies.push((reply, None));
+                    let tracked = transfer(core, &c, &|_: &str| true);
+                    replies.push((reply, None, tracked));
                 }
             }
             // The driver's lease requests and the settle chunks it sent;
@@ -1402,12 +1485,21 @@ impl<T: PullTransport> Driver<T> {
             core.leases.abandon_ops(Instant::now());
             let releasing = core.leases.releasing_count() as u64;
             core.stats.releases_unconfirmed += releasing;
-            // Handed-off leases stay until their direct settles resolve.
-            let core = &mut *core;
+            // Handed-off leases stay until their settles resolve — only
+            // those a live guard owns (any other would never be resolved).
+            let owned: HashSet<String> = core
+                .handoff
+                .iter()
+                .filter(|id| core.direct_owner(id))
+                .cloned()
+                .collect();
+            core.handoff = owned;
             (core.leases.clear_except(&core.handoff) as u64, releasing)
         };
-        for (reply, err) in replies {
-            let _ = reply.send(Reply::Fallback(err));
+        for (reply, err, tracked) in replies {
+            // A caller already gone gets its guard dropped here: its
+            // handed-off ids resolve as failed (and are released).
+            let _ = reply.send(Reply::Fallback(err, tracked));
         }
         // Fences outlive the driver: the janitor prunes them on time.
         super::ensure_janitor(&self.shared);
@@ -1425,12 +1517,12 @@ impl<T: PullTransport> Driver<T> {
         self.settle = None;
         for mut c in self.queue.drain(..) {
             if let Some(reply) = c.reply.take() {
-                let _ = reply.send(Reply::Fallback(None));
+                let _ = reply.send(Reply::Fallback(None, None));
             }
         }
         self.rx.close();
         while let Ok(Command::Settle { reply, .. }) = self.rx.try_recv() {
-            let _ = reply.send(Reply::Fallback(None));
+            let _ = reply.send(Reply::Fallback(None, None));
         }
         let fenced = {
             let mut core = self.shared.core();
