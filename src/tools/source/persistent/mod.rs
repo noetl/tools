@@ -566,7 +566,9 @@ pub(crate) struct Core {
     /// Direct settles registered in the lease table ([`Tracked`]) before
     /// the shutdown's buffer release closed registration and not finished
     /// yet: the shutdown waits for them (within its deadline) before it
-    /// releases the buffer.
+    /// releases the buffer.  Only settles naming at least one id
+    /// outstanding on this handle are registered (and counted); a settle
+    /// of foreign ids only is never waited for.
     pub direct_open: usize,
     /// The shutdown's buffer-release phase started: direct settles
     /// registered from now on are not waited for.
@@ -659,6 +661,15 @@ pub(crate) struct Shared {
     janitor_wake: Arc<Notify>,
     /// The final report, published by the driver.
     report: watch::Sender<Option<ShutdownReport>>,
+}
+
+impl Drop for Shared {
+    /// The last handle (and the driver) is gone: wake a sleeping janitor,
+    /// which then finds its `Weak` dead and exits at once instead of
+    /// sleeping until its fence ends.
+    fn drop(&mut self) {
+        self.janitor_wake.notify_one();
+    }
 }
 
 impl Shared {
@@ -1468,8 +1479,21 @@ impl<T: PullTransport> PersistentHandle<T> {
                         Verb::Modack(secs) => Some(self.ticket(&mut core, &ids, secs)),
                         Verb::Ack => None,
                     };
-                    let tracked = (!core.finished).then(|| {
-                        core.leases.begin_settle(&ids);
+                    // Only ids outstanding on this handle are registered,
+                    // owned and waited for: a foreign id (settled here for
+                    // another handle) cannot restore anything in the local
+                    // buffer, so the shutdown never waits for it.  Every
+                    // id is still sent and counted below.
+                    let local: Vec<String> = if core.finished {
+                        Vec::new()
+                    } else {
+                        ids.iter()
+                            .filter(|id| core.leases.contains(id))
+                            .cloned()
+                            .collect()
+                    };
+                    let tracked = (!local.is_empty()).then(|| {
+                        core.leases.begin_settle(&local);
                         // Registered before the release phase: the
                         // shutdown waits for it before releasing.
                         let counted = !core.direct_closed;
@@ -1479,7 +1503,7 @@ impl<T: PullTransport> PersistentHandle<T> {
                         Tracked::new(
                             self.shared.clone(),
                             &mut core,
-                            ids.clone(),
+                            local,
                             verb == Verb::Ack,
                             counted,
                             self.release.clone(),
@@ -1518,12 +1542,17 @@ impl<T: PullTransport> PersistentHandle<T> {
         if let Some(t) = ticket.as_mut() {
             t.handed = true;
         }
-        let (prior, tracked) = match tokio::time::timeout_at(deadline, rx).await {
+        let (prior, tracked, unresolved) = match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Reply::Done(r))) => return r,
-            // The driver exited before resolving it: call directly.  With
-            // the registrations of ids the shutdown left to this settle
-            // (`Core::handoff`), which now follow the direct outcome.
-            Ok(Ok(Reply::Fallback(prior, tracked))) => (prior, tracked),
+            // The driver exited before resolving it: call directly, only
+            // for the ids it had not resolved.  With the registrations of
+            // ids the shutdown left to this settle (`Core::handoff`),
+            // which now follow the direct outcome.
+            Ok(Ok(Reply::Fallback {
+                prior,
+                tracked,
+                unresolved,
+            })) => (prior, tracked, unresolved),
             // Dropped without an answer (the driver died): what it may
             // have resolved is unknown.
             Ok(Err(_)) => {
@@ -1538,7 +1567,7 @@ impl<T: PullTransport> PersistentHandle<T> {
                         verb.name()
                     )
                 });
-                (prior, None)
+                (prior, None, None)
             }
             Err(_) => {
                 return Err(format!(
@@ -1555,7 +1584,10 @@ impl<T: PullTransport> PersistentHandle<T> {
         // The driver registered this settle itself (and dropped its
         // leases when it handed it back, but for handed-off ids, whose
         // registrations come back in `tracked`): not registered again.
-        self.direct_settle(&ids, verb, ticket, tracked, deadline, wait, prior)
+        // Ids the driver already resolved (completed chunks of a
+        // multi-chunk settle) are not sent again.
+        let send = unresolved.unwrap_or(ids);
+        self.direct_settle(&send, verb, ticket, tracked, deadline, wait, prior)
             .await
     }
 }

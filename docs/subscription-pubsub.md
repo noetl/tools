@@ -828,7 +828,9 @@ per-id tickets (nacks sent straight to Pub/Sub once the channel closed, or
 handed back at teardown) are kept until their own bounded calls resolve,
 so a later nack of the same id still waits for them.  A direct ack or nack
 that starts while a `NackBuffered` shutdown is still flushing is
-registered like a queued settle: once it is confirmed, the buffered
+registered like a queued settle — only for its ids outstanding on this
+handle; ids from another handle are sent and counted but neither
+registered nor waited for: once it is confirmed, the buffered
 message leaves the buffer and the shutdown's release does not nack it
 again (a direct delayed nack is not cancelled by a later
 `modifyAckDeadline 0`).  Before releasing the buffer, the shutdown closes
@@ -840,7 +842,10 @@ pending at the release is left to that settle and counted in
 closed or unresolved when `within` ran out, or an ack / nack the driver
 accepted and was still sending at the deadline.  The latter is handed
 back to its caller together with its pending registration, and the
-caller re-sends it directly.  Only messages with such an explicit, live
+caller re-sends it directly.  Any settle the driver hands back is re-sent
+only for the ids it had not resolved: ids of chunks of a multi-chunk
+settle already confirmed (or failed, reported as the caller's error) are
+not sent or counted again.  Only messages with such an explicit, live
 owner are handed off.  Each keeps its lease past teardown until its
 settle resolves: a confirmed ack settles it; a failed ack, or a caller
 cancelled at any point (including a future dropped on a thread outside
@@ -865,7 +870,11 @@ above) and `health()` is `ShutDown`.
 Dropping the handle without `shutdown` makes the driver release its buffer in
 the background within 2 s (with a warning).  If the runtime itself is
 shutting down, the task is cancelled and the leases simply expire:
-at-least-once still holds.
+at-least-once still holds.  A driver task that ends unexpectedly (cancelled
+with its runtime, or a panic) still drops its buffered messages and its
+leases locally — only messages handed off to a live pending settle are
+kept — so a handle retained elsewhere holds no payloads and its gauges
+return to zero.
 
 ### `stats()` and `health()`
 

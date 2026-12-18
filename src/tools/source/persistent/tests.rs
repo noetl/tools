@@ -48,6 +48,9 @@ struct Fake {
     calls: Mutex<Vec<(Duration, Call)>>,
     ack_results: Mutex<VecDeque<Result<(), TransportError>>>,
     ack_delay: Mutex<Duration>,
+    /// Per-request delays for `acknowledge`, consumed in order (then
+    /// `ack_delay`).
+    ack_delays: Mutex<VecDeque<Duration>>,
     modack_fail: AtomicBool,
     /// Fail only `modifyAckDeadline` requests with these seconds.
     modack_fail_secs: Mutex<Option<u32>>,
@@ -75,6 +78,7 @@ impl Fake {
             calls: Mutex::new(Vec::new()),
             ack_results: Mutex::new(VecDeque::new()),
             ack_delay: Mutex::new(Duration::ZERO),
+            ack_delays: Mutex::new(VecDeque::new()),
             modack_fail: AtomicBool::new(false),
             modack_fail_secs: Mutex::new(None),
             modack_delays: Mutex::new(VecDeque::new()),
@@ -202,7 +206,8 @@ impl PullTransport for FakeT {
 
     async fn acknowledge(&self, ids: &[String], t: Duration) -> Result<(), TransportError> {
         self.0.record(Call::Ack(ids.to_vec()));
-        let delay = *self.0.ack_delay.lock().unwrap();
+        let scripted = self.0.ack_delays.lock().unwrap().pop_front();
+        let delay = scripted.unwrap_or_else(|| *self.0.ack_delay.lock().unwrap());
         if !delay.is_zero() {
             honour_deadline(delay, t, "acknowledge").await?;
         }
@@ -4038,5 +4043,243 @@ async fn handed_off_direct_ack_dropped_outside_the_runtime_is_released() {
     assert!(core.handoff.is_empty());
     assert!(core.direct_owned.is_empty());
     assert!(!core.leases.contains("b"));
+    assert_eq!(core.leases.inflight_len(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Codex review round 10 regressions (noetl/tools#143)
+// ---------------------------------------------------------------------------
+
+/// Codex review round 10 P2-1: a direct ack of a *foreign* id (not
+/// outstanding on this handle) made while a `NackBuffered` shutdown is
+/// still flushing driver-owned work is sent and counted, but never
+/// registered, owned or waited for: it stalls near `settle_timeout`, yet
+/// the shutdown releases the local buffered messages as soon as the
+/// driver-owned work is done, well before its deadline.
+#[tokio::test(start_paused = true)]
+async fn foreign_direct_settle_during_shutdown_is_not_waited_for() {
+    let fake = Fake::with_idle(ms(50));
+    let t0 = Instant::now();
+    let (h, shared, slow_ack, stop) = shutdown_flushing_with_buffered(&fake, s(5)).await;
+    // The foreign ack stalls for 9 s (within its 10 s settle timeout).
+    *fake.ack_delay.lock().unwrap() = s(9);
+    let foreign = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["foreign"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    {
+        let core = shared.core();
+        assert!(core.direct_owned.is_empty(), "a foreign id is never owned");
+        assert_eq!(core.direct_open, 0, "nor counted as local work");
+        assert!(!core.leases.contains("foreign"));
+    }
+    assert_eq!(fake.acks().last().unwrap(), &ids(&["foreign"]), "sent");
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert!(!foreign.is_finished(), "the foreign ack is still stalled");
+    assert!(t0.elapsed() < s(3), "not held up: {:?}", t0.elapsed());
+    assert!(!r.timed_out, "{r:?}");
+    for id in ["b", "c"] {
+        assert_eq!(zero_modacks(&fake, id), 1, "{id} released in time");
+    }
+    assert_eq!(r.nacked_buffered, 2, "{r:?}");
+    assert_eq!((r.nack_errors, r.left_to_direct_settles), (0, 0), "{r:?}");
+    foreign.await.unwrap().unwrap();
+    let core = shared.core();
+    assert_eq!(core.stats.unknown_settles, 1, "{:?}", core.stats);
+    assert!(core.direct_owned.is_empty());
+    assert_eq!(core.direct_open, 0);
+    assert!(core.leases.is_empty());
+}
+
+/// Codex review round 10 P2-1: a direct settle naming both a local and a
+/// foreign id registers and owns only the local one.
+#[tokio::test(start_paused = true)]
+async fn mixed_direct_settle_registers_only_local_ids() {
+    let fake = Fake::with_idle(ms(50));
+    let (h, shared, slow_ack, stop) = shutdown_flushing_with_buffered(&fake, s(10)).await;
+    *fake.ack_delay.lock().unwrap() = s(1);
+    let direct = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["b", "foreign"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    {
+        let core = shared.core();
+        assert!(core.direct_owner("b"));
+        assert!(!core.direct_owner("foreign"));
+        assert_eq!(core.direct_owned.len(), 1);
+        assert_eq!(core.direct_open, 1);
+    }
+    direct.await.unwrap().unwrap();
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert!(!r.timed_out, "{r:?}");
+    assert_eq!(zero_modacks(&fake, "b"), 0, "acked, not released");
+    assert_eq!(zero_modacks(&fake, "c"), 1);
+    let core = shared.core();
+    assert_eq!(core.stats.unknown_settles, 1, "{:?}", core.stats);
+    assert!(core.direct_owned.is_empty());
+}
+
+/// Codex review round 10 P3-1: dropping the last reference to the source
+/// wakes a janitor sleeping on a far fence, which exits at once.
+#[tokio::test(start_paused = true)]
+async fn dropping_the_source_stops_a_sleeping_janitor() {
+    let (cfg, _) = PersistentConfig::default().validated();
+    let shared = Arc::new(Shared::new(cfg.lease_params()));
+    shared
+        .core()
+        .leases
+        .fence_ambiguous(&ids(&["f"]), Instant::now(), 600);
+    ensure_janitor(&shared);
+    settle_for(1).await;
+    assert!(shared.janitor.load(Ordering::Acquire), "janitor running");
+    let wake = shared.janitor_wake.clone();
+    assert_eq!(Arc::strong_count(&wake), 3, "shared, janitor, test");
+    drop(shared);
+    // Far less than the fence (~616 s): the janitor is woken, not timed out.
+    settle_for(1).await;
+    assert_eq!(Arc::strong_count(&wake), 1, "the janitor task exited");
+}
+
+/// Codex review round 10 P3-2: a driver dropped without reaching its own
+/// shutdown (its task cancelled, e.g. by its runtime shutting down) drops
+/// its buffered payloads and driver-owned leases; only a hand-off owned by
+/// a live direct guard is kept.
+#[tokio::test(start_paused = true)]
+async fn unexpected_driver_drop_clears_buffer_and_driver_owned_leases() {
+    let fake = Fake::with_idle(ms(50));
+    let (cfg, _) = PersistentConfig::default().validated();
+    let shared = Arc::new(Shared::new(cfg.lease_params()));
+    let t = Arc::new(FakeT(fake.clone()));
+    let (_tx, cmd_rx) = tokio::sync::mpsc::channel(driver::SETTLE_QUEUE_MAX);
+    let driver = Driver::new(t.clone(), shared.clone(), cfg.clone(), cmd_rx);
+    let rel = releaser(
+        &shared,
+        &t,
+        cfg.settle_timeout,
+        tokio::runtime::Handle::current(),
+    );
+    let now = Instant::now();
+    let guard = {
+        let mut core = shared.core();
+        for (id, b) in [("x", true), ("y", false), ("h", true), ("u", true)] {
+            core.leases.insert(id, 100, now);
+            if b {
+                let r = rx(id, &format!("m-{id}"));
+                core.buffer.push_back(Buffered {
+                    ack_id: r.ack_id,
+                    message: r.message,
+                });
+            }
+        }
+        core.leases.mark_handed_out(&ids(&["y"]));
+        // `h`: handed off to a live direct ack; `u`: in the hand-off with
+        // no owner (never resolved: must not be kept).
+        core.leases.begin_settle(&ids(&["h", "u"]));
+        core.handoff.extend(ids(&["h", "u"]));
+        Tracked::new(shared.clone(), &mut core, ids(&["h"]), true, false, rel)
+    };
+    assert_eq!(shared.core().leases.outstanding().0, 4);
+    drop(driver);
+    {
+        let core = shared.core();
+        assert!(core.finished && core.shut_down);
+        assert!(core.buffer.is_empty(), "no buffered payload retained");
+        assert_eq!(core.leases.outstanding(), (1, 100), "only `h`");
+        assert!(core.leases.contains("h"));
+        assert_eq!(core.handoff, HashSet::from(["h".to_string()]));
+    }
+    // The guard ends (a failed ack): `h` is released and nothing is left.
+    drop(guard);
+    settle_for(100).await;
+    assert_eq!(zero_modacks(&fake, "h"), 1);
+    let core = shared.core();
+    assert!(core.leases.is_empty());
+    assert!(core.handoff.is_empty());
+    assert!(core.direct_owned.is_empty());
+}
+
+/// Codex review round 10 P3-2: end to end — the driver's runtime is shut
+/// down while a handle with buffered messages is retained elsewhere: the
+/// buffer and lease gauges return to zero.
+#[test]
+fn driver_runtime_shutdown_clears_the_retained_handles_buffer() {
+    let fake = Fake::with_idle(s(30));
+    fake.script(0, Ok(msgs(&["a", "b", "c"])));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let src = rt.block_on(async {
+        let src = start(&fake, PersistentConfig::default());
+        settle_for(1).await;
+        assert_eq!(src.stats().buffered_messages, 3);
+        src
+    });
+    drop(rt);
+    let st = src.stats();
+    assert_eq!(st.buffered_messages, 0, "{st:?}");
+    assert_eq!((st.outstanding_messages, st.outstanding_bytes), (0, 0));
+    assert_eq!(src.health(), SourceHealth::ShutDown);
+}
+
+/// Codex review round 10 P3-3: a multi-chunk ack whose first chunks
+/// completed (one confirmed, one failed) when the shutdown deadline cut
+/// the rest is handed back with only its unresolved ids: those are re-sent
+/// directly, the completed ones are not sent or counted again, and the
+/// failed chunk's error is still reported.
+#[tokio::test(start_paused = true)]
+async fn partially_completed_multi_chunk_ack_resends_only_unresolved_ids() {
+    let fake = Fake::with_idle(s(30));
+    fake.chunk.store(1, Ordering::SeqCst);
+    let mut cfg = PersistentConfig::default();
+    cfg.receipt_modack = false;
+    fake.script(0, Ok(msgs(&["a", "b", "c", "d"])));
+    let (h, shared) = start_shared(&fake, cfg);
+    settle_for(1).await;
+    assert_eq!(
+        h.poll(&opts(10, 0, AckMode::Defer)).await.unwrap().count(),
+        4
+    );
+    // `a` and `b` complete at once (`b` fails); `c` and `d` stall.
+    fake.ack_delays
+        .lock()
+        .unwrap()
+        .extend([ms(0), ms(0), s(5), s(5)]);
+    fake.ack_results
+        .lock()
+        .unwrap()
+        .extend([Ok(()), Err(unavailable())]);
+    let all = ids(&["a", "b", "c", "d"]);
+    let ack = {
+        let h = h.clone();
+        let all = all.clone();
+        tokio::spawn(async move { h.ack(&all, AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    let before = h.stats();
+    assert_eq!((before.acked, before.settle_errors), (1, 1), "{before:?}");
+    assert_eq!(fake.acks().len(), 4);
+    let r = h.shutdown(ShutdownMode::NackBuffered, s(3)).await;
+    assert!(r.timed_out, "{r:?}");
+    let res = ack.await.unwrap();
+    assert!(res.is_err(), "the failed chunk is reported: {res:?}");
+    settle_for(10).await;
+
+    let mut sent = fake.acks();
+    assert_eq!(sent.len(), 6, "{sent:?}");
+    let mut resent: Vec<String> = sent.split_off(4).into_iter().flatten().collect();
+    resent.sort();
+    assert_eq!(resent, ids(&["c", "d"]), "only the unresolved ids");
+    let st = h.stats();
+    assert_eq!(st.acked, 3, "a, then c and d directly: {st:?}");
+    assert_eq!(st.unknown_settles, 2, "c and d only: {st:?}");
+    assert_eq!(st.settle_errors, 1, "{st:?}");
+    let core = shared.core();
+    assert!(core.leases.is_empty());
     assert_eq!(core.leases.inflight_len(), 0);
 }
