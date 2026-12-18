@@ -813,7 +813,7 @@ teardown — confirmed or failed before the report is published, counted
 under the same lock that publishes it; later ones appear only in the
 stats), `nacked_buffered`, `nack_errors` (including buffered
 messages whose release may be overtaken by an extension with an unknown
-outcome), `unsettled_released`, `releases_unconfirmed`
+outcome), `unsettled_released`, `left_to_direct_settles`, `releases_unconfirmed`
 (`max_lease` nacks and `manual` / `none` resets given up during shutdown or
 still unconfirmed when the driver stopped — including a reset whose message
 was being acked or nacked through `ack()` at that point; they redeliver
@@ -831,7 +831,17 @@ that starts while a `NackBuffered` shutdown is still flushing is
 registered like a queued settle: once it is confirmed, the buffered
 message leaves the buffer and the shutdown's release does not nack it
 again (a direct delayed nack is not cancelled by a later
-`modifyAckDeadline 0`).
+`modifyAckDeadline 0`).  Before releasing the buffer, the shutdown closes
+that registration and waits (within `within`) for the direct settles
+already registered, so a failed direct ack restores its message in time
+to be released with the rest.  A buffered message whose direct settle is
+still pending at the release (registered after it closed, or unresolved
+when `within` ran out) is left to that settle and counted in
+`left_to_direct_settles`: its lease is kept past teardown, and if the
+settle ends as a failed ack the message is released
+(`modifyAckDeadline 0`) from the direct path in the background, bounded
+by `settle_timeout` — it is never left hidden under its current lease
+(a failed release is counted in `releases_unconfirmed` in the stats).
 
 Concurrent and repeated calls are safe, including cancelled ones.  The
 first call atomically chooses the mode and the deadline and hands them to

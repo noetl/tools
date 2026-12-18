@@ -3685,3 +3685,162 @@ async fn unexpected_driver_drop_starts_the_janitor_for_abandoned_fences() {
     );
     assert_eq!(shared.core().leases.inflight_len(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Codex review round 8 regressions (noetl/tools#143)
+// ---------------------------------------------------------------------------
+
+/// A `NackBuffered` shutdown kept flushing by a slow driver-owned ack of
+/// `a` (2 s), with `b` and `c` buffered and the settle channel closed.
+/// Returns the handle, its shared state and the spawned shutdown.
+async fn shutdown_flushing_with_buffered(
+    fake: &Arc<Fake>,
+    within: Duration,
+) -> (
+    Arc<PersistentHandle<FakeT>>,
+    Arc<Shared>,
+    tokio::task::JoinHandle<Result<AckReport, ToolError>>,
+    tokio::task::JoinHandle<ShutdownReport>,
+) {
+    fake.script(0, Ok(msgs(&["a", "b", "c"])));
+    let (h, shared) = start_shared(fake, PersistentConfig::default());
+    settle_for(1).await;
+    let got = h.poll(&opts(1, 0, AckMode::Defer)).await.unwrap();
+    assert_eq!(got.messages.len(), 1);
+    *fake.ack_delay.lock().unwrap() = s(2);
+    let slow_ack = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["a"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    let stop = {
+        let h = h.clone();
+        tokio::spawn(async move { h.shutdown(ShutdownMode::NackBuffered, within).await })
+    };
+    settle_for(100).await;
+    assert!(h.cmd.is_closed(), "later settles go direct");
+    assert!(!shared.core().finished);
+    (h, shared, slow_ack, stop)
+}
+
+fn zero_modacks(fake: &Fake, id: &str) -> usize {
+    fake.modack_events(id)
+        .into_iter()
+        .filter(|(_, done, secs)| !*done && *secs == 0)
+        .count()
+}
+
+/// Codex review round 8 P2-1: a direct ack of a buffered message whose
+/// request fails only after the driver-owned flush work finished.  The
+/// shutdown waits for the registered direct settle before releasing the
+/// buffer, so the failed ack restores the entry in time and the message is
+/// released with the rest — not dropped from the buffer while `Settling`
+/// and left hidden under its lease.
+#[tokio::test(start_paused = true)]
+async fn direct_ack_failing_after_the_driver_flush_is_released_by_the_shutdown() {
+    let fake = Fake::with_idle(ms(50));
+    let (h, shared, slow_ack, stop) = shutdown_flushing_with_buffered(&fake, s(10)).await;
+    // `b`'s direct ack outlasts the driver's ack of `a` (2 s), then fails.
+    *fake.ack_delay.lock().unwrap() = s(4);
+    {
+        let mut res = fake.ack_results.lock().unwrap();
+        res.push_back(Ok(())); // the driver's ack of `a`
+        res.push_back(Err(unavailable())); // the direct ack of `b`
+    }
+    let direct = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["b"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    assert!(shared.core().leases.is_settling("b"));
+    slow_ack.await.unwrap().unwrap();
+    // The driver-owned work is done; the shutdown still waits for `b`.
+    settle_for(100).await;
+    assert!(!stop.is_finished(), "waits for the registered direct ack");
+    assert_eq!(zero_modacks(&fake, "c"), 0, "no release before it ends");
+    assert!(direct.await.unwrap().is_err());
+    let r = stop.await.unwrap();
+    assert!(!r.timed_out, "{r:?}");
+    for id in ["b", "c"] {
+        assert_eq!(zero_modacks(&fake, id), 1, "{id} released once");
+    }
+    assert_eq!(r.nacked_buffered, 2, "{r:?}");
+    assert_eq!(r.left_to_direct_settles, 0, "{r:?}");
+    assert_eq!(r.nack_errors, 0, "{r:?}");
+    let core = shared.core();
+    assert!(core.leases.is_empty());
+    assert!(core.handoff.is_empty());
+    assert_eq!(core.direct_open, 0);
+    assert_eq!(core.leases.inflight_len(), 0);
+}
+
+/// Codex review round 8 P2-1: a direct ack of a buffered message still
+/// pending when the shutdown deadline is hit.  The release leaves it to
+/// that ack and reports it (`left_to_direct_settles`, `timed_out`); its
+/// lease outlives the driver, and when the ack later fails the direct path
+/// releases the message (`modifyAckDeadline 0`) instead of leaving it
+/// hidden under its current lease.
+#[tokio::test(start_paused = true)]
+async fn direct_ack_pending_past_the_deadline_is_released_when_it_fails() {
+    let fake = Fake::with_idle(ms(50));
+    let (h, shared, slow_ack, stop) = shutdown_flushing_with_buffered(&fake, s(3)).await;
+    *fake.ack_delay.lock().unwrap() = s(5);
+    {
+        let mut res = fake.ack_results.lock().unwrap();
+        res.push_back(Ok(()));
+        res.push_back(Err(unavailable()));
+    }
+    let direct = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["b"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert!(r.timed_out, "{r:?}");
+    assert_eq!(r.left_to_direct_settles, 1, "`b` reported: {r:?}");
+    assert_eq!(r.unsettled_released, 0, "{r:?}");
+    {
+        let core = shared.core();
+        assert!(core.finished);
+        assert!(core.handoff.contains("b"));
+        assert!(core.leases.is_settling("b"), "kept for its pending ack");
+    }
+    assert_eq!(zero_modacks(&fake, "b"), 0, "not released under the ack");
+    // The ack fails after the shutdown: `b` is released from the direct
+    // path.
+    assert!(direct.await.unwrap().is_err());
+    settle_for(100).await;
+    assert_eq!(zero_modacks(&fake, "b"), 1, "released after the failed ack");
+    let core = shared.core();
+    assert!(core.handoff.is_empty());
+    assert!(!core.leases.contains("b"));
+    assert_eq!(core.leases.inflight_len(), 0, "its ticket ended");
+    assert_eq!(core.stats.releases_unconfirmed, 0, "{:?}", core.stats);
+}
+
+/// Codex review round 8 P2-1: the hand-off releases only after a failed
+/// ack — a handed-off message whose direct ack succeeds after the
+/// deadline is settled, never nacked.
+#[tokio::test(start_paused = true)]
+async fn handed_off_direct_ack_that_succeeds_is_not_released() {
+    let fake = Fake::with_idle(ms(50));
+    let (h, shared, slow_ack, stop) = shutdown_flushing_with_buffered(&fake, s(3)).await;
+    *fake.ack_delay.lock().unwrap() = s(5);
+    let direct = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["b"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert!(r.timed_out, "{r:?}");
+    assert_eq!(r.left_to_direct_settles, 1, "{r:?}");
+    direct.await.unwrap().unwrap();
+    settle_for(100).await;
+    assert_eq!(zero_modacks(&fake, "b"), 0, "acked, never nacked");
+    let core = shared.core();
+    assert!(core.handoff.is_empty());
+    assert!(core.leases.is_empty());
+    assert_eq!(core.leases.inflight_len(), 0);
+}

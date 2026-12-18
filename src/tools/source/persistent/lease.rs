@@ -44,7 +44,7 @@
 
 #![cfg_attr(not(feature = "pubsub"), allow(dead_code))]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -1151,13 +1151,25 @@ impl LeaseTable {
         v
     }
 
-    /// Drop every lease (ambiguity fences are kept: they outlive the
-    /// driver).  Returns how many there were.
-    pub fn clear(&mut self) -> usize {
-        let n = self.leases.len();
-        self.leases.clear();
-        self.bytes = 0;
-        n
+    /// Drop every lease but those of `keep` (ambiguity fences are kept:
+    /// they outlive the driver).  Returns how many were dropped.
+    pub fn clear_except(&mut self, keep: &HashSet<String>) -> usize {
+        if keep.is_empty() {
+            let n = self.leases.len();
+            self.leases.clear();
+            self.bytes = 0;
+            return n;
+        }
+        let gone: Vec<String> = self
+            .leases
+            .keys()
+            .filter(|id| !keep.contains(*id))
+            .cloned()
+            .collect();
+        for id in &gone {
+            self.remove(id);
+        }
+        gone.len()
     }
 }
 
@@ -1536,7 +1548,12 @@ mod tests {
             Some(t0 + s(1) + s(10) + s(20) + FENCE_MARGIN)
         );
         t.insert("c", 1, t0);
-        t.clear();
+        t.insert("d", 1, t0);
+        let keep: HashSet<String> = ["d".to_string()].into_iter().collect();
+        assert_eq!(t.clear_except(&keep), 1);
+        assert!(t.contains("d") && !t.contains("c"), "only `keep` stays");
+        assert_eq!(t.clear_except(&HashSet::new()), 1);
+        assert!(t.is_empty());
         assert_eq!(t.fence_len(), 2, "kept across clear");
         t.prune_fences(t0 + s(40));
         assert_eq!(t.fence_len(), 1);

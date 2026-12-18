@@ -480,6 +480,15 @@ pub struct ShutdownReport {
     /// Outstanding messages left to their current lease (not settled, not
     /// nacked; they redeliver when it ends).
     pub unsettled_released: u64,
+    /// Buffered messages not released by the shutdown because a direct
+    /// `ack()` of them (made once the settle channel was closed) was
+    /// still pending at the buffer release: started after the release
+    /// phase began, or still unresolved when `within` ran out.  Each is
+    /// left to that settle; if it ends failed with an ack among the failed
+    /// settles, the message is released (`modifyAckDeadline 0`) from the
+    /// direct path in the background, bounded by `settle_timeout`
+    /// (failures counted in [`PersistentStats::releases_unconfirmed`]).
+    pub left_to_direct_settles: u64,
     /// `within` elapsed before every step completed.
     pub timed_out: bool,
     /// This was not the first shutdown call.
@@ -549,6 +558,18 @@ pub(crate) struct Core {
     pub settled_ok: u64,
     /// Failed user settle requests (driver or direct), likewise.
     pub settle_failures: u64,
+    /// Direct settles registered in the lease table ([`Tracked`]) before
+    /// the shutdown's buffer release closed registration and not finished
+    /// yet: the shutdown waits for them (within its deadline) before it
+    /// releases the buffer.
+    pub direct_open: usize,
+    /// The shutdown's buffer-release phase started: direct settles
+    /// registered from now on are not waited for.
+    pub direct_closed: bool,
+    /// Buffered ids the shutdown left to a pending direct settle (see
+    /// [`ShutdownReport::left_to_direct_settles`]); their leases outlive
+    /// the driver until those settles resolve.
+    pub handoff: HashSet<String>,
     /// Largest number of settle callers the driver queued.
     #[cfg(test)]
     pub settle_backlog_peak: usize,
@@ -619,6 +640,9 @@ impl Shared {
                 recent: RecentIds::default(),
                 settled_ok: 0,
                 settle_failures: 0,
+                direct_open: 0,
+                direct_closed: false,
+                handoff: HashSet::new(),
                 #[cfg(test)]
                 settle_backlog_peak: 0,
             }),
@@ -761,17 +785,39 @@ impl Drop for Ticket {
 /// no longer tracked leaves the buffer — so the shutdown's buffer release
 /// never nacks a message a direct settle already settled.  Dropping the
 /// guard (early return, cancelled caller) resolves what is left as failed.
+///
+/// A guard registered before the release phase (`counted`) is waited for
+/// by the shutdown: a failed ack restores the buffered entry in time for
+/// the release.  A buffered id the release left to a still-pending settle
+/// (`Core::handoff`) is released by the guard itself, through `release`,
+/// when its settles end failed with an ack among them — so it is never
+/// left hidden under its current lease.
 struct Tracked {
     shared: Arc<Shared>,
     /// Registered ids not resolved yet (one entry per `begin_settle`).
     ids: Vec<String>,
     was_ack: bool,
+    /// Counted in `Core::direct_open` (registered before the release
+    /// phase closed registration).
+    counted: bool,
+    /// Releases handed-off ids (`modifyAckDeadline 0`) under the ticket
+    /// reserved for them, in the background.
+    release: Releaser,
 }
+
+/// Sends a release of `(ids, ticket seq)` reserved in the coordinator.
+type Releaser = Box<dyn Fn(Vec<String>, u64) + Send + Sync>;
 
 impl Tracked {
     /// Resolve one registered settle of each id of `chunk` (`ok(id)`: it
-    /// was confirmed).  Returns `true` when a buffer entry was dropped.
-    fn resolve(&mut self, core: &mut Core, chunk: &[String], ok: impl Fn(&str) -> bool) -> bool {
+    /// was confirmed).  Returns whether a buffer entry was dropped, and
+    /// the handed-off ids to release (with their ticket, reserved here).
+    fn resolve(
+        &mut self,
+        core: &mut Core,
+        chunk: &[String],
+        ok: impl Fn(&str) -> bool,
+    ) -> (bool, Option<(Vec<String>, u64)>) {
         let mut mine: Vec<String> = Vec::new();
         for id in chunk {
             if let Some(pos) = self.ids.iter().position(|x| x == id) {
@@ -780,32 +826,56 @@ impl Tracked {
         }
         resolve_settles(core, &mine, self.was_ack, ok)
     }
+
+    /// Start the release of handed-off ids (after the lock is released).
+    fn release(&self, rel: Option<(Vec<String>, u64)>) {
+        if let Some((ids, seq)) = rel {
+            (self.release)(ids, seq);
+        }
+    }
 }
 
 impl Drop for Tracked {
     fn drop(&mut self) {
-        if self.ids.is_empty() {
-            return;
-        }
         let ids = std::mem::take(&mut self.ids);
-        let unbuffered = resolve_settles(&mut self.shared.core(), &ids, self.was_ack, |_| false);
+        let (unbuffered, rel) = {
+            let mut core = self.shared.core();
+            if self.counted {
+                core.direct_open = core.direct_open.saturating_sub(1);
+            }
+            if ids.is_empty() {
+                (false, None)
+            } else {
+                resolve_settles(&mut core, &ids, self.was_ack, |_| false)
+            }
+        };
         if unbuffered {
             self.shared.arrived.notify_waiters();
+        }
+        self.release(rel);
+        if self.counted {
+            // The shutdown's wait for direct settles.
+            self.shared.ops_done.notify_waiters();
         }
     }
 }
 
 /// Resolve one pending user settle (begun by [`LeaseTable::begin_settle`])
 /// of each of `ids`: `settle_ok` when `ok(id)`, else `settle_failed`; the
-/// buffer entry of a buffered id no longer tracked is dropped.  Returns
-/// `true` when a buffer entry was dropped.
+/// buffer entry of a buffered id no longer tracked is dropped.  A
+/// handed-off id (`Core::handoff`) whose settles all ended leaves the
+/// hand-off; one restored to buffered (an ack failed) is dropped and
+/// returned for release, with a coordinator ticket reserved here (so the
+/// release keeps its place among later nacks of the id).  Returns whether
+/// a buffer entry was dropped, and the ids to release.
 fn resolve_settles(
     core: &mut Core,
     ids: &[String],
     was_ack: bool,
     ok: impl Fn(&str) -> bool,
-) -> bool {
+) -> (bool, Option<(Vec<String>, u64)>) {
     let mut unbuffer: HashSet<&str> = HashSet::new();
+    let mut release: Vec<String> = Vec::new();
     for id in ids {
         let drop_entry = if ok(id) {
             core.leases.settle_ok(id)
@@ -815,13 +885,98 @@ fn resolve_settles(
         if drop_entry {
             unbuffer.insert(id.as_str());
         }
+        if core.handoff.contains(id) {
+            if core.leases.is_buffered(id) {
+                core.leases.release(std::slice::from_ref(id));
+                core.handoff.remove(id);
+                release.push(id.clone());
+            } else if !core.leases.contains(id) {
+                // Settled, or dropped after failed nacks.
+                core.handoff.remove(id);
+            }
+            // Otherwise other settles of the id are still pending.
+        }
     }
-    if unbuffer.is_empty() {
-        return false;
+    let unbuffered = !unbuffer.is_empty();
+    if unbuffered {
+        core.buffer
+            .retain(|e| !unbuffer.contains(e.ack_id.as_str()));
     }
-    core.buffer
-        .retain(|e| !unbuffer.contains(e.ack_id.as_str()));
-    true
+    let rel = (!release.is_empty()).then(|| {
+        let seq = core.leases.reserve(&release, 0);
+        (release, seq)
+    });
+    (unbuffered, rel)
+}
+
+/// Release (`modifyAckDeadline 0`) buffered ids a shutdown left to a
+/// direct ack that then failed, under the coordinator ticket `seq`
+/// reserved for them: sent once it is the oldest left for each id, all
+/// within `timeout`.  Failures (or running out of time) are counted in
+/// `releases_unconfirmed`; the message then redelivers when its current
+/// lease ends.
+async fn release_handed_off<T: PullTransport>(
+    shared: Arc<Shared>,
+    t: Arc<T>,
+    ids: Vec<String>,
+    seq: u64,
+    timeout: Duration,
+) {
+    let ticket = Ticket {
+        shared: shared.clone(),
+        seq,
+        ids: ids.clone(),
+        handed: false,
+    };
+    let deadline = deadline_after(Instant::now(), timeout);
+    let ids = loop {
+        let notified = shared.ops_done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let core = shared.core();
+            let ids = core.leases.ticket_ids(&ids, seq);
+            if ids.is_empty() || core.leases.is_head(&ids, seq) {
+                break ids;
+            }
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            shared.core().stats.releases_unconfirmed += ids.len() as u64;
+            return;
+        }
+    };
+    for chunk in t.chunk_ack_ids(&ids) {
+        let n = chunk.len() as u64;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            shared.core().stats.releases_unconfirmed += n;
+            continue;
+        }
+        shared
+            .core()
+            .leases
+            .mark_sent(&chunk, seq, Instant::now(), false);
+        let r = run_verb(&*t, Verb::Modack(0), &chunk, left).await;
+        {
+            let mut core = shared.core();
+            // A nack: no fence whatever the outcome.
+            core.leases.end_ticket(&chunk, seq, false);
+            match r {
+                Ok(()) => {
+                    // A fenced id's release may be overtaken: unconfirmed.
+                    let fenced = fenced_wait(&core.leases, &chunk, Instant::now())
+                        .map_or(0, |(k, _)| k as u64);
+                    core.stats.releases_unconfirmed += fenced;
+                }
+                Err(_) => {
+                    core.stats.settle_errors += 1;
+                    core.stats.releases_unconfirmed += n;
+                }
+            }
+        }
+        shared.ops_done.notify_waiters();
+    }
+    drop(ticket);
 }
 
 // ---------------------------------------------------------------------------
@@ -954,6 +1109,36 @@ impl<T: PullTransport> PersistentHandle<T> {
         self.transport.source_name()
     }
 
+    /// What a [`Tracked`] guard uses to release handed-off ids: a
+    /// background task bounded by `settle_timeout` (outside a runtime the
+    /// ticket is ended at once and the ids counted as unconfirmed).
+    fn releaser(&self) -> Releaser {
+        let shared = self.shared.clone();
+        let t = self.transport.clone();
+        let timeout = self.settle_timeout;
+        Box::new(
+            move |ids: Vec<String>, seq: u64| match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    rt.spawn(release_handed_off(
+                        shared.clone(),
+                        t.clone(),
+                        ids,
+                        seq,
+                        timeout,
+                    ));
+                }
+                Err(_) => {
+                    {
+                        let mut core = shared.core();
+                        core.leases.end_ticket(&ids, seq, false);
+                        core.stats.releases_unconfirmed += ids.len() as u64;
+                    }
+                    shared.ops_done.notify_waiters();
+                }
+            },
+        )
+    }
+
     /// Reserve a ticket for a nack of `ids` (see [`LeaseTable::reserve`]).
     fn ticket(&self, core: &mut Core, ids: &[String], secs: u32) -> Ticket {
         Ticket {
@@ -1061,16 +1246,19 @@ impl<T: PullTransport> PersistentHandle<T> {
             // reported as ambiguous.  Nothing is sent once it is gone.
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                let unbuffered = {
+                let (unbuffered, rel) = {
                     let mut core = self.shared.core();
                     core.stats.settle_errors += 1;
                     core.settle_failures += 1;
                     tracked
                         .as_mut()
-                        .is_some_and(|tr| tr.resolve(&mut core, &chunk, |_| false))
+                        .map_or((false, None), |tr| tr.resolve(&mut core, &chunk, |_| false))
                 };
                 if unbuffered {
                     self.shared.arrived.notify_waiters();
+                }
+                if let Some(tr) = tracked.as_ref() {
+                    tr.release(rel);
                 }
                 first_err.get_or_insert_with(timed_out);
                 continue;
@@ -1085,6 +1273,7 @@ impl<T: PullTransport> PersistentHandle<T> {
             let mut fenced_now = false;
             let mut cleared = false;
             let mut unbuffered = false;
+            let mut rel = None;
             {
                 let mut core = self.shared.core();
                 if let Some(seq) = seq {
@@ -1115,7 +1304,7 @@ impl<T: PullTransport> PersistentHandle<T> {
                 // Lease state and buffer, per id: confirmed (a nack of a
                 // fenced id excepted) or failed, as in `Driver::on_chunk`.
                 if let Some(tr) = tracked.as_mut() {
-                    unbuffered = tr.resolve(&mut core, &chunk, |id| match (&r, verb) {
+                    (unbuffered, rel) = tr.resolve(&mut core, &chunk, |id| match (&r, verb) {
                         (Ok(()), Verb::Ack) => true,
                         (Ok(()), Verb::Modack(_)) => !fenced_ids.contains(id),
                         (Err(_), _) => false,
@@ -1125,6 +1314,9 @@ impl<T: PullTransport> PersistentHandle<T> {
             if unbuffered {
                 // A FIFO `poll` behind a settling buffered entry may proceed.
                 self.shared.arrived.notify_waiters();
+            }
+            if let Some(tr) = tracked.as_ref() {
+                tr.release(rel);
             }
             if seq.is_some() {
                 self.shared.ops_done.notify_waiters();
@@ -1176,10 +1368,18 @@ impl<T: PullTransport> PersistentHandle<T> {
                     };
                     let tracked = (!core.finished).then(|| {
                         core.leases.begin_settle(&ids);
+                        // Registered before the release phase: the
+                        // shutdown waits for it before releasing.
+                        let counted = !core.direct_closed;
+                        if counted {
+                            core.direct_open += 1;
+                        }
                         Tracked {
                             shared: self.shared.clone(),
                             ids: ids.clone(),
                             was_ack: verb == Verb::Ack,
+                            counted,
+                            release: self.releaser(),
                         }
                     });
                     (ticket, tracked)

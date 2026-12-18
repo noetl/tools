@@ -1106,7 +1106,9 @@ impl<T: PullTransport> Driver<T> {
     /// are done (`true`) or `deadline`.  Starts no new extension.  A queued
     /// nack waiting for an earlier ticket of its id keeps the flush going
     /// (it is woken whenever a request of the coordinator ends).
-    async fn flush(&mut self, deadline: Instant) -> bool {
+    /// `direct`: also wait for the direct settles registered before the
+    /// release phase (`Core::direct_open`; each wakes it when it ends).
+    async fn flush(&mut self, deadline: Instant, direct: bool) -> bool {
         let shared = self.shared.clone();
         loop {
             let ops_done = shared.ops_done.notified();
@@ -1126,6 +1128,7 @@ impl<T: PullTransport> Driver<T> {
                 && self.queue.is_empty()
                 && self.lease_ops.is_empty()
                 && retry.is_none()
+                && (!direct || self.shared.core().direct_open == 0)
             {
                 return true;
             }
@@ -1213,7 +1216,18 @@ impl<T: PullTransport> Driver<T> {
                 Err(_) => break,
             }
         }
-        if !self.flush(deadline).await {
+        if !self.flush(deadline, false).await {
+            r.timed_out = true;
+        }
+
+        // 2b. Direct settles (callers once the channel closed) registered
+        //     so far may still restore buffered entries (a failed ack):
+        //     close registration for the release phase, then wait for those
+        //     already registered (servicing releases meanwhile) within the
+        //     deadline.  Later ones, and any still pending at the deadline,
+        //     are handed off below.
+        self.shared.core().direct_closed = true;
+        if !self.flush(deadline, true).await {
             r.timed_out = true;
         }
 
@@ -1225,13 +1239,18 @@ impl<T: PullTransport> Driver<T> {
         //    direct nack of the id waits for it.
         let (release, stuck): (Vec<String>, u64) = {
             let mut core = self.shared.core();
-            // A buffered entry whose user settle is still pending (only
-            // after the deadline was hit) is left to that settle.
+            // A buffered entry whose direct settle is still pending
+            // (registered after the wait above, or the deadline was hit) is
+            // handed off to that settle: its lease is kept past teardown,
+            // and should the settle end as a failed ack, the direct path
+            // releases it (see `Tracked`), so it is never left hidden.
             let entries: Vec<String> = core.buffer.drain(..).map(|b| b.ack_id).collect();
-            let buffered: Vec<String> = entries
+            let (buffered, settling): (Vec<String>, Vec<String>) = entries
                 .into_iter()
-                .filter(|id| core.leases.is_buffered(id))
-                .collect();
+                .filter(|id| core.leases.contains(id))
+                .partition(|id| core.leases.is_buffered(id));
+            r.left_to_direct_settles = settling.len() as u64;
+            core.handoff.extend(settling);
             core.leases.release(&buffered);
             let (busy, free): (Vec<String>, Vec<String>) = buffered
                 .into_iter()
@@ -1302,7 +1321,7 @@ impl<T: PullTransport> Driver<T> {
                     Step::Shutdown { .. } => {}
                 }
             }
-            if !self.flush(deadline).await {
+            if !self.flush(deadline, false).await {
                 r.timed_out = true;
             }
         }
@@ -1383,7 +1402,9 @@ impl<T: PullTransport> Driver<T> {
             core.leases.abandon_ops(Instant::now());
             let releasing = core.leases.releasing_count() as u64;
             core.stats.releases_unconfirmed += releasing;
-            (core.leases.clear() as u64, releasing)
+            // Handed-off leases stay until their direct settles resolve.
+            let core = &mut *core;
+            (core.leases.clear_except(&core.handoff) as u64, releasing)
         };
         for (reply, err) in replies {
             let _ = reply.send(Reply::Fallback(err));
