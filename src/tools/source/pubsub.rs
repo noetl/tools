@@ -22,12 +22,14 @@
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::auth::GcpAuth;
 use crate::error::ToolError;
 use crate::redact;
 
+use super::persistent::transport::{ErrorClass, PullTransport, Received, TransportError};
 use super::{
     decode_payload, normalize_headers, pubsub_effective_timeout_ms, AckDisposition, AckReport,
     PollOptions, PollOutcome, PolledMessage, SourceClient,
@@ -265,7 +267,10 @@ impl PubSubClient {
         bearer: Option<Option<&str>>,
     ) -> Result<serde_json::Value, ToolError> {
         let Some(deadline) = deadline else {
-            return self.post_inner(resource, verb, body, None, bearer).await;
+            return self
+                .post_inner(resource, verb, body, None, bearer)
+                .await
+                .map_err(|f| f.error);
         };
         let budget = deadline.saturating_duration_since(Instant::now());
         tokio::time::timeout_at(
@@ -273,7 +278,156 @@ impl PubSubClient {
             self.post_inner(resource, verb, body, Some((deadline, budget)), bearer),
         )
         .await
-        .unwrap_or_else(|_| Err(timeout_error(verb, budget)))
+        .unwrap_or_else(|_| Err(PostFailure::plain(timeout_error(verb, budget))))
+        .map_err(|f| f.error)
+    }
+
+    /// [`Self::post`] for the persistent source: the same request and the
+    /// same redacted error text, plus a [`TransportError`] class derived from
+    /// the HTTP status / transport failure (never from server text).
+    pub(crate) async fn post_classified(
+        &self,
+        resource: &str,
+        verb: &str,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let deadline = Instant::now() + timeout;
+        let res = tokio::time::timeout_at(
+            deadline.into(),
+            self.post_inner(resource, verb, body, Some((deadline, timeout)), None),
+        )
+        .await;
+        match res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(f)) => Err(self.classify(f)),
+            Err(_) => Err(TransportError::timeout(error_text(&timeout_error(
+                verb, timeout,
+            )))),
+        }
+    }
+
+    /// Classify a failed request.  Only the status code and transport flags
+    /// are inspected; the message is the already-redacted error text.
+    fn classify(&self, f: PostFailure) -> TransportError {
+        let message = error_text(&f.error);
+        match f.status {
+            Some(code) => {
+                let (class, auth_rejected) = classify_status(code, self.refreshable_auth());
+                let mut e = TransportError::new(class, message);
+                e.auth_rejected = auth_rejected;
+                e
+            }
+            None if f.timed_out => TransportError::timeout(message),
+            None => TransportError::transient(message),
+        }
+    }
+
+    /// True when the credential can be refreshed by the provider (ADC), so a
+    /// 401 may be transient.
+    fn refreshable_auth(&self) -> bool {
+        matches!(self.auth, PubSubAuth::Adc(_))
+    }
+
+    /// One long-pull for the persistent source: `{"maxMessages": max}` (no
+    /// `returnImmediately`), bounded by `timeout` over credential lookup,
+    /// request and body.  The body is validated with the same fail-closed id
+    /// checks as the bounded drain and normalized by [`normalize_received`].
+    pub(crate) async fn pull_once(
+        &self,
+        subscription: &str,
+        max: u32,
+        timeout: Duration,
+    ) -> Result<Vec<Received>, TransportError> {
+        let deadline = Instant::now() + timeout;
+        let bearer = match tokio::time::timeout_at(deadline.into(), self.bearer()).await {
+            Err(_) => {
+                return Err(TransportError::timeout(
+                    "subscription[pubsub] pull timed out acquiring credentials",
+                ))
+            }
+            // ADC fetch failures (metadata-server hiccups) are transient.
+            Ok(Err(e)) => return Err(TransportError::transient(error_text(&e))),
+            Ok(Ok(b)) => b,
+        };
+        let url = self.url(subscription, "pull");
+        let req = self.request(
+            &url,
+            &serde_json::json!({ "maxMessages": max }),
+            Some(deadline.saturating_duration_since(Instant::now())),
+            bearer.as_deref(),
+        );
+        let work = async {
+            let resp = req.send().await.map_err(|e| {
+                if e.is_timeout() {
+                    TransportError::timeout(format!(
+                        "subscription[pubsub] pull timed out after {} ms",
+                        timeout.as_millis()
+                    ))
+                } else {
+                    TransportError::transient(format!(
+                        "subscription[pubsub] pull failed: {}",
+                        redact::reqwest_error_without_url(e)
+                    ))
+                }
+            })?;
+            if !resp.status().is_success() {
+                let code = resp.status().as_u16();
+                let f = PostFailure {
+                    status: Some(code),
+                    timed_out: false,
+                    error: self.http_error("pull", resp).await,
+                };
+                return Err(self.classify(f));
+            }
+            resp.json::<serde_json::Value>().await.map_err(|e| {
+                if e.is_timeout() {
+                    TransportError::timeout(format!(
+                        "subscription[pubsub] pull timed out after {} ms",
+                        timeout.as_millis()
+                    ))
+                } else {
+                    TransportError::invalid(format!(
+                        "subscription[pubsub] pull decode: {}",
+                        redact::reqwest_error_without_url(e)
+                    ))
+                }
+            })
+        };
+        let body = match tokio::time::timeout_at(deadline.into(), work).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(TransportError::timeout(format!(
+                    "subscription[pubsub] pull timed out after {} ms",
+                    timeout.as_millis()
+                )))
+            }
+        };
+        let received = body
+            .get("receivedMessages")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        validate_pulled_ids(&received, bearer.as_deref())
+            .map_err(|e| TransportError::invalid(error_text(&e)))?;
+        let mut out = Vec::with_capacity(received.len());
+        for (i, rm) in received.iter().enumerate() {
+            let (message, ack_id, size_bytes) = normalize_received(rm);
+            if ack_id.is_empty() {
+                return Err(TransportError::invalid(format!(
+                    "subscription[pubsub] pull response receivedMessages[{}] has no ackId; \
+                     nothing was buffered",
+                    i
+                )));
+            }
+            out.push(Received {
+                ack_id,
+                message_id: message.id.clone(),
+                size_bytes,
+                message,
+            });
+        }
+        Ok(out)
     }
 
     async fn post_inner(
@@ -283,12 +437,12 @@ impl PubSubClient {
         body: &serde_json::Value,
         deadline: Option<(Instant, Duration)>,
         bearer: Option<Option<&str>>,
-    ) -> Result<serde_json::Value, ToolError> {
+    ) -> Result<serde_json::Value, PostFailure> {
         let resolved;
         let bearer = match bearer {
             Some(b) => b,
             None => {
-                resolved = self.bearer().await?;
+                resolved = self.bearer().await.map_err(PostFailure::plain)?;
                 resolved.as_deref()
             }
         };
@@ -303,22 +457,30 @@ impl PubSubClient {
         } else {
             ""
         };
-        let transport = |what: &str, e: reqwest::Error| match deadline {
-            Some((_, budget)) if e.is_timeout() => timeout_error(verb, budget),
-            _ => {
-                // A connect error (refused, DNS, TLS handshake) never
-                // reached the server: nothing can have been published.
-                let hint = if e.is_connect() { "" } else { hint };
-                publish_error(
-                    !hint.is_empty(),
-                    format!(
-                        "subscription[pubsub] {} {}: {}{}",
-                        verb,
-                        what,
-                        redact::reqwest_error_without_url(e),
-                        hint
-                    ),
-                )
+        let transport = |what: &str, e: reqwest::Error| {
+            let timed_out = e.is_timeout();
+            let error = match deadline {
+                Some((_, budget)) if e.is_timeout() => timeout_error(verb, budget),
+                _ => {
+                    // A connect error (refused, DNS, TLS handshake) never
+                    // reached the server: nothing can have been published.
+                    let hint = if e.is_connect() { "" } else { hint };
+                    publish_error(
+                        !hint.is_empty(),
+                        format!(
+                            "subscription[pubsub] {} {}: {}{}",
+                            verb,
+                            what,
+                            redact::reqwest_error_without_url(e),
+                            hint
+                        ),
+                    )
+                }
+            };
+            PostFailure {
+                status: None,
+                timed_out,
+                error,
             }
         };
         let resp = self
@@ -327,7 +489,12 @@ impl PubSubClient {
             .await
             .map_err(|e| transport("failed", e))?;
         if !resp.status().is_success() {
-            return Err(self.http_error(verb, resp).await);
+            let code = resp.status().as_u16();
+            return Err(PostFailure {
+                status: Some(code),
+                timed_out: false,
+                error: self.http_error(verb, resp).await,
+            });
         }
         // Only `publish` returns data we use; any 2xx `acknowledge` /
         // `modifyAckDeadline` is a success, whatever (or no) body it has.
@@ -339,10 +506,10 @@ impl PubSubClient {
         let mut text: Vec<u8> = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| transport("decode", e))? {
             if chunk.len() > PUBLISH_RESPONSE_MAX_BYTES - text.len() {
-                return Err(ToolError::AmbiguousSideEffect(format!(
+                return Err(PostFailure::plain(ToolError::AmbiguousSideEffect(format!(
                     "subscription[pubsub] {} decode: response body over {} bytes{}",
                     verb, PUBLISH_RESPONSE_MAX_BYTES, hint
-                )));
+                ))));
             }
             text.extend_from_slice(&chunk);
         }
@@ -350,7 +517,7 @@ impl PubSubClient {
             return Ok(serde_json::json!({}));
         }
         let value: serde_json::Value = serde_json::from_slice(&text).map_err(|e| {
-            ToolError::AmbiguousSideEffect(format!(
+            PostFailure::plain(ToolError::AmbiguousSideEffect(format!(
                 "subscription[pubsub] {} decode: invalid JSON response ({} error at line {} \
                  column {}){}",
                 verb,
@@ -363,15 +530,15 @@ impl PubSubClient {
                 e.line(),
                 e.column(),
                 hint
-            ))
+            )))
         })?;
         // A returned id must never reflect the credential we sent.
         if let Some(i) = reflected_token_index(&value, bearer) {
-            return Err(ToolError::AmbiguousSideEffect(format!(
+            return Err(PostFailure::plain(ToolError::AmbiguousSideEffect(format!(
                 "subscription[pubsub] publish response messageIds[{}] is not a \
                  plausible message id (not echoed){}",
                 i, hint
-            )));
+            ))));
         }
         Ok(value)
     }
@@ -462,6 +629,81 @@ pub fn check_ack_request_size(verb: &str, body: &serde_json::Value) -> Result<()
         )));
     }
     Ok(())
+}
+
+/// A failed [`PubSubClient`] request: the (already redacted) error the
+/// tool reports, plus what [`PubSubClient::classify`] needs to classify it.
+struct PostFailure {
+    /// HTTP status of a non-2xx answer; `None` when no response was received.
+    status: Option<u16>,
+    /// The client deadline elapsed.
+    timed_out: bool,
+    error: ToolError,
+}
+
+impl PostFailure {
+    /// A failure with no HTTP status that is not a timeout.
+    fn plain(error: ToolError) -> Self {
+        Self {
+            status: None,
+            timed_out: false,
+            error,
+        }
+    }
+}
+
+/// The inner (already redacted) message of a [`ToolError`], without the
+/// `Display` prefix (`Execution failed: ...`).
+fn error_text(e: &ToolError) -> String {
+    match e {
+        ToolError::ExecutionFailed(m)
+        | ToolError::AmbiguousSideEffect(m)
+        | ToolError::Configuration(m) => m.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Error class for an HTTP status (design §1.5).  Returns the class and
+/// whether it is a 401 for a refreshable credential (`refreshable_auth`),
+/// which the driver retries once before treating it as permanent.
+///
+/// - permanent: 400 (INVALID_ARGUMENT / FAILED_PRECONDITION), 401, 403, 404,
+///   and any other 4xx not listed as transient;
+/// - transient: 408, 409 (ABORTED), 429, 499, every 5xx and anything else.
+pub(crate) fn classify_status(code: u16, refreshable_auth: bool) -> (ErrorClass, bool) {
+    match code {
+        401 => (ErrorClass::Permanent, refreshable_auth),
+        408 | 409 | 429 | 499 => (ErrorClass::Transient, false),
+        400..=499 => (ErrorClass::Permanent, false),
+        _ => (ErrorClass::Transient, false),
+    }
+}
+
+/// Bytes of the `acknowledge` / `modifyAckDeadline` body around the ids:
+/// `{"ackIds":[],"ackDeadlineSeconds":600}` plus margin.
+const ACK_BODY_OVERHEAD: usize = 64;
+
+/// Greedily pack `ids` into chunks whose encoded request body stays within
+/// `limit` bytes (each id costs its JSON-encoded length plus a comma).  An
+/// id too large on its own still gets a chunk (the request is then rejected
+/// by [`check_ack_request_size`] before any I/O).
+pub(crate) fn chunk_ack_ids_by_size(ids: &[String], limit: usize) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut size = ACK_BODY_OVERHEAD;
+    for id in ids {
+        let cost = serde_json::to_string(id).map_or(id.len() + 2, |s| s.len()) + 1;
+        if !cur.is_empty() && size + cost > limit {
+            out.push(std::mem::take(&mut cur));
+            size = ACK_BODY_OVERHEAD;
+        }
+        size += cost;
+        cur.push(id.clone());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Timeout error for `verb`; a `publish` may still have been accepted.
@@ -923,6 +1165,147 @@ pub fn resolve_resource(
     Ok(format!("projects/{}/{}/{}", project, kind, value))
 }
 
+/// Normalize one `receivedMessages[]` entry into the uniform envelope.
+///
+/// Returns the message, its ack id (`""` when absent) and an approximate
+/// size for flow control (encoded `message` JSON length).  Shared by the
+/// bounded drain and the persistent source so both produce exactly the same
+/// shape (`id` / `data` / `headers` / `attributes` / `metadata{messageId,
+/// publishTime, deliveryAttempt, ackId}` / `ack_id`).  The ids must already
+/// have passed [`validate_pulled_ids`].
+pub(crate) fn normalize_received(rm: &serde_json::Value) -> (PolledMessage, String, u64) {
+    let ack_id = rm.get("ackId").and_then(|v| v.as_str()).unwrap_or("");
+    let msg = rm
+        .get("message")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let size = serde_json::to_vec(&msg).map_or(0, |v| v.len()) as u64;
+
+    let message_id = msg
+        .get("messageId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // `data` is base64; decode then JSON-or-string normalize.
+    let data = match msg.get("data").and_then(|v| v.as_str()) {
+        Some(b64) => match BASE64.decode(b64) {
+            Ok(bytes) => decode_payload(&bytes),
+            Err(_) => serde_json::Value::Null,
+        },
+        None => serde_json::Value::Null,
+    };
+
+    // Attributes are a flat string→string map.
+    let attributes = msg
+        .get("attributes")
+        .cloned()
+        .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+    let header_entries: Vec<(String, Vec<String>)> = attributes
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), vec![v.as_str().unwrap_or("").to_string()]))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let message = PolledMessage {
+        id: message_id,
+        data,
+        headers: normalize_headers(header_entries),
+        attributes,
+        metadata: serde_json::json!({
+            "messageId": msg.get("messageId").and_then(|v| v.as_str()).map_or(serde_json::Value::Null, |v| v.into()),
+            "publishTime": msg.get("publishTime").cloned().unwrap_or(serde_json::Value::Null),
+            "deliveryAttempt": rm.get("deliveryAttempt").cloned().unwrap_or(serde_json::Value::Null),
+            "ackId": ack_id,
+        }),
+        ack_id: if ack_id.is_empty() {
+            None
+        } else {
+            Some(ack_id.to_string())
+        },
+    };
+    (message, ack_id.to_string(), size)
+}
+
+/// REST long-pull transport for the persistent source (noetl/tools#143):
+/// `subscriptions:pull` without `returnImmediately` and a long client
+/// deadline, plus `acknowledge` / `modifyAckDeadline`, all through the shared
+/// [`PubSubClient`] (same endpoint / auth / redaction rules as the bounded
+/// drain).
+pub(crate) struct RestLongPull {
+    client: Arc<PubSubClient>,
+    /// Full `projects/<p>/subscriptions/<s>` path (validated).
+    subscription: String,
+}
+
+impl RestLongPull {
+    pub(crate) fn new(client: Arc<PubSubClient>, subscription: String) -> Self {
+        Self {
+            client,
+            subscription,
+        }
+    }
+}
+
+#[async_trait]
+impl PullTransport for RestLongPull {
+    fn source_name(&self) -> &'static str {
+        "pubsub"
+    }
+
+    async fn pull(&self, max: u32, timeout: Duration) -> Result<Vec<Received>, TransportError> {
+        self.client
+            .pull_once(&self.subscription, max, timeout)
+            .await
+    }
+
+    async fn acknowledge(
+        &self,
+        ack_ids: &[String],
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        if ack_ids.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::json!({ "ackIds": ack_ids });
+        check_ack_request_size("acknowledge", &body)
+            .map_err(|e| TransportError::permanent(error_text(&e)))?;
+        self.client
+            .post_classified(&self.subscription, "acknowledge", &body, timeout)
+            .await
+    }
+
+    async fn modify_ack_deadline(
+        &self,
+        ack_ids: &[String],
+        secs: u32,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        if i64::from(secs) > ACK_DEADLINE_MAX_SECS {
+            return Err(TransportError::permanent(format!(
+                "subscription[pubsub] ack_deadline_seconds must be within 0..={}",
+                ACK_DEADLINE_MAX_SECS
+            )));
+        }
+        if ack_ids.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::json!({ "ackIds": ack_ids, "ackDeadlineSeconds": secs });
+        check_ack_request_size("modifyAckDeadline", &body)
+            .map_err(|e| TransportError::permanent(error_text(&e)))?;
+        self.client
+            .post_classified(&self.subscription, "modifyAckDeadline", &body, timeout)
+            .await
+    }
+
+    fn chunk_ack_ids(&self, ids: &[String]) -> Vec<Vec<String>> {
+        chunk_ack_ids_by_size(ids, ACK_REQUEST_MAX_BYTES)
+    }
+}
+
 /// A bounded Google Pub/Sub pull drain.
 pub struct PubSubSource {
     /// Full subscription resource: `projects/<p>/subscriptions/<s>`.
@@ -1057,62 +1440,11 @@ impl SourceClient for PubSubSource {
         let mut ack_ids: Vec<String> = Vec::with_capacity(received.len());
 
         for rm in &received {
-            let ack_id = rm.get("ackId").and_then(|v| v.as_str()).unwrap_or("");
-            let msg = rm
-                .get("message")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-
-            let message_id = msg
-                .get("messageId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            // `data` is base64; decode then JSON-or-string normalize.
-            let data = match msg.get("data").and_then(|v| v.as_str()) {
-                Some(b64) => match BASE64.decode(b64) {
-                    Ok(bytes) => decode_payload(&bytes),
-                    Err(_) => serde_json::Value::Null,
-                },
-                None => serde_json::Value::Null,
-            };
-
-            // Attributes are a flat string→string map.
-            let attributes = msg
-                .get("attributes")
-                .cloned()
-                .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-            let header_entries: Vec<(String, Vec<String>)> = attributes
-                .as_object()
-                .map(|m| {
-                    m.iter()
-                        .map(|(k, v)| (k.clone(), vec![v.as_str().unwrap_or("").to_string()]))
-                        .collect()
-                })
-                .unwrap_or_default();
-
+            let (message, ack_id, _) = normalize_received(rm);
             if !ack_id.is_empty() {
-                ack_ids.push(ack_id.to_string());
+                ack_ids.push(ack_id);
             }
-
-            messages.push(PolledMessage {
-                id: message_id,
-                data,
-                headers: normalize_headers(header_entries),
-                attributes,
-                metadata: serde_json::json!({
-                    "messageId": msg.get("messageId").and_then(|v| v.as_str()).map_or(serde_json::Value::Null, |v| v.into()),
-                    "publishTime": msg.get("publishTime").cloned().unwrap_or(serde_json::Value::Null),
-                    "deliveryAttempt": rm.get("deliveryAttempt").cloned().unwrap_or(serde_json::Value::Null),
-                    "ackId": ack_id,
-                }),
-                ack_id: if ack_id.is_empty() {
-                    None
-                } else {
-                    Some(ack_id.to_string())
-                },
-            });
+            messages.push(message);
         }
 
         // Ack within the drain when requested and there's something to ack.
@@ -2512,5 +2844,347 @@ mod tests {
             assert_eq!(out.messages[0].metadata["messageId"], mid);
             assert_eq!(ack_requests(&server).await, 1);
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Persistent source REST transport (noetl/tools#143)
+    // -----------------------------------------------------------------
+
+    /// A client sending `Bearer tok-secret` to `endpoint` (real, non-emulator mode).
+    fn token_client(endpoint: String) -> Arc<PubSubClient> {
+        Arc::new(PubSubClient {
+            endpoint,
+            auth: PubSubAuth::Token("tok-secret".into()),
+            client: reqwest::Client::new(),
+        })
+    }
+
+    fn rest(client: Arc<PubSubClient>) -> RestLongPull {
+        RestLongPull::new(client, "projects/p/subscriptions/sub".into())
+    }
+
+    fn two_messages() -> serde_json::Value {
+        serde_json::json!({ "receivedMessages": [
+            { "ackId": "a1", "deliveryAttempt": 2, "message": {
+                "messageId": "11", "data": "eyJrIjoxfQ==", "publishTime": "2026-12-17T00:00:00Z",
+                "attributes": { "X-Trace": "t1" } } },
+            { "ackId": "a2", "message": { "messageId": "12", "data": "aGVsbG8=" } }
+        ]})
+    }
+
+    /// The long-pull sends exactly `{"maxMessages": max}` — no
+    /// `returnImmediately` — and normalizes messages exactly like the
+    /// bounded drain (shared `normalize_received`).
+    #[tokio::test]
+    async fn long_pull_body_and_shape_match_the_bounded_drain() {
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/subscriptions/sub:pull"))
+            .and(body_json(serde_json::json!({ "maxMessages": 7 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(two_messages()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = Arc::new(PubSubClient::new(Some(server.uri()), None).unwrap());
+        let got = rest(client).pull(7, Duration::from_secs(10)).await.unwrap();
+        server.verify().await;
+        // No Authorization header to an emulator endpoint.
+        let req = &server.received_requests().await.unwrap()[0];
+        assert!(req.headers.get("authorization").is_none());
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].ack_id, "a1");
+        assert_eq!(got[0].message_id, "11");
+        assert!(got[0].size_bytes > 0);
+        assert_eq!(got[0].message.data, serde_json::json!({ "k": 1 }));
+        assert_eq!(got[0].message.headers["x-trace"], "t1");
+        assert_eq!(got[0].message.metadata["deliveryAttempt"], 2);
+        assert_eq!(got[1].message.data, serde_json::json!("hello"));
+
+        // Same body through the bounded drain: identical messages.
+        let server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/subscriptions/sub:pull"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(two_messages()))
+            .mount(&server2)
+            .await;
+        let src = PubSubSource::new(
+            "projects/p/subscriptions/sub".into(),
+            Some(server2.uri()),
+            None,
+        )
+        .unwrap();
+        let out = src
+            .poll(&PollOptions {
+                batch: 10,
+                timeout_ms: 100,
+                ack: crate::tools::source::AckMode::Defer,
+            })
+            .await
+            .unwrap();
+        let bounded: Vec<PolledMessage> = out.messages;
+        let persistent: Vec<PolledMessage> = got.into_iter().map(|r| r.message).collect();
+        assert_eq!(bounded, persistent);
+        assert_eq!(out.ack_ids, vec!["a1", "a2"]);
+    }
+
+    #[tokio::test]
+    async fn ack_and_modack_bodies() {
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/subscriptions/sub:acknowledge"))
+            .and(body_json(serde_json::json!({ "ackIds": ["a1", "a2"] })))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/projects/p/subscriptions/sub:modifyAckDeadline"))
+            .and(body_json(
+                serde_json::json!({ "ackIds": ["a1"], "ackDeadlineSeconds": 60 }),
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let t = rest(Arc::new(
+            PubSubClient::new(Some(server.uri()), None).unwrap(),
+        ));
+        let ids = vec!["a1".to_string(), "a2".to_string()];
+        t.acknowledge(&ids, Duration::from_secs(5)).await.unwrap();
+        t.modify_ack_deadline(&ids[..1], 60, Duration::from_secs(5))
+            .await
+            .unwrap();
+        // Empty is a no-op; an out-of-range deadline is rejected before I/O.
+        t.acknowledge(&[], Duration::from_secs(5)).await.unwrap();
+        let e = t
+            .modify_ack_deadline(&ids, 601, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(e.class, ErrorClass::Permanent);
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// Chunks keep every id, in order, and each encoded request body stays
+    /// within Pub/Sub's 512 KB limit.
+    #[test]
+    fn ack_ids_are_chunked_under_512kb() {
+        let ids: Vec<String> = (0..400)
+            .map(|i| format!("{i:04}{}", "A".repeat(ACK_ID_MAX_BYTES - 4)))
+            .collect();
+        let t = rest(Arc::new(
+            PubSubClient::new(Some("http://localhost:8085".into()), None).unwrap(),
+        ));
+        let chunks = t.chunk_ack_ids(&ids);
+        assert!(chunks.len() >= 3, "{}", chunks.len());
+        let flat: Vec<String> = chunks.iter().flatten().cloned().collect();
+        assert_eq!(flat, ids);
+        for c in &chunks {
+            let body = serde_json::json!({ "ackIds": c, "ackDeadlineSeconds": 600 });
+            check_ack_request_size("modifyAckDeadline", &body).unwrap();
+        }
+        // Small sets stay in one chunk; empty input gives no chunk.
+        assert_eq!(t.chunk_ack_ids(&ids[..3]).len(), 1);
+        assert!(t.chunk_ack_ids(&[]).is_empty());
+        // An oversized single id gets its own chunk (rejected before I/O later).
+        let huge = vec!["x".repeat(ACK_REQUEST_MAX_BYTES + 1), "y".into()];
+        assert_eq!(chunk_ack_ids_by_size(&huge, ACK_REQUEST_MAX_BYTES).len(), 2);
+    }
+
+    #[test]
+    fn status_classes() {
+        for code in [400u16, 403, 404, 405, 412] {
+            assert_eq!(
+                classify_status(code, true),
+                (ErrorClass::Permanent, false),
+                "{code}"
+            );
+        }
+        assert_eq!(classify_status(401, false), (ErrorClass::Permanent, false));
+        assert_eq!(classify_status(401, true), (ErrorClass::Permanent, true));
+        for code in [408u16, 409, 429, 499, 500, 502, 503, 504, 302] {
+            assert_eq!(
+                classify_status(code, true),
+                (ErrorClass::Transient, false),
+                "{code}"
+            );
+        }
+    }
+
+    /// Status → class over the wire, and redaction: a hostile error body,
+    /// the bearer token and the endpoint URL never reach the error text.
+    #[tokio::test]
+    async fn rest_errors_are_classified_and_redacted() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let hostile = r#"{"error":{"code":7,"status":"PERMISSION_DENIED","message":"tok-secret at https://evil.example/SECRETQ","details":[{"x":"SECRETQ"}]}}"#;
+        for (status, class) in [
+            (400u16, ErrorClass::Permanent),
+            (401, ErrorClass::Permanent),
+            (403, ErrorClass::Permanent),
+            (404, ErrorClass::Permanent),
+            (408, ErrorClass::Transient),
+            (429, ErrorClass::Transient),
+            (500, ErrorClass::Transient),
+            (503, ErrorClass::Transient),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(hostile))
+                .mount(&server)
+                .await;
+            let t = rest(token_client(server.uri()));
+            let pulled = t.pull(10, Duration::from_secs(5)).await.unwrap_err();
+            let acked = t
+                .acknowledge(&["a1".into()], Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            let modacked = t
+                .modify_ack_deadline(&["a1".into()], 0, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            for e in [&pulled, &acked, &modacked] {
+                assert_eq!(e.class, class, "{status}: {e:?}");
+                assert!(!e.auth_rejected, "literal token: 401 is not refreshable");
+                let m = &e.message;
+                assert!(m.contains(&format!("HTTP {status}")), "{m}");
+                for leak in [
+                    "tok-secret",
+                    "SECRETQ",
+                    "evil.example",
+                    "127.0.0.1",
+                    "Bearer",
+                ] {
+                    assert!(!m.contains(leak), "{status} leaked {leak}: {m}");
+                }
+                assert!(!m.contains(&server.uri()), "{m}");
+            }
+            assert!(pulled.message.starts_with("subscription[pubsub] pull HTTP"));
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_timeouts_and_connect_errors_are_classified() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(two_messages())
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .mount(&server)
+            .await;
+        let t = rest(token_client(server.uri()));
+        let start = Instant::now();
+        let e = t.pull(10, Duration::from_millis(300)).await.unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(e.class, ErrorClass::Timeout, "{e:?}");
+        let e = t
+            .acknowledge(&["a1".into()], Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(e.class, ErrorClass::Timeout, "{e:?}");
+        assert!(!e.message.contains("127.0.0.1"), "{}", e.message);
+
+        let refused = rest(token_client(refused_endpoint("")));
+        let e = refused.pull(10, Duration::from_secs(5)).await.unwrap_err();
+        assert_eq!(e.class, ErrorClass::Transient, "{e:?}");
+        assert!(!e.message.contains("127.0.0.1") && !e.message.contains("tok-secret"));
+        let e = refused
+            .acknowledge(&["a1".into()], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(e.class, ErrorClass::Transient, "{e:?}");
+    }
+
+    /// Hostile or incomplete pull bodies fail closed: the whole batch is an
+    /// `invalid_response` (transient), no value is echoed, nothing is acked.
+    #[tokio::test]
+    async fn rest_pull_rejects_hostile_ids_and_missing_ack_ids() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let bodies = [
+            serde_json::json!({ "receivedMessages": [
+                { "ackId": "xx-tok-secret-xx", "message": { "messageId": "1" } } ]}),
+            serde_json::json!({ "receivedMessages": [
+                { "ackId": "https://u:pw@evil.example/SECRETQ", "message": { "messageId": "1" } } ]}),
+            serde_json::json!({ "receivedMessages": [
+                { "ackId": "a1", "message": { "messageId": "https://evil.example/SECRETQ" } } ]}),
+            serde_json::json!({ "receivedMessages": [ { "message": { "messageId": "1" } } ]}),
+        ];
+        for body in bodies {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+            let e = rest(token_client(server.uri()))
+                .pull(10, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert_eq!(e.class, ErrorClass::Transient);
+            assert!(e.invalid_response, "{e:?}");
+            assert!(
+                !e.message.contains("tok-secret") && !e.message.contains("SECRETQ"),
+                "{}",
+                e.message
+            );
+            assert_eq!(ack_requests(&server).await, 0);
+        }
+        // A non-JSON 2xx body is invalid too.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>SECRETQ"))
+            .mount(&server)
+            .await;
+        let e = rest(token_client(server.uri()))
+            .pull(10, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            e.invalid_response && !e.message.contains("SECRETQ"),
+            "{e:?}"
+        );
+        // An empty 2xx object is just an empty pull.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let got = rest(token_client(server.uri()))
+            .pull(10, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(got.is_empty());
+    }
+
+    /// The bearer token is sent to a real (non-emulator) endpoint on every
+    /// persistent-source request.
+    #[tokio::test]
+    async fn rest_sends_bearer_to_real_endpoint() {
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("authorization", "Bearer tok-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let t = rest(token_client(server.uri()));
+        t.pull(1, Duration::from_secs(5)).await.unwrap();
+        t.acknowledge(&["a".into()], Duration::from_secs(5))
+            .await
+            .unwrap();
+        t.modify_ack_deadline(&["a".into()], 10, Duration::from_secs(5))
+            .await
+            .unwrap();
+        server.verify().await;
     }
 }

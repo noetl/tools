@@ -529,27 +529,236 @@ Response:
 `disposed` field: `modifyAckDeadline` only changes leases, it does not
 acknowledge or dispose of messages.
 
+## Persistent source (continuous runtime)
+
+noetl/tools#143.  The bounded `poll` above issues one synchronous
+`subscriptions:pull` per call, bounded by the poll window.  When real Pub/Sub
+answers after that window, the messages it leased for that pull are lost until
+their ack deadline expires: the drain is empty while the backlog stays put
+(the root cause behind noetl/tools#57).  The 5 s floor makes this rare; it
+cannot make it impossible, because the network latency is not bounded by the
+worker-slot rule.
+
+A **persistent source** removes the coupling.  It is a Rust API for the
+worker's continuous runtime, not a playbook operation: the `subscription`
+tool, `build_source`, `SubscriptionConfig` and the bounded `poll` are
+unchanged.
+
+```rust
+use std::time::Duration;
+use noetl_tools::tools::build_persistent_source;
+use noetl_tools::tools::source::{AckMode, PersistentConfig, PollOptions, ShutdownMode};
+
+let mut cfg = PersistentConfig::default();      // #[non_exhaustive]: assign fields
+cfg.max_outstanding_messages = 50;              // keep <= the worker's in-flight limit
+let src = build_persistent_source(&sub_cfg, &ctx, cfg)?;   // inside a Tokio runtime
+
+// The run loop is unchanged: it takes a &dyn SourceClient.
+run_loop(src.as_source_client()).await;          // poll(defer) / ack as today
+
+src.pause().await;                               // PAUSED
+src.resume().await;                              // RUNNING
+let report = src.shutdown(ShutdownMode::NackBuffered, Duration::from_secs(5)).await;
+let (stats, health) = (src.stats(), src.health());
+```
+
+`build_persistent_source(cfg, ctx, persistent)` reads the same fields as the
+bounded source (`subscription`, `project`, `endpoint`, `auth`, the emulator
+rules and the ADC-only-to-Google-hosts rule all apply).  `batch`,
+`timeout_ms` and `ack` are ignored there: they are per-`poll` options.  It
+does no I/O, returns `Arc<dyn PersistentSource>`, and returns a
+`Configuration` error (never panics) outside a Tokio runtime, for any source
+other than `pubsub`, and in a build without the `pubsub` feature.
+
+**No new Cargo feature.**  The REST long-pull adds no dependency, so it is
+compiled under the existing `pubsub` feature (on by default) and covered by
+CI.  The trait and the config / stats / health / shutdown types are compiled
+in every feature set.  Opt-in is at runtime: nothing runs unless
+`build_persistent_source` is called (the worker's `mode: persistent`).  The
+name `pubsub-streaming` is reserved for a future gRPC StreamingPull transport,
+which would add dependencies and be off by default.
+
+### How it works
+
+One driver task per source keeps a long-pull open (`{"maxMessages": n}`, no
+`returnImmediately`, client deadline `pull_timeout`, default 60 s), buffers
+what arrives, extends leases and forwards acks.
+
+- **`poll`** only drains the local buffer, FIFO.  It waits at most
+  `min(timeout_ms, 5000)` for the first message and returns as soon as at
+  least one is buffered (it does not wait to fill `batch`).  There is **no
+  5 s floor**: the floor protects a *network* pull, and this wait only
+  watches memory, so the worker's 1 s default is fine.  Messages have exactly
+  the bounded drain's shape (same normalizer).
+- **`ack` modes on `poll`:**
+
+  | `ack` | behaviour |
+  |---|---|
+  | `on_success` / `auto` | ack through the handle and wait up to 1 s for confirmation: `acked: true`, or `acked: false` with `ack_ids` and a redacted `ack_error` (on timeout it says the ack may still apply).  Whole poll ≤ `timeout_ms + 1 s`, the same bound as today. |
+  | `defer` | `ack_ids` surfaced; the handle keeps extending the leases until they are settled or `max_lease` is reached. |
+  | `manual` | `ack_ids` surfaced; released from lease management at once (no extension, no nack): redelivered at the subscription's ack deadline, as with the bounded drain. |
+  | `none` | as `manual`, but no `ack_ids` are surfaced. |
+
+- **`ack(ids, disposition)`** goes through the handle: `ack` / `term` →
+  `acknowledge`, `nack {delay_ms}` → `modifyAckDeadline(delay_ms / 1000)`
+  (`delay_ms` above 600000 is rejected before any I/O).  Duplicates within a
+  call are collapsed; ids the handle does not know (another process's, or
+  already expired) are forwarded anyway.  Settles are batched
+  opportunistically: while one request is in flight, everything that
+  arrives is sent together next (chunked under the 512 KB limit).  Each
+  caller waits up to `settle_timeout + 1 s` and gets the redacted error of
+  its own chunk.  After shutdown, `ack` calls Pub/Sub directly, so a late
+  ack is never refused.
+- **Flow control.**  Outstanding = buffered + handed out and not settled.
+  No pull is issued while `max_outstanding_messages` or
+  `max_outstanding_bytes` is reached (Pub/Sub keeps the messages), and
+  `maxMessages` is capped by the free message capacity.  Bytes are only
+  checked before a pull, so one batch may overshoot the byte limit.
+- **Leases.**  A received message is assumed to be leased for only 10 s (the
+  minimum; the subscription's real deadline is unknown) until the receipt
+  `modifyAckDeadline(lease_extension)` succeeds.  It is extended again once
+  `lease_refresh_ratio` of the current lease has elapsed (default: 30 s into
+  a 60 s lease), with `min(lease_extension, time left to max_lease)`
+  (at least 10 s).  At `max_lease` the handle stops extending: a buffered
+  message is nacked and evicted, a handed-out one is dropped from lease
+  management (a later ack is still forwarded).  If extensions keep failing
+  and a lease lapses, a buffered message is evicted without a nack (Pub/Sub
+  already redelivers it).  Failed extensions are retried after 1 s.
+- **Errors** are classified from the HTTP status or transport failure, never
+  from server text:
+
+  | class | cases | effect |
+  |---|---|---|
+  | transient | 408, 409, 429, 499, 5xx, connect / DNS / TLS errors, body or decode errors, invalid pull bodies (implausible ids, missing `ackId`: the whole batch is rejected, nothing is buffered), ADC credential fetch failures | backoff `backoff_initial` doubling to `backoff_max`, jitter ×U[0.5, 1.0]; health `Backoff{attempt, retry_in_ms}`; `reconnects` counts recoveries |
+  | timeout | the client `pull_timeout` elapsed | pull again at once, no backoff; leases granted to a lost response redeliver after the ack deadline |
+  | permanent | 400, 403, 404, other 4xx; 401 with a literal token; a second consecutive 401 with ADC (the first is retried so the token can refresh) | stop pulling, health `Failed{reason}`; `poll` returns the already-buffered messages first, then the error; settles and lease extensions continue.  Build a new source to recover. |
+
+- **Pause / resume.**  `pause` stops new pulls (an in-flight pull completes
+  and is buffered); `poll` keeps draining and leases keep being extended,
+  so a pause up to `max_lease` loses nothing.  Both are idempotent and no-ops
+  after shutdown or failure.
+- **Empty pulls** are normal and re-pulled at once, at most one every 100 ms
+  (guards against a proxy or emulator that answers a long-poll instantly).
+
+### `PersistentConfig`
+
+Deserializes with defaults for missing fields; durations are integer
+milliseconds.  Out-of-range values are clamped (and the clamped field names
+logged) when the source is built.
+
+| field | default | range | meaning |
+|---|---|---|---|
+| `max_outstanding_messages` | 100 | 1 – 10000 | buffered + handed-out-unsettled messages |
+| `max_outstanding_bytes` | 64 MiB | 1 MiB – 1 GiB | same, in bytes (approximate; may overshoot by one batch) |
+| `max_messages_per_pull` | 100 | 1 – 1000 | `maxMessages`, also capped by free capacity |
+| `pull_timeout` | 60000 | 10 s – 600 s | client deadline of one long-pull |
+| `lease_extension` | 60000 | 10 s – 600 s | lease set on receipt and by every extension |
+| `lease_refresh_ratio` | 0.5 | 0.25 – 0.9 | extend once this fraction of the lease has elapsed |
+| `max_lease` | 600000 | 10 s – 3600 s | total lease per message from receipt |
+| `receipt_modack` | true | | `modifyAckDeadline(lease_extension)` right after each pull |
+| `backoff_initial` | 500 | 10 ms – 60 s | first reconnect delay |
+| `backoff_max` | 30000 | `backoff_initial` – 600 s | largest reconnect delay |
+| `settle_timeout` | 10000 | 1 s – 60 s | client deadline of one `acknowledge` / `modifyAckDeadline` |
+
+### Shutdown and drop
+
+`shutdown(mode, within)` never takes longer than `within` (plus scheduling
+noise).  It stops pulling, waits for an in-flight pull for at most half of
+`within` (what it returns is released with the buffer), flushes queued
+settles, then releases every buffered message with `modifyAckDeadline 0`.
+
+- `NackBuffered` (default): handed-out unsettled messages are no longer
+  extended; they redeliver when their current lease ends.
+- `Drain`: additionally keeps extending handed-out messages and waits for
+  them to be settled through `ack()` until `within` elapses.
+
+`within = 0` skips every step.  The `ShutdownReport` has `acks_flushed`,
+`nacked_buffered`, `nack_errors`, `settle_errors`, `unsettled_released`,
+`timed_out` (`within` elapsed before every step finished) and `repeat`.
+Later or concurrent calls return the first report with `repeat: true`, and
+no second release round runs.  After shutdown, `poll` returns an empty
+batch at once, `ack` calls Pub/Sub directly and `health()` is `ShutDown`.
+
+Dropping the handle without `shutdown` makes the driver release its buffer in
+the background within 2 s (with a warning).  If the runtime itself is
+shutting down, the task is cancelled and the leases simply expire:
+at-least-once still holds.
+
+### `stats()` and `health()`
+
+`stats()` is a cheap snapshot.  Counters since build: `pulls`,
+`empty_pulls`, `pull_timeouts`, `transient_errors`, `reconnects`,
+`received`, `delivered`, `acked`, `nacked`, `settle_errors`,
+`unknown_settles`, `redeliveries` (a `messageId` seen again within the last
+4096 ids; approximate), `lease_extensions` (ids whose lease was set by a
+successful `modifyAckDeadline`), `lease_extension_errors`,
+`lease_expirations`, `buffer_evictions`, `invalid_responses`.  Gauges:
+`outstanding_messages`, `outstanding_bytes`, `buffered_messages`,
+`oldest_unsettled_age_ms`, `paused`.
+
+`health()` is `Starting`, `Connected`, `Paused`, `Backoff{attempt,
+retry_in_ms}`, `Failed{reason}` or `ShutDown`.
+
+**Redaction.**  The `Failed` reason, every `ack_error` and every error
+returned by `poll` / `ack` reuse the bounded source's redaction: a canonical
+`google.rpc.Code` name and numeric code at most, transport errors without
+the URL, ADC failures as a fixed category.  No token, URL, resource path or
+server `message` / `details` can reach health, stats, logs or errors.  Log
+lines carry only static labels and counts.
+
+### Ordering keys and exactly-once delivery
+
+- The buffer is FIFO in receive order and `poll` preserves it, so a single
+  sequential consumer sees Pub/Sub's per-key order.  There is **no per-key
+  serialization of dispatch**: concurrent dispatch, a nack or a lease expiry
+  can reorder processing (Pub/Sub then redelivers the key's later messages
+  too; the worker's dedup absorbs duplicates).  `orderingKey` is not added
+  to `metadata`, so the output stays identical to the bounded drain.
+- Subscriptions with **exactly-once delivery** are not supported yet: acks
+  are not parsed per id.
+
 ## Tests
 
 - `cargo test --lib subscription` and `cargo test --lib pubsub` run the
   config validation tests and the `wiremock` local-server tests.  These check
   request paths, base64 bodies, attributes, `orderingKey`, publish limits,
   emulator no-auth precedence, bearer header selection, and error
-  redaction (including hostile response bodies).
+  redaction (including hostile response bodies).  For the persistent
+  source's REST transport they also check the long-pull body (no
+  `returnImmediately`), that its messages are identical to the bounded
+  drain's, ack / modAck bodies and 512 KB chunking, status → error class,
+  timeouts, hostile pull bodies, and an end-to-end
+  `build_persistent_source` run (receive → defer poll → ack → shutdown
+  release).
+- `cargo test --lib persistent` runs the persistent source's driver tests
+  against a scripted fake transport with paused Tokio time (no network):
+  poll waits and wakeups, a pull slower than the poll window, flow control,
+  receipt modAck and periodic extension, `max_lease`, lapsed leases, every
+  ack mode, settle batching and chunking, nack validation, backoff with
+  jitter, permanent errors (including the ADC 401 retry), pull timeouts,
+  empty-pull spacing, pause / resume, every shutdown mode, drop, and the
+  redelivery metric.  They also run with `--no-default-features`.
 - `PUBSUB_EMULATOR_HOST=localhost:8085 cargo test --lib pubsub_emulator`
   additionally runs the live emulator tests.  One drains a message
   (`pubsub_emulator_bounded_drain`).  The other runs publish → poll
   (`ack: defer`) → extend → ack through the tool
-  (`pubsub_emulator_publish_extend_ack`).  Both skip when the variable is
-  unset.  The publish test deletes its topic and subscription from a drop
+  (`pubsub_emulator_publish_extend_ack`).  A third runs the persistent
+  source: publish → persistent poll → ack → shutdown, after which a bounded
+  poll must see the released message (`pubsub_emulator_persistent_roundtrip`).
+  All skip when the variable is unset.  The publish test deletes its topic and subscription from a drop
   guard, so cleanup is attempted even when an assertion fails.  To start an emulator:
   `gcloud beta emulators pubsub start --host-port=localhost:8085`, or the
   `gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators` image.
 
 ### Real Pub/Sub (credential-gated)
 
-`tests/pubsub_real.rs` runs the same flow against the **real** Pub/Sub API
-(noetl/tools#143), through the public tool API only:
+`tests/pubsub_real.rs` has two tests against the **real** Pub/Sub API
+(noetl/tools#143).  `real_pubsub_publish_poll_extend_ack` runs the bounded
+flow through the public tool API only (below);
+`real_pubsub_persistent_receive_ack_shutdown` covers the persistent source
+(see "Persistent source test" further down).  Both use the same variables and
+subscription and take a process-wide lock, so they never run at the same
+time; pass `--test-threads=1` as well.
 
 Every message carries a per-run marker attribute (`noetl_test_run`) and a
 sequence number (`noetl_test_seq`).  All polls use `ack: defer` and
@@ -616,7 +825,7 @@ in the setup below).  Unseen own messages that the drain does not reach in
 its ~20 s also stay until retention drops them.  A later run treats leftover
 messages as foreign.
 
-The test is `#[ignore]`d.  With `--ignored` it prints a skip note and passes
+Both tests are `#[ignore]`d.  With `--ignored` each prints a skip note and passes
 when **none** of the three required variables is set; the timing variables
 are then not read, so a malformed one does not matter.  It panics, rather
 than skipping, when only some of the three are set.  When all three are
@@ -678,12 +887,48 @@ Run it:
 NOETL_TOOLS_REAL_PUBSUB_PROJECT="$PROJECT" \
 NOETL_TOOLS_REAL_PUBSUB_TOPIC=noetl-tools-real-test \
 NOETL_TOOLS_REAL_PUBSUB_SUBSCRIPTION=noetl-tools-real-test-sub \
-  cargo test --locked --test pubsub_real -- --ignored --nocapture
+  cargo test --locked --test pubsub_real -- --ignored --nocapture --test-threads=1
 ```
 
-A run takes about 1 to 1.5 minutes, longer if the probe or delivery
-retries: the floor probe, delivery, the 13 s hold and the 40 s redelivery
-watch, with polls of up to 6 s each.
+The bounded test takes about 1 to 1.5 minutes, longer if the probe or
+delivery retries: the floor probe, delivery, the 13 s hold and the 40 s
+redelivery watch, with polls of up to 6 s each.  The persistent test takes
+about 1.5 minutes: delivery, the 25 s hold, the 40 s redelivery watch and
+the shutdown check.
+
+#### Persistent source test
+
+`real_pubsub_persistent_receive_ack_shutdown` builds a handle with
+`build_persistent_source` (real endpoint, ADC or the token alias;
+`max_outstanding_messages: 20`, `lease_extension: 20 s`, `max_lease: 120 s`)
+and checks, with the same markers and drop guard as the bounded test:
+
+1. **Receive latency.**  Publish 3 messages and drain with `poll`
+   (`timeout_ms: 1000`, `ack: defer`).  Every poll must return within
+   `1 s + 1 s + NOETL_TOOLS_REAL_PUBSUB_LATENCY_SLACK_MS`, and every message
+   must arrive within the delivery deadline of its publish.
+2. **Automatic lease extension.**  Hold the handed-out messages for 25 s
+   (past the 10 s ack deadline and past one 20 s lease) with no manual
+   `extend`, polling meanwhile: no own message may come back, and
+   `stats().lease_extensions` must grow with no extension errors.
+3. **Ack without redelivery.**  `ack` the 3 handles through the handle
+   (`disposed == 3`), then watch the redelivery window through the same
+   handle (one at-least-once redelivery is tolerated and re-acked, as in the
+   bounded test).
+4. **Shutdown release.**  Publish 2 more, wait (no polling) until
+   `stats().buffered_messages >= 2`, then `shutdown(NackBuffered, 10 s)`:
+   `nacked_buffered >= 2`, `nack_errors == 0`, not timed out, and a second
+   call reports `repeat`.  A bounded tool poll must then see both within
+   15 s, well before their 20 s extended lease would have lapsed, which
+   proves the `modifyAckDeadline 0` took effect; they are acked through the
+   tool.
+5. `health()` was `Connected` during the run and is `ShutDown` at the end.
+
+Foreign messages it hands out are never acked or nacked: the handle extends
+them until `max_lease` (120 s) and then leaves them to expire, so on a
+shared subscription they are delayed up to about two minutes.  If the test
+fails, a guard shuts the handle down (releasing its buffer) and the
+bounded test's cleanup drain acks this run's own messages.
 
 It never calls GCP in CI, for two independent reasons: the test is
 `#[ignore]`d and CI never passes `--ignored` (a plain `cargo test` only
@@ -693,7 +938,8 @@ resources afterwards with `gcloud pubsub subscriptions delete ...` and
 `gcloud pubsub topics delete ...` (or let `--expiration-period` remove an
 idle subscription).
 
-Cost and side effects: each run publishes 4 to 6 small messages and makes a
+Cost and side effects: each run of the bounded test publishes 4 to 6 small
+messages (the persistent test 5) and makes a
 few dozen pull / modifyAckDeadline / acknowledge calls, which is far inside
 the Pub/Sub free tier.  Because the defer polls lease whatever is on the
 subscription, use a subscription that nothing else consumes: other messages

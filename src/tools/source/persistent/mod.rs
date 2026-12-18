@@ -1,0 +1,876 @@
+//! Persistent (continuously pulling) sources — noetl/tools#143.
+//!
+//! ### Why
+//!
+//! The bounded [`SourceClient::poll`] of the Pub/Sub backend issues one
+//! synchronous `subscriptions:pull` whose client deadline is the poll window.
+//! When real Pub/Sub answers after that deadline, the messages it leased are
+//! lost until their ack deadline expires (noetl/tools#57 / #143): the drain is
+//! empty while the backlog stays put.  A [`PersistentSource`] decouples the
+//! network from the worker slot: one driver task per source keeps a long-pull
+//! open (`pull_timeout`, default 60 s), buffers what arrives, extends leases
+//! automatically and forwards acks; `poll` only drains the local buffer and
+//! waits at most `min(timeout_ms, POLL_TIMEOUT_MAX_MS)`, so the worker-slot
+//! rule still holds.
+//!
+//! ### Shape
+//!
+//! [`PersistentSource`] extends [`SourceClient`], so a run loop that takes a
+//! `&dyn SourceClient` accepts the handle unchanged
+//! ([`PersistentSource::as_source_client`]).  Build one with
+//! `noetl_tools::tools::build_persistent_source` (feature `pubsub`); this
+//! module (trait, config, stats, health, shutdown types) is compiled in every
+//! feature set so callers can name the types unconditionally.
+//!
+//! See `docs/subscription-pubsub.md` ("Persistent source") for semantics,
+//! defaults and limits.
+
+#![cfg_attr(not(feature = "pubsub"), allow(dead_code))]
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, Notify, OnceCell};
+use tokio::time::Instant;
+
+use crate::error::ToolError;
+
+use super::{
+    AckDisposition, AckMode, AckReport, PollOptions, PollOutcome, PolledMessage, SourceClient,
+    POLL_BATCH_MAX, POLL_TIMEOUT_MAX_MS,
+};
+
+pub(crate) mod backoff;
+pub(crate) mod driver;
+pub(crate) mod lease;
+pub(crate) mod transport;
+
+#[cfg(test)]
+mod tests;
+
+use driver::{run_verb, Command, Driver, Verb};
+use lease::{LeaseParams, LeaseTable, MAX_ACK_DEADLINE_SECS};
+use transport::PullTransport;
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// How long `poll` waits for an in-drain (`on_success` / `auto`) ack to be
+/// confirmed.  Keeps the whole poll within `timeout_ms + 1 s`, the same bound
+/// as the bounded drain.
+pub(crate) const POLL_ACK_WAIT: Duration = Duration::from_secs(1);
+/// Grace the driver gets to nack its buffer when the handle is dropped
+/// without [`PersistentSource::shutdown`].
+pub(crate) const DROP_GRACE: Duration = Duration::from_secs(2);
+/// Minimum spacing between two *empty* pulls (guards against an emulator or
+/// proxy that answers a long-poll instantly).
+pub(crate) const EMPTY_PULL_MIN_SPACING: Duration = Duration::from_millis(100);
+/// Size of the recent-messageId window used for the `redeliveries` metric.
+pub(crate) const RECENT_IDS: usize = 4096;
+/// Retry delay for a failed lease extension.
+pub(crate) const LEASE_RETRY: Duration = Duration::from_secs(1);
+/// Largest accepted nack delay (Pub/Sub's 600 s ack-deadline ceiling).
+const NACK_DELAY_MAX_MS: u64 = MAX_ACK_DEADLINE_SECS as u64 * 1000;
+
+// ---------------------------------------------------------------------------
+// Public trait
+// ---------------------------------------------------------------------------
+
+/// A process-owned, continuously-pulling source.
+///
+/// `poll` (from [`SourceClient`]) only drains a bounded local buffer and waits
+/// at most `min(opts.timeout_ms, POLL_TIMEOUT_MAX_MS)`, so the worker-slot
+/// rule holds; the network pull is no longer bounded by that window.  `ack`
+/// (from [`SourceClient`]) settles through the handle, and still works after
+/// shutdown (it then calls the backend directly).
+#[async_trait]
+pub trait PersistentSource: SourceClient {
+    /// Snapshot of counters and gauges (one short lock, no I/O).
+    fn stats(&self) -> PersistentStats;
+
+    /// Current connection state; `Failed` carries a redacted reason.
+    fn health(&self) -> SourceHealth;
+
+    /// Stop issuing new pulls.  An in-flight pull completes and is buffered,
+    /// leases keep being extended and `poll` keeps draining.  Idempotent.
+    async fn pause(&self);
+
+    /// Resume pulling.  Idempotent; a no-op after shutdown or failure.
+    async fn resume(&self);
+
+    /// Bounded graceful stop (see [`ShutdownMode`]).  Idempotent: later or
+    /// concurrent calls get the first call's report with `repeat = true`.
+    /// Never takes longer than `within` (plus scheduling noise).
+    async fn shutdown(&self, mode: ShutdownMode, within: Duration) -> ShutdownReport;
+
+    /// `&dyn SourceClient` view for run loops that take one (avoids relying
+    /// on trait upcasting at the call site).  Implementations return `self`.
+    fn as_source_client(&self) -> &dyn SourceClient;
+}
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+/// `Duration` as whole milliseconds (u64) in serde.
+mod duration_ms {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        u64::deserialize(d).map(Duration::from_millis)
+    }
+}
+
+/// Flow-control, lease and retry policy for a persistent source.
+///
+/// `#[non_exhaustive]`: build it with `PersistentConfig::default()` and assign
+/// fields.  Deserializes with `#[serde(default)]` and durations as integer
+/// milliseconds under the field names below (e.g. `pull_timeout: 60000`), so
+/// a worker can embed it in its runtime spec.  Out-of-range values are
+/// clamped by [`PersistentConfig::validated`] (which the builder applies).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct PersistentConfig {
+    /// Buffered + handed-out-unsettled messages (default 100, `[1, 10000]`).
+    /// Keep it at or below the worker's in-flight limit.
+    pub max_outstanding_messages: u32,
+    /// Buffered + handed-out-unsettled bytes (default 64 MiB, `[1 MiB, 1 GiB]`).
+    /// Checked before each pull, so one batch may overshoot it.
+    pub max_outstanding_bytes: u64,
+    /// `maxMessages` per pull (default 100, `[1, 1000]`); the effective value
+    /// is also capped by the free message capacity.
+    pub max_messages_per_pull: u32,
+    /// Client deadline of one long-pull (default 60 s, `[10 s, 600 s]`).
+    #[serde(with = "duration_ms")]
+    pub pull_timeout: Duration,
+    /// Lease sent to `modifyAckDeadline` on receipt and on every extension
+    /// (default 60 s, `[10 s, 600 s]`).
+    #[serde(with = "duration_ms")]
+    pub lease_extension: Duration,
+    /// Extend once this fraction of the current lease has elapsed
+    /// (default 0.5, `[0.25, 0.9]`).
+    pub lease_refresh_ratio: f64,
+    /// Total lease per message from receipt (default 600 s, `[10 s, 3600 s]`);
+    /// after it the handle stops extending.
+    #[serde(with = "duration_ms")]
+    pub max_lease: Duration,
+    /// `modifyAckDeadline(lease_extension)` right after each pull (default
+    /// true).  Until it succeeds the lease is assumed to be 10 s.
+    pub receipt_modack: bool,
+    /// First reconnect delay (default 500 ms, `[10 ms, 60 s]`).
+    #[serde(with = "duration_ms")]
+    pub backoff_initial: Duration,
+    /// Largest reconnect delay (default 30 s, `[backoff_initial, 600 s]`).
+    #[serde(with = "duration_ms")]
+    pub backoff_max: Duration,
+    /// Client deadline of one `acknowledge` / `modifyAckDeadline` request
+    /// (default 10 s, `[1 s, 60 s]`).
+    #[serde(with = "duration_ms")]
+    pub settle_timeout: Duration,
+}
+
+impl Default for PersistentConfig {
+    fn default() -> Self {
+        Self {
+            max_outstanding_messages: 100,
+            max_outstanding_bytes: 64 * MIB,
+            max_messages_per_pull: 100,
+            pull_timeout: Duration::from_secs(60),
+            lease_extension: Duration::from_secs(60),
+            lease_refresh_ratio: 0.5,
+            max_lease: Duration::from_secs(600),
+            receipt_modack: true,
+            backoff_initial: Duration::from_millis(500),
+            backoff_max: Duration::from_secs(30),
+            settle_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+fn clamp_field<T: PartialOrd + Copy>(
+    v: &mut T,
+    lo: T,
+    hi: T,
+    name: &'static str,
+    changed: &mut Vec<&'static str>,
+) {
+    let c = if *v < lo {
+        lo
+    } else if *v > hi {
+        hi
+    } else {
+        *v
+    };
+    if c != *v {
+        *v = c;
+        changed.push(name);
+    }
+}
+
+impl PersistentConfig {
+    /// Clamp every field into its documented range.  Returns the clamped
+    /// config and the names of the fields that were changed (static names
+    /// only — callers log them; values are not echoed).
+    pub fn validated(mut self) -> (Self, Vec<&'static str>) {
+        let mut ch = Vec::new();
+        let s = Duration::from_secs;
+        clamp_field(
+            &mut self.max_outstanding_messages,
+            1,
+            10_000,
+            "max_outstanding_messages",
+            &mut ch,
+        );
+        clamp_field(
+            &mut self.max_outstanding_bytes,
+            MIB,
+            1024 * MIB,
+            "max_outstanding_bytes",
+            &mut ch,
+        );
+        clamp_field(
+            &mut self.max_messages_per_pull,
+            1,
+            POLL_BATCH_MAX,
+            "max_messages_per_pull",
+            &mut ch,
+        );
+        clamp_field(
+            &mut self.pull_timeout,
+            s(10),
+            s(600),
+            "pull_timeout",
+            &mut ch,
+        );
+        clamp_field(
+            &mut self.lease_extension,
+            s(10),
+            s(600),
+            "lease_extension",
+            &mut ch,
+        );
+        if self.lease_refresh_ratio.is_nan() {
+            self.lease_refresh_ratio = 0.5;
+            ch.push("lease_refresh_ratio");
+        } else {
+            clamp_field(
+                &mut self.lease_refresh_ratio,
+                0.25,
+                0.9,
+                "lease_refresh_ratio",
+                &mut ch,
+            );
+        }
+        clamp_field(&mut self.max_lease, s(10), s(3600), "max_lease", &mut ch);
+        clamp_field(
+            &mut self.backoff_initial,
+            Duration::from_millis(10),
+            s(60),
+            "backoff_initial",
+            &mut ch,
+        );
+        let lo = self.backoff_initial;
+        clamp_field(&mut self.backoff_max, lo, s(600), "backoff_max", &mut ch);
+        clamp_field(
+            &mut self.settle_timeout,
+            s(1),
+            s(60),
+            "settle_timeout",
+            &mut ch,
+        );
+        (self, ch)
+    }
+
+    fn lease_params(&self) -> LeaseParams {
+        LeaseParams {
+            extension: self.lease_extension,
+            refresh_ratio: self.lease_refresh_ratio,
+            max_lease: self.max_lease,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stats / health / shutdown
+// ---------------------------------------------------------------------------
+
+/// Counters (monotonic since build) and gauges (current values).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct PersistentStats {
+    /// Completed pulls (including empty ones).
+    pub pulls: u64,
+    /// Pulls that returned no messages.
+    pub empty_pulls: u64,
+    /// Pulls cut by the client `pull_timeout` (re-pulled without backoff).
+    pub pull_timeouts: u64,
+    /// Transient pull failures (each followed by a backoff).
+    pub transient_errors: u64,
+    /// Recoveries: a successful pull after at least one backoff.
+    pub reconnects: u64,
+    /// Messages received from the backend.
+    pub received: u64,
+    /// Messages handed out by `poll`.
+    pub delivered: u64,
+    /// Ids acknowledged successfully (ack / term, including in-drain acks).
+    pub acked: u64,
+    /// Ids nacked successfully through `ack(.., Nack)`.
+    pub nacked: u64,
+    /// Failed `acknowledge` / `modifyAckDeadline` requests for settles and
+    /// source-initiated nacks.
+    pub settle_errors: u64,
+    /// Settled ids that were not outstanding on this handle (forwarded anyway).
+    pub unknown_settles: u64,
+    /// A messageId seen again within the recent-id window (approximate).
+    pub redeliveries: u64,
+    /// Ids whose lease was set by a successful `modifyAckDeadline`
+    /// (receipt modAck and periodic extensions).
+    pub lease_extensions: u64,
+    /// Failed lease-extension requests.
+    pub lease_extension_errors: u64,
+    /// Handed-out messages dropped from lease management (`max_lease` reached
+    /// or lease lapsed after failed extensions).
+    pub lease_expirations: u64,
+    /// Buffered messages removed before delivery (lapsed lease or `max_lease`).
+    pub buffer_evictions: u64,
+    /// Pull responses rejected (implausible ids, missing ackId, bad body).
+    pub invalid_responses: u64,
+    /// Gauge: buffered + handed-out-unsettled messages.
+    pub outstanding_messages: u64,
+    /// Gauge: bytes of those messages (approximate).
+    pub outstanding_bytes: u64,
+    /// Gauge: messages waiting in the local buffer.
+    pub buffered_messages: u64,
+    /// Gauge: age of the oldest outstanding message.
+    pub oldest_unsettled_age_ms: Option<u64>,
+    /// Gauge: pulling is paused.
+    pub paused: bool,
+}
+
+/// Connection state of a persistent source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum SourceHealth {
+    /// Before the first pull completes.
+    Starting,
+    /// The last pull succeeded (including an empty one).
+    Connected,
+    /// Pulling is paused.
+    Paused,
+    /// Retrying after a transient failure.
+    Backoff {
+        /// Consecutive failures.
+        attempt: u32,
+        /// Delay before the next pull.
+        retry_in_ms: u64,
+    },
+    /// A permanent error stopped the source; `reason` is redacted (no token,
+    /// URL, resource path or server text).  Build a new source to recover.
+    Failed {
+        /// Redacted reason.
+        reason: String,
+    },
+    /// Shut down (explicitly, or after the handle was dropped).
+    ShutDown,
+}
+
+/// What [`PersistentSource::shutdown`] does with outstanding messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ShutdownMode {
+    /// Stop pulling, flush queued settles, nack (`modifyAckDeadline 0`) every
+    /// *buffered* message, and stop extending handed-out unsettled messages
+    /// (they redeliver when their current lease ends).
+    #[default]
+    NackBuffered,
+    /// As `NackBuffered`, then keep extending handed-out messages and wait for
+    /// them to be settled via `ack()` until `within` elapses; whatever is
+    /// left is released as above.
+    Drain,
+}
+
+/// Outcome of [`PersistentSource::shutdown`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ShutdownReport {
+    /// Ids settled successfully while shutting down (queued settles flushed,
+    /// and in `Drain` mode the settles that arrived while draining).
+    pub acks_flushed: u64,
+    /// Buffered messages released with `modifyAckDeadline 0`.
+    pub nacked_buffered: u64,
+    /// Buffered messages whose release failed or was cut by the deadline.
+    pub nack_errors: u64,
+    /// Failed settle requests while shutting down.
+    pub settle_errors: u64,
+    /// Outstanding messages left to their current lease (not settled, not
+    /// nacked; they redeliver when it ends).
+    pub unsettled_released: u64,
+    /// `within` elapsed before every step completed.
+    pub timed_out: bool,
+    /// This was not the first shutdown call.
+    pub repeat: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Shared state
+// ---------------------------------------------------------------------------
+
+/// One message waiting in the local buffer.
+#[derive(Debug, Clone)]
+pub(crate) struct Buffered {
+    pub ack_id: String,
+    pub message: PolledMessage,
+}
+
+/// Bounded recent-messageId set for the `redeliveries` metric.
+#[derive(Debug, Default)]
+pub(crate) struct RecentIds {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl RecentIds {
+    /// `true` when `id` was already seen within the window.
+    pub fn seen(&mut self, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        if self.set.contains(id) {
+            return true;
+        }
+        if self.order.len() >= RECENT_IDS {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        self.order.push_back(id.to_string());
+        self.set.insert(id.to_string());
+        false
+    }
+}
+
+/// State shared by the handle and the driver.  The lock is never held
+/// across an `.await`.
+#[derive(Debug)]
+pub(crate) struct Core {
+    pub buffer: VecDeque<Buffered>,
+    pub leases: LeaseTable,
+    /// Counters only; gauges are filled in by `stats()`.
+    pub stats: PersistentStats,
+    /// `Starting` / `Connected` / `Backoff`.
+    pub health: SourceHealth,
+    pub paused: bool,
+    /// Redacted reason of a permanent failure.
+    pub failed: Option<String>,
+    /// Shutdown started: no more pulls, `poll` returns empty.
+    pub shut_down: bool,
+    /// The driver exited.
+    pub finished: bool,
+    pub recent: RecentIds,
+}
+
+#[derive(Debug)]
+pub(crate) struct Shared {
+    core: Mutex<Core>,
+    /// Woken when messages arrive, on failure and on shutdown.
+    pub arrived: Notify,
+}
+
+impl Shared {
+    fn new(params: LeaseParams) -> Self {
+        Self {
+            core: Mutex::new(Core {
+                buffer: VecDeque::new(),
+                leases: LeaseTable::new(params),
+                stats: PersistentStats::default(),
+                health: SourceHealth::Starting,
+                paused: false,
+                failed: None,
+                shut_down: false,
+                finished: false,
+                recent: RecentIds::default(),
+            }),
+            arrived: Notify::new(),
+        }
+    }
+
+    pub fn core(&self) -> MutexGuard<'_, Core> {
+        self.core.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handle
+// ---------------------------------------------------------------------------
+
+/// The public face of a persistent source: forwards to the driver task over
+/// a channel and reads shared state directly.
+pub(crate) struct PersistentHandle<T: PullTransport> {
+    transport: Arc<T>,
+    shared: Arc<Shared>,
+    cmd: mpsc::UnboundedSender<Command>,
+    settle_timeout: Duration,
+    report: OnceCell<ShutdownReport>,
+    shutdown_called: AtomicBool,
+}
+
+/// Spawn the driver for `transport` and return the handle.  Must be called
+/// inside a Tokio runtime; returns a `Configuration` error otherwise.
+pub(crate) fn spawn<T: PullTransport>(
+    transport: T,
+    cfg: PersistentConfig,
+) -> Result<Arc<dyn PersistentSource>, ToolError> {
+    let rt = tokio::runtime::Handle::try_current().map_err(|_| {
+        ToolError::Configuration(format!(
+            "subscription[{}] a persistent source must be built inside a Tokio runtime",
+            transport.source_name()
+        ))
+    })?;
+    let (cfg, clamped) = cfg.validated();
+    if !clamped.is_empty() {
+        tracing::warn!(
+            source = transport.source_name(),
+            fields = ?clamped,
+            "persistent source config values outside their documented range were clamped"
+        );
+    }
+    let transport = Arc::new(transport);
+    let shared = Arc::new(Shared::new(cfg.lease_params()));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let settle_timeout = cfg.settle_timeout;
+    let driver = Driver::new(transport.clone(), shared.clone(), cfg, rx);
+    rt.spawn(driver.run());
+    Ok(Arc::new(PersistentHandle {
+        transport,
+        shared,
+        cmd: tx,
+        settle_timeout,
+        report: OnceCell::new(),
+        shutdown_called: AtomicBool::new(false),
+    }))
+}
+
+/// Map a disposition to the request verb, validating the nack delay before
+/// any I/O (same rule and message as the bounded Pub/Sub source).
+fn verb_for(disposition: AckDisposition, source: &str) -> Result<Verb, ToolError> {
+    match disposition {
+        AckDisposition::Ack | AckDisposition::Term => Ok(Verb::Ack),
+        AckDisposition::Nack { delay_ms } => {
+            let ms = delay_ms.unwrap_or(0);
+            if ms > NACK_DELAY_MAX_MS {
+                return Err(ToolError::Configuration(format!(
+                    "subscription[{}] nack_delay_ms must be within 0..={}",
+                    source, NACK_DELAY_MAX_MS
+                )));
+            }
+            Ok(Verb::Modack((ms / 1000) as u32))
+        }
+    }
+}
+
+/// Ids with duplicates removed, first occurrence order kept.
+fn dedup(ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    ids.iter()
+        .filter(|id| seen.insert(id.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn empty_outcome() -> PollOutcome {
+    PollOutcome {
+        messages: Vec::new(),
+        acked: false,
+        ack_ids: Vec::new(),
+        ack_error: None,
+    }
+}
+
+impl<T: PullTransport> PersistentHandle<T> {
+    fn name(&self) -> &'static str {
+        self.transport.source_name()
+    }
+
+    /// Unary settle straight on the transport (after the driver exited).
+    async fn direct_settle(
+        &self,
+        ids: &[String],
+        verb: Verb,
+        wait: Duration,
+    ) -> Result<(), String> {
+        let t = self.transport.clone();
+        let timeout = self.settle_timeout;
+        let name = self.name();
+        let work = async move {
+            for chunk in t.chunk_ack_ids(ids) {
+                run_verb(&*t, verb, &chunk, timeout)
+                    .await
+                    .map_err(|e| e.message)?;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(wait, work).await.unwrap_or_else(|_| {
+            Err(format!(
+                "subscription[{}] {} timed out after {} ms",
+                name,
+                verb.name(),
+                wait.as_millis()
+            ))
+        })
+    }
+
+    /// Settle through the driver (opportunistic batching), waiting up to
+    /// `wait` for confirmation; falls back to a direct call when the driver
+    /// has exited.
+    async fn settle(&self, ids: Vec<String>, verb: Verb, wait: Duration) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        let sent = self.cmd.send(Command::Settle {
+            ids: ids.clone(),
+            verb,
+            reply: tx,
+        });
+        if sent.is_err() {
+            return self.direct_settle(&ids, verb, wait).await;
+        }
+        let start = Instant::now();
+        match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(r)) => r,
+            // The driver exited before sending it: call directly.
+            Ok(Err(_)) => {
+                let left = wait.saturating_sub(start.elapsed());
+                self.direct_settle(&ids, verb, left).await
+            }
+            Err(_) => Err(format!(
+                "subscription[{}] {} not confirmed within {} ms (it may still apply)",
+                self.name(),
+                verb.name(),
+                wait.as_millis()
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl<T: PullTransport> SourceClient for PersistentHandle<T> {
+    fn source_name(&self) -> &'static str {
+        self.name()
+    }
+
+    /// Drain up to `opts.batch` buffered messages, waiting at most
+    /// `min(opts.timeout_ms, POLL_TIMEOUT_MAX_MS)` for the first one.  No
+    /// network pull happens here, so there is no real-Pub/Sub floor.
+    async fn poll(&self, opts: &PollOptions) -> Result<PollOutcome, ToolError> {
+        let wait = Duration::from_millis(opts.timeout_ms.min(POLL_TIMEOUT_MAX_MS));
+        let deadline = Instant::now() + wait;
+        let batch = opts.batch.clamp(1, POLL_BATCH_MAX) as usize;
+        let mut released = false;
+        let taken: Vec<Buffered> = loop {
+            let notified = self.shared.arrived.notified();
+            tokio::pin!(notified);
+            // Register before checking, so a wake-up between the check and
+            // the wait is not lost.
+            notified.as_mut().enable();
+            {
+                let mut core = self.shared.core();
+                // Shutting down: buffered messages are being released, not
+                // handed out.
+                if core.shut_down {
+                    return Ok(empty_outcome());
+                }
+                if !core.buffer.is_empty() {
+                    let n = batch.min(core.buffer.len());
+                    let taken: Vec<Buffered> = core.buffer.drain(..n).collect();
+                    let ids: Vec<String> = taken.iter().map(|b| b.ack_id.clone()).collect();
+                    match opts.ack {
+                        AckMode::Defer | AckMode::OnSuccess | AckMode::Auto => {
+                            core.leases.mark_handed_out(&ids)
+                        }
+                        AckMode::Manual | AckMode::None => {
+                            core.leases.release(&ids);
+                            released = true;
+                        }
+                    }
+                    core.stats.delivered += taken.len() as u64;
+                    break taken;
+                }
+                // After a permanent failure, already-buffered messages are
+                // returned first, then the error.
+                if let Some(reason) = &core.failed {
+                    return Err(ToolError::ExecutionFailed(reason.clone()));
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Ok(empty_outcome());
+            }
+        };
+        if released {
+            // Capacity was freed: let the driver pull again.
+            let _ = self.cmd.send(Command::Wake);
+        }
+
+        let ack_ids: Vec<String> = taken.iter().map(|b| b.ack_id.clone()).collect();
+        let messages: Vec<PolledMessage> = taken.into_iter().map(|b| b.message).collect();
+
+        if opts.ack.should_ack() {
+            return Ok(
+                match self.settle(ack_ids.clone(), Verb::Ack, POLL_ACK_WAIT).await {
+                    Ok(()) => PollOutcome {
+                        messages,
+                        acked: true,
+                        ack_ids: Vec::new(),
+                        ack_error: None,
+                    },
+                    Err(msg) => PollOutcome {
+                        messages,
+                        acked: false,
+                        ack_ids,
+                        ack_error: Some(ToolError::ExecutionFailed(msg).to_string()),
+                    },
+                },
+            );
+        }
+        Ok(PollOutcome {
+            messages,
+            acked: false,
+            ack_ids: if opts.ack.surfaces_ack_ids() {
+                ack_ids
+            } else {
+                Vec::new()
+            },
+            ack_error: None,
+        })
+    }
+
+    /// Settle ids through the handle.  Ids that are not outstanding here are
+    /// forwarded anyway (handles are process-independent); duplicates within
+    /// one call are collapsed.  `disposed` counts distinct ids.
+    async fn ack(
+        &self,
+        ack_ids: &[String],
+        disposition: AckDisposition,
+    ) -> Result<AckReport, ToolError> {
+        if ack_ids.is_empty() {
+            return Ok(AckReport::default());
+        }
+        let verb = verb_for(disposition, self.name())?;
+        let ids = dedup(ack_ids);
+        let n = ids.len();
+        let wait = self.settle_timeout + Duration::from_secs(1);
+        self.settle(ids, verb, wait)
+            .await
+            .map(|()| AckReport {
+                disposed: n,
+                errors: Vec::new(),
+            })
+            .map_err(ToolError::ExecutionFailed)
+    }
+}
+
+#[async_trait]
+impl<T: PullTransport> PersistentSource for PersistentHandle<T> {
+    fn stats(&self) -> PersistentStats {
+        let core = self.shared.core();
+        let mut s = core.stats.clone();
+        let (msgs, bytes) = core.leases.outstanding();
+        s.outstanding_messages = msgs;
+        s.outstanding_bytes = bytes;
+        s.buffered_messages = core.buffer.len() as u64;
+        s.oldest_unsettled_age_ms = core
+            .leases
+            .oldest_age(Instant::now())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        s.paused = core.paused;
+        s
+    }
+
+    fn health(&self) -> SourceHealth {
+        let core = self.shared.core();
+        if core.finished {
+            SourceHealth::ShutDown
+        } else if let Some(reason) = &core.failed {
+            SourceHealth::Failed {
+                reason: reason.clone(),
+            }
+        } else if core.paused {
+            SourceHealth::Paused
+        } else {
+            core.health.clone()
+        }
+    }
+
+    async fn pause(&self) {
+        {
+            let mut core = self.shared.core();
+            if core.finished || core.shut_down || core.failed.is_some() {
+                return;
+            }
+            core.paused = true;
+        }
+        let _ = self.cmd.send(Command::Wake);
+    }
+
+    async fn resume(&self) {
+        {
+            let mut core = self.shared.core();
+            if core.finished || core.shut_down || core.failed.is_some() {
+                return;
+            }
+            core.paused = false;
+        }
+        let _ = self.cmd.send(Command::Wake);
+    }
+
+    async fn shutdown(&self, mode: ShutdownMode, within: Duration) -> ShutdownReport {
+        let first = !self.shutdown_called.swap(true, Ordering::SeqCst);
+        let mut report = self
+            .report
+            .get_or_init(|| async {
+                let deadline = Instant::now() + within;
+                let (tx, rx) = oneshot::channel();
+                if self
+                    .cmd
+                    .send(Command::Shutdown {
+                        mode,
+                        deadline,
+                        reply: tx,
+                    })
+                    .is_err()
+                {
+                    // The driver is already gone (cannot normally happen
+                    // while the handle lives); nothing left to do.
+                    return ShutdownReport::default();
+                }
+                // The driver honours `deadline` itself; the small grace only
+                // covers scheduling noise.
+                match tokio::time::timeout_at(deadline + Duration::from_millis(250), rx).await {
+                    Ok(Ok(r)) => r,
+                    _ => ShutdownReport {
+                        timed_out: true,
+                        ..Default::default()
+                    },
+                }
+            })
+            .await
+            .clone();
+        report.repeat = !first;
+        report
+    }
+
+    fn as_source_client(&self) -> &dyn SourceClient {
+        self
+    }
+}

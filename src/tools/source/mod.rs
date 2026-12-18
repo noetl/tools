@@ -27,6 +27,12 @@
 //! the same envelope.  Keeping fetch-and-ack bounded inside `poll` means
 //! the worker-slot contract holds in every mode: the bounded drain never
 //! blocks past `timeout_ms`.
+//!
+//! The continuous runtime for Pub/Sub has its own handle,
+//! [`persistent::PersistentSource`] (noetl/tools#143): a driver task keeps a
+//! long-pull open and manages leases, and its `poll` only drains a local
+//! buffer — so the same bounded-`poll` contract holds while the network pull
+//! is no longer limited by the poll window.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -36,9 +42,16 @@ use crate::error::ToolError;
 #[cfg(feature = "kafka")]
 pub mod kafka;
 pub mod nats;
+// Always compiled (not gated by `pubsub`) so callers can name the persistent
+// types in every feature set; only the backends that implement it are gated.
+pub mod persistent;
 #[cfg(feature = "pubsub")]
 pub mod pubsub;
 pub mod timer;
+
+pub use persistent::{
+    PersistentConfig, PersistentSource, PersistentStats, ShutdownMode, ShutdownReport, SourceHealth,
+};
 
 // The header/attribute directive engine now lives in the standalone, lean
 // `noetl-directives` crate (noetl/ai-meta#92) so the internet-facing

@@ -74,7 +74,10 @@ noetl-directives = { version = "0.1", path = "directives" }
 noetl-locator = { version = "0.1", path = "noetl-locator" }
 
 # Async runtime
-tokio = { version = "1", features = ["process", "fs", "sync", "time", "io-util", "rt-multi-thread"] }
+# `macros` (select!) drives the persistent Pub/Sub source's single driver task
+# (noetl/tools#143); it is already compiled into the graph via feature
+# unification, so it adds no crate and does not change Cargo.lock.
+tokio = { version = "1", features = ["process", "fs", "sync", "time", "io-util", "rt-multi-thread", "macros"] }
 
 # NATS JetStream client (KV / Object Store / JetStream-publish tool kind).
 #
