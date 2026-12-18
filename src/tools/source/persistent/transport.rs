@@ -53,6 +53,14 @@ pub(crate) struct TransportError {
     /// The response body was rejected (implausible ids, missing ackId, bad
     /// JSON); counted as `invalid_responses`.
     pub invalid_response: bool,
+    /// The request may have reached the server and may still be applied
+    /// there (client timeout, or a transport failure after the request was
+    /// sent).  `false` for a definitive outcome: an HTTP status answer, or a
+    /// failure before anything was sent (credentials, connect, validation).
+    pub ambiguous: bool,
+    /// A successful pull body exceeded its byte limit (also an
+    /// `invalid_response`); the driver asks for fewer messages next time.
+    pub body_too_large: bool,
 }
 
 impl TransportError {
@@ -62,6 +70,8 @@ impl TransportError {
             message: message.into(),
             auth_rejected: false,
             invalid_response: false,
+            ambiguous: false,
+            body_too_large: false,
         }
     }
 
@@ -73,8 +83,15 @@ impl TransportError {
         Self::new(ErrorClass::Permanent, message)
     }
 
+    /// A client deadline elapsed: the outcome is unknown (`ambiguous`).
     pub fn timeout(message: impl Into<String>) -> Self {
-        Self::new(ErrorClass::Timeout, message)
+        Self::new(ErrorClass::Timeout, message).with_ambiguous(true)
+    }
+
+    /// Set [`Self::ambiguous`].
+    pub fn with_ambiguous(mut self, ambiguous: bool) -> Self {
+        self.ambiguous = ambiguous;
+        self
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -91,8 +108,16 @@ pub(crate) trait PullTransport: Send + Sync + 'static {
     fn source_name(&self) -> &'static str;
 
     /// Up to `max` messages, waiting at most `timeout`.  An empty `Vec` means
-    /// nothing arrived (the server's long-poll ended).
-    async fn pull(&self, max: u32, timeout: Duration) -> Result<Vec<Received>, TransportError>;
+    /// nothing arrived (the server's long-poll ended).  `free_bytes` is the
+    /// flow-control byte allowance left; the transport bounds the response
+    /// it buffers by it plus a one-message headroom and rejects anything
+    /// larger (`invalid_response` + `body_too_large`) before parsing.
+    async fn pull(
+        &self,
+        max: u32,
+        free_bytes: u64,
+        timeout: Duration,
+    ) -> Result<Vec<Received>, TransportError>;
 
     /// Acknowledge one request-sized chunk of ids (see [`Self::chunk_ack_ids`]).
     async fn acknowledge(

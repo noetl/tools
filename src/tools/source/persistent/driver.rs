@@ -8,7 +8,15 @@
 //! `manual` / `none` reset) for an id is only sent once no request for that
 //! id is in flight, and no extension is started for an id that is settling or
 //! releasing, so a positive extension can never complete after — and undo —
-//! a nack.
+//! a nack.  A positive request whose outcome is unknown (timeout, transport
+//! failure after sending, or abandoned at shutdown) leaves an ambiguity
+//! fence on its ids ([`super::lease`]): a later nack of a fenced id is still
+//! sent but reported as failed, and a source release is kept and re-sent
+//! after the fence instead of being reported done.
+//!
+//! **Fairness.**  The event loop uses an unbiased `tokio::select!`, so a
+//! sustained stream of commands (acks, wake-ups) cannot starve the pull, the
+//! settle batch or lease completions.
 //!
 //! **Shutdown report.**  The driver itself publishes the final
 //! [`ShutdownReport`] into shared state, so it survives a cancelled
@@ -19,7 +27,7 @@
 
 #![cfg_attr(not(feature = "pubsub"), allow(dead_code))]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -105,6 +113,10 @@ struct PendingSettle {
 struct SettleDone {
     callers: Vec<PendingSettle>,
     results: Vec<(Verb, Vec<String>, Result<(), TransportError>)>,
+    /// Nacked ids under an ambiguity fence when the batch was sent, with
+    /// the longest time left on those fences.
+    fenced: HashSet<String>,
+    fence_left: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -177,6 +189,11 @@ pub(crate) struct Driver<T: PullTransport> {
     settled_ok: u64,
     /// Failed settle requests (for the shutdown report).
     settle_failures: u64,
+    /// `maxMessages` of the last pull started.
+    last_pull_max: u32,
+    /// Lowered `maxMessages` cap after a pull body over its byte limit;
+    /// doubles back after each successful pull.
+    pull_cap: Option<u32>,
 }
 
 impl<T: PullTransport> Driver<T> {
@@ -201,6 +218,8 @@ impl<T: PullTransport> Driver<T> {
             stopping: false,
             settled_ok: 0,
             settle_failures: 0,
+            last_pull_max: 0,
+            pull_cap: None,
         }
     }
 
@@ -240,8 +259,9 @@ impl<T: PullTransport> Driver<T> {
         let now = Instant::now();
         self.housekeeping(now);
         let wake = self.next_wake(now, until);
+        // Unbiased: a sustained command stream must not starve the network
+        // futures (and vice versa).
         let ev = tokio::select! {
-            biased;
             c = self.rx.recv() => Event::Cmd(c),
             r = poll_opt(&mut self.pull) => Event::Pull(r),
             r = poll_opt(&mut self.settle) => Event::Settled(r),
@@ -271,14 +291,22 @@ impl<T: PullTransport> Driver<T> {
     /// Expire leases, start due extensions / releases, the next pull and
     /// the next settle batch.
     fn housekeeping(&mut self, now: Instant) {
-        let (releases, due) = {
+        let (releases, due, evicted) = {
             let mut core = self.shared.core();
+            core.leases.prune_fences(now);
             // Same transition `poll` applies under this lock before handing
             // anything out.
+            let evictions = core.stats.buffer_evictions;
             core.expire_due(now);
+            let evicted = core.stats.buffer_evictions != evictions;
             let due = core.leases.due_extensions(now);
-            (core.leases.take_releases(), due)
+            (core.leases.take_releases(now), due, evicted)
         };
+        if evicted {
+            // The buffer's front may have changed: a FIFO `poll` waiting
+            // behind an evicted message can proceed.
+            self.shared.arrived.notify_waiters();
+        }
         for (secs, ids) in releases {
             self.spawn_lease(LeaseKind::Release(secs), ids);
         }
@@ -291,8 +319,8 @@ impl<T: PullTransport> Driver<T> {
 
     /// Start every source release that is ready (no request in flight for
     /// its id).
-    fn start_releases(&mut self) {
-        let releases = self.shared.core().leases.take_releases();
+    fn start_releases(&mut self, now: Instant) {
+        let releases = self.shared.core().leases.take_releases(now);
         for (secs, ids) in releases {
             self.spawn_lease(LeaseKind::Release(secs), ids);
         }
@@ -320,7 +348,7 @@ impl<T: PullTransport> Driver<T> {
         if self.next_pull_at.is_some_and(|at| now < at) {
             return;
         }
-        let max = {
+        let (max, free_bytes) = {
             let core = self.shared.core();
             if core.paused || core.failed.is_some() || core.shut_down {
                 return;
@@ -330,13 +358,18 @@ impl<T: PullTransport> Driver<T> {
             if msgs >= cap || bytes >= self.cfg.max_outstanding_bytes {
                 return;
             }
-            (cap - msgs).min(u64::from(self.cfg.max_messages_per_pull)) as u32
+            let per_pull = self.pull_cap.unwrap_or(self.cfg.max_messages_per_pull);
+            (
+                (cap - msgs).min(u64::from(per_pull)).max(1) as u32,
+                self.cfg.max_outstanding_bytes - bytes,
+            )
         };
+        self.last_pull_max = max;
         let t = self.t.clone();
         let to = self.cfg.pull_timeout;
         self.pull = Some(Box::pin(async move {
             let started = Instant::now();
-            let r = match tokio::time::timeout(to, t.pull(max, to)).await {
+            let r = match tokio::time::timeout(to, t.pull(max, free_bytes, to)).await {
                 Ok(r) => r,
                 Err(_) => Err(TransportError::timeout(format!(
                     "subscription[{}] pull timed out after {} ms",
@@ -353,6 +386,10 @@ impl<T: PullTransport> Driver<T> {
         match r {
             Ok(msgs) => {
                 self.auth_rejections = 0;
+                self.pull_cap = self
+                    .pull_cap
+                    .map(|c| c.saturating_mul(2))
+                    .filter(|c| *c < self.cfg.max_messages_per_pull);
                 let recovered = self.backoff.reset();
                 let n = msgs.len();
                 let mut new_ids = Vec::with_capacity(n);
@@ -367,6 +404,7 @@ impl<T: PullTransport> Driver<T> {
                         core.stats.reconnects += 1;
                     }
                     core.health = SourceHealth::Connected;
+                    let receipt_secs = core.leases.receipt_secs();
                     for m in msgs {
                         if core.recent.seen(&m.message_id) {
                             core.stats.redeliveries += 1;
@@ -381,9 +419,9 @@ impl<T: PullTransport> Driver<T> {
                         });
                     }
                     if self.cfg.receipt_modack {
-                        core.leases.begin_extension(&new_ids);
+                        core.leases.begin_extension(&new_ids, receipt_secs);
                     }
-                    core.leases.receipt_secs()
+                    receipt_secs
                 };
                 if recovered {
                     tracing::info!(source = self.name(), "persistent source pull recovered");
@@ -405,7 +443,14 @@ impl<T: PullTransport> Driver<T> {
                     self.shared.core().stats.pull_timeouts += 1;
                     self.next_pull_at = None;
                 }
-                ErrorClass::Transient => self.on_transient(&e, now),
+                ErrorClass::Transient => {
+                    if e.body_too_large {
+                        // Ask for fewer messages next time (one message
+                        // always fits the limit, so this converges).
+                        self.pull_cap = Some((self.last_pull_max / 2).max(1));
+                    }
+                    self.on_transient(&e, now)
+                }
                 ErrorClass::Permanent if e.auth_rejected && self.auth_rejections == 0 => {
                     // A refreshable credential gets one retry.
                     self.auth_rejections += 1;
@@ -515,6 +560,25 @@ impl<T: PullTransport> Driver<T> {
                 }
             }
         }
+        // Nacks of fenced ids are still sent, but reported as failed.
+        let (fenced, fence_left) = {
+            let now = Instant::now();
+            let core = self.shared.core();
+            let mut fenced = HashSet::new();
+            let mut left = Duration::ZERO;
+            for (verb, ids) in &groups {
+                if *verb == Verb::Ack {
+                    continue;
+                }
+                for id in ids {
+                    if let Some(until) = core.leases.fenced_until(id, now) {
+                        left = left.max(until.saturating_duration_since(now));
+                        fenced.insert(id.clone());
+                    }
+                }
+            }
+            (fenced, left)
+        };
         let chunks: Vec<(Verb, Vec<String>)> = groups
             .into_iter()
             .flat_map(|(v, ids)| self.t.chunk_ack_ids(&ids).into_iter().map(move |c| (v, c)))
@@ -527,53 +591,89 @@ impl<T: PullTransport> Driver<T> {
                 let r = run_verb(&*t, verb, &chunk, to).await;
                 results.push((verb, chunk, r));
             }
-            SettleDone { callers, results }
+            SettleDone {
+                callers,
+                results,
+                fenced,
+                fence_left,
+            }
         }));
     }
 
     fn on_settled(&mut self, d: SettleDone) {
-        let (mut acked, mut nacked, mut failed) = (0u64, 0u64, 0u64);
+        let name = self.name();
+        // Outcome per (verb, id): the request result, except that a nack of
+        // a fenced id is never reported as cleanly applied.
+        let mut outcome: HashMap<(Verb, &str), Result<(), String>> = HashMap::new();
+        let (mut acked, mut nacked, mut fenced, mut failed) = (0u64, 0u64, 0u64, 0u64);
         for (verb, chunk, r) in &d.results {
-            match (r, verb) {
-                (Ok(()), Verb::Ack) => acked += chunk.len() as u64,
-                (Ok(()), Verb::Modack(_)) => nacked += chunk.len() as u64,
-                (Err(_), _) => failed += 1,
+            if r.is_err() {
+                failed += 1;
+            }
+            for id in chunk {
+                let o = match (r, verb) {
+                    (Err(e), _) => Err(e.message.clone()),
+                    (Ok(()), Verb::Ack) => {
+                        acked += 1;
+                        Ok(())
+                    }
+                    (Ok(()), Verb::Modack(_)) if d.fenced.contains(id) => {
+                        fenced += 1;
+                        Err(String::new()) // filled in per caller below
+                    }
+                    (Ok(()), Verb::Modack(_)) => {
+                        nacked += 1;
+                        Ok(())
+                    }
+                };
+                outcome.insert((*verb, id.as_str()), o);
             }
         }
         self.settled_ok += acked + nacked;
         self.settle_failures += failed;
         {
             let mut core = self.shared.core();
-            // Only now does a settled id stop counting as outstanding.  A
-            // failed ack goes back under lease management; a failed nack is
-            // dropped (it redelivers when its current lease ends).
-            for (verb, chunk, r) in &d.results {
-                for id in chunk {
-                    match r {
-                        Ok(()) => core.leases.settle_ok(id),
-                        Err(_) => core.leases.settle_failed(id, *verb == Verb::Ack),
+            // Only now does a settled id stop counting as outstanding.  Each
+            // caller's settle of each id resolves exactly one pending settle
+            // begun by `begin_settle`: any success removes the lease; once
+            // all failed, a failed ack restores lease management and failed
+            // nacks drop it (it redelivers when its current lease ends).
+            for c in &d.callers {
+                for id in &c.ids {
+                    match outcome.get(&(c.verb, id.as_str())) {
+                        Some(Ok(())) => core.leases.settle_ok(id),
+                        _ => core.leases.settle_failed(id, c.verb == Verb::Ack),
                     }
                 }
             }
             core.stats.acked += acked;
             core.stats.nacked += nacked;
+            core.stats.fenced_nacks += fenced;
             core.stats.settle_errors += failed;
         }
-        if failed > 0 {
+        if failed > 0 || fenced > 0 {
             tracing::warn!(
-                source = self.name(),
+                source = name,
                 failed_requests = failed,
-                "persistent source settle request(s) failed"
+                fenced_nacks = fenced,
+                "persistent source settle request(s) failed or not confirmed"
             );
         }
         for caller in d.callers {
-            let mine: HashSet<&String> = caller.ids.iter().collect();
-            let err = d.results.iter().find_map(|(v, chunk, r)| match r {
-                Err(e) if *v == caller.verb && chunk.iter().any(|id| mine.contains(id)) => {
-                    Some(e.message.clone())
+            let mut fenced_mine = 0usize;
+            let mut err: Option<String> = None;
+            for id in &caller.ids {
+                match outcome.get(&(caller.verb, id.as_str())) {
+                    Some(Err(m)) if m.is_empty() => fenced_mine += 1,
+                    Some(Err(m)) => {
+                        err.get_or_insert_with(|| m.clone());
+                    }
+                    _ => {}
                 }
-                _ => None,
-            });
+            }
+            if err.is_none() && fenced_mine > 0 {
+                err = Some(super::fenced_error(name, fenced_mine, d.fence_left));
+            }
             if let Some(reply) = caller.reply {
                 let _ = reply.send(err.map_or(Ok(()), Err));
             }
@@ -604,9 +704,15 @@ impl<T: PullTransport> Driver<T> {
     }
 
     fn on_lease(&mut self, d: LeaseDone) {
+        let now = Instant::now();
         let extended = {
             let mut core = self.shared.core();
             core.leases.end_op(&d.ids);
+            if matches!(&d.result, Err(e) if e.ambiguous) {
+                // It may still apply: fence the ids (positive requests only).
+                let (LeaseKind::Extend(secs) | LeaseKind::Release(secs)) = d.kind;
+                core.leases.fence_ambiguous(&d.ids, d.sent_at, secs);
+            }
             match (d.kind, &d.result) {
                 (LeaseKind::Extend(secs), Ok(())) => {
                     core.leases.apply_extension(&d.ids, d.sent_at, secs);
@@ -620,7 +726,8 @@ impl<T: PullTransport> Driver<T> {
                     false
                 }
                 (LeaseKind::Release(_), r) => {
-                    core.leases.release_done(&d.ids);
+                    // Kept (still outstanding) and retried unless confirmed.
+                    core.leases.release_done(&d.ids, r.is_ok(), now);
                     if r.is_err() {
                         core.stats.settle_errors += 1;
                     }
@@ -636,22 +743,32 @@ impl<T: PullTransport> Driver<T> {
     }
 
     /// Run queued and in-flight settles, in-flight lease requests and every
-    /// pending source release until all are done (`true`) or `deadline`.
-    /// Starts no new extension.
+    /// pending source release (including retries of failed ones) until all
+    /// are done (`true`) or `deadline`.  Starts no new extension.
     async fn flush(&mut self, deadline: Instant) -> bool {
         loop {
-            self.start_releases();
+            let now = Instant::now();
+            {
+                let mut core = self.shared.core();
+                core.leases.prune_fences(now);
+                // Gives up releases whose known lease ended.
+                core.expire_due(now);
+            }
+            self.start_releases(now);
             self.maybe_start_settles();
+            let retry = self.shared.core().leases.next_release_deadline();
             // A still-queued (blocked) nack always waits for a lease request
             // in `lease_ops`, so this is "everything done".
-            if self.settle.is_none() && self.lease_ops.is_empty() {
+            if self.settle.is_none() && self.lease_ops.is_empty() && retry.is_none() {
                 return true;
             }
+            let retry = retry.map(|at| at.max(now + Duration::from_millis(1)));
             let ev = tokio::select! {
                 biased;
                 d = poll_opt(&mut self.settle) => Event::Settled(d),
                 Some(d) = self.lease_ops.next(), if !self.lease_ops.is_empty() => Event::Lease(d),
                 () = tokio::time::sleep_until(deadline) => return false,
+                () = sleep_opt(retry) => Event::Timer,
             };
             match ev {
                 Event::Settled(d) => {
@@ -675,19 +792,16 @@ impl<T: PullTransport> Driver<T> {
         let ok_before = self.settled_ok;
         let err_before = self.settle_failures;
 
+        let given_up_before = self.shared.core().stats.releases_unconfirmed;
+
         if within.is_zero() {
             let had_work = self.pull.is_some()
                 || self.settle.is_some()
                 || !self.queue.is_empty()
                 || !self.lease_ops.is_empty();
-            self.lease_ops = FuturesUnordered::new();
-            let n = {
-                let mut core = self.shared.core();
-                core.buffer.clear();
-                core.leases.clear_ops();
-                core.leases.clear() as u64
-            };
+            let (n, releasing) = self.teardown();
             r.unsettled_released = n;
+            r.releases_unconfirmed = releasing;
             r.timed_out = had_work || n > 0;
             self.finish();
             return r;
@@ -742,7 +856,16 @@ impl<T: PullTransport> Driver<T> {
                 }
                 let call = run_verb(&*self.t, Verb::Modack(0), &chunk, self.cfg.settle_timeout);
                 match tokio::time::timeout_at(deadline, call).await {
-                    Ok(Ok(())) => r.nacked_buffered += n,
+                    Ok(Ok(())) => {
+                        // A fenced id's nack may be overtaken: not confirmed.
+                        let fenced = {
+                            let core = self.shared.core();
+                            super::fenced_wait(&core.leases, &chunk, Instant::now())
+                                .map_or(0, |(k, _)| k as u64)
+                        };
+                        r.nacked_buffered += n - fenced;
+                        r.nack_errors += fenced;
+                    }
                     Ok(Err(_)) => {
                         r.nack_errors += n;
                         self.shared.core().stats.settle_errors += 1;
@@ -778,7 +901,13 @@ impl<T: PullTransport> Driver<T> {
         }
 
         // 5. Whatever is still outstanding is left to its current lease.
-        r.unsettled_released = self.shared.core().leases.clear() as u64;
+        //    Requests still in flight (only after the deadline was hit) are
+        //    abandoned: their ids are fenced, and nothing is left in the
+        //    in-flight or lease maps.
+        // (`teardown` counts the still-unconfirmed releases in the stats.)
+        let (n, _) = self.teardown();
+        r.unsettled_released = n;
+        r.releases_unconfirmed = self.shared.core().stats.releases_unconfirmed - given_up_before;
         r.acks_flushed = self.settled_ok - ok_before;
         r.settle_errors = self.settle_failures - err_before;
         self.finish();
@@ -790,6 +919,20 @@ impl<T: PullTransport> Driver<T> {
             "persistent source shut down"
         );
         r
+    }
+
+    /// Final cleanup: drop every in-flight lease request (fencing positive
+    /// ones, whose outcome is now unknown), then every lease.  Returns
+    /// `(leases dropped, unconfirmed releases among them)`; the latter are
+    /// also counted in `releases_unconfirmed`.
+    fn teardown(&mut self) -> (u64, u64) {
+        self.lease_ops = FuturesUnordered::new();
+        let mut core = self.shared.core();
+        core.buffer.clear();
+        core.leases.abandon_ops(Instant::now());
+        let releasing = core.leases.releasing_count() as u64;
+        core.stats.releases_unconfirmed += releasing;
+        (core.leases.clear() as u64, releasing)
     }
 
     /// Mark the source finished.  Dropping queued / in-flight settles drops

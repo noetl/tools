@@ -301,6 +301,7 @@ impl PubSubClient {
         match res {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(f)) => Err(self.classify(f)),
+            // The outer deadline: the request may be in flight (ambiguous).
             Err(_) => Err(TransportError::timeout(error_text(&timeout_error(
                 verb, timeout,
             )))),
@@ -309,6 +310,10 @@ impl PubSubClient {
 
     /// Classify a failed request.  Only the status code and transport flags
     /// are inspected; the message is the already-redacted error text.
+    ///
+    /// An HTTP status answer and a failure before sending (credentials,
+    /// connect) are definitive; a timeout or a transport failure after the
+    /// request may have been sent is `ambiguous` (it may still apply).
     fn classify(&self, f: PostFailure) -> TransportError {
         let message = error_text(&f.error);
         match f.status {
@@ -318,8 +323,8 @@ impl PubSubClient {
                 e.auth_rejected = auth_rejected;
                 e
             }
-            None if f.timed_out => TransportError::timeout(message),
-            None => TransportError::transient(message),
+            None if f.timed_out => TransportError::timeout(message).with_ambiguous(f.maybe_sent),
+            None => TransportError::transient(message).with_ambiguous(f.maybe_sent),
         }
     }
 
@@ -331,12 +336,16 @@ impl PubSubClient {
 
     /// One long-pull for the persistent source: `{"maxMessages": max}` (no
     /// `returnImmediately`), bounded by `timeout` over credential lookup,
-    /// request and body.  The body is validated with the same fail-closed id
-    /// checks as the bounded drain and normalized by [`normalize_received`].
+    /// request and body.  The successful body is read incrementally and
+    /// rejected (redacted `invalid_response`, `body_too_large`) as soon as it
+    /// exceeds `body_limit` bytes, before any JSON parsing.  It is then
+    /// validated with the same fail-closed id checks as the bounded drain and
+    /// normalized by [`normalize_received`].
     pub(crate) async fn pull_once(
         &self,
         subscription: &str,
         max: u32,
+        body_limit: usize,
         timeout: Duration,
     ) -> Result<Vec<Received>, TransportError> {
         let deadline = Instant::now() + timeout;
@@ -376,22 +385,58 @@ impl PubSubClient {
                 let f = PostFailure {
                     status: Some(code),
                     timed_out: false,
+                    maybe_sent: true,
                     error: self.http_error("pull", resp).await,
                 };
                 return Err(self.classify(f));
             }
-            resp.json::<serde_json::Value>().await.map_err(|e| {
-                if e.is_timeout() {
-                    TransportError::timeout(format!(
-                        "subscription[pubsub] pull timed out after {} ms",
-                        timeout.as_millis()
-                    ))
-                } else {
-                    TransportError::invalid(format!(
-                        "subscription[pubsub] pull decode: {}",
-                        redact::reqwest_error_without_url(e)
-                    ))
+            let too_large = || {
+                let mut e = TransportError::invalid(format!(
+                    "subscription[pubsub] pull response body over {} bytes; nothing was buffered",
+                    body_limit
+                ));
+                e.body_too_large = true;
+                e
+            };
+            if resp.content_length().is_some_and(|n| n > body_limit as u64) {
+                return Err(too_large());
+            }
+            // Read the server-controlled body incrementally, within the cap.
+            let mut resp = resp;
+            let mut text: Vec<u8> = Vec::new();
+            loop {
+                let chunk = resp.chunk().await.map_err(|e| {
+                    if e.is_timeout() {
+                        TransportError::timeout(format!(
+                            "subscription[pubsub] pull timed out after {} ms",
+                            timeout.as_millis()
+                        ))
+                    } else {
+                        TransportError::invalid(format!(
+                            "subscription[pubsub] pull decode: {}",
+                            redact::reqwest_error_without_url(e)
+                        ))
+                    }
+                })?;
+                let Some(chunk) = chunk else { break };
+                if chunk.len() > body_limit - text.len() {
+                    return Err(too_large());
                 }
+                text.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice::<serde_json::Value>(&text).map_err(|e| {
+                TransportError::invalid(format!(
+                    "subscription[pubsub] pull decode: invalid JSON response ({} error at line {} \
+                     column {}); nothing was buffered",
+                    match e.classify() {
+                        serde_json::error::Category::Io => "io",
+                        serde_json::error::Category::Syntax => "syntax",
+                        serde_json::error::Category::Data => "data",
+                        serde_json::error::Category::Eof => "eof",
+                    },
+                    e.line(),
+                    e.column()
+                ))
             })
         };
         let body = match tokio::time::timeout_at(deadline.into(), work).await {
@@ -455,6 +500,7 @@ impl PubSubClient {
         };
         let transport = |what: &str, e: reqwest::Error| {
             let timed_out = e.is_timeout();
+            let connect = e.is_connect();
             let error = match deadline {
                 Some((_, budget)) if e.is_timeout() => timeout_error(verb, budget),
                 _ => {
@@ -476,6 +522,9 @@ impl PubSubClient {
             PostFailure {
                 status: None,
                 timed_out,
+                // A connect failure (refused, DNS, TLS handshake, connect
+                // timeout) never reached the server.
+                maybe_sent: !connect,
                 error,
             }
         };
@@ -489,6 +538,7 @@ impl PubSubClient {
             return Err(PostFailure {
                 status: Some(code),
                 timed_out: false,
+                maybe_sent: true,
                 error: self.http_error(verb, resp).await,
             });
         }
@@ -634,15 +684,20 @@ struct PostFailure {
     status: Option<u16>,
     /// The client deadline elapsed.
     timed_out: bool,
+    /// The request may have reached the server without an answer being
+    /// received (anything but a failure before sending).
+    maybe_sent: bool,
     error: ToolError,
 }
 
 impl PostFailure {
-    /// A failure with no HTTP status that is not a timeout.
+    /// A failure with no HTTP status that is not a timeout, raised before
+    /// the request was sent (credentials, validation).
     fn plain(error: ToolError) -> Self {
         Self {
             status: None,
             timed_out: false,
+            maybe_sent: false,
             error,
         }
     }
@@ -1261,6 +1316,29 @@ fn pull_response_messages(
     Ok(received.clone())
 }
 
+/// Headroom for one message beyond the free byte allowance in a pull body:
+/// a maximal (10 MB) Pub/Sub message, base64-encoded (~13.4 MB), plus its
+/// attributes (escaped), ordering key and envelope.
+const PULL_ONE_MESSAGE_HEADROOM: u64 = 16 * 1024 * 1024;
+/// Per-message envelope of a pull body: `ackId` (up to 4 KiB),
+/// `deliveryAttempt`, `publishTime`, JSON framing and pretty-printing.
+const PULL_PER_MESSAGE_FRAMING: u64 = 16 * 1024;
+/// Absolute cap on one pull body (the largest byte allowance is 1 GiB).
+const PULL_BODY_HARD_MAX: u64 = 1536 * 1024 * 1024;
+
+/// Byte cap of one long-pull response for `max` messages when `free_bytes`
+/// of the flow-control byte allowance are left: the allowance, plus a
+/// one-message overshoot, plus per-message framing, never above
+/// [`PULL_BODY_HARD_MAX`].  With `max == 1` it always admits any single
+/// valid message, so the driver's shrinking `maxMessages` cannot livelock.
+pub(crate) fn pull_body_limit(max: u32, free_bytes: u64) -> usize {
+    let limit = free_bytes
+        .saturating_add(PULL_ONE_MESSAGE_HEADROOM)
+        .saturating_add(u64::from(max).saturating_mul(PULL_PER_MESSAGE_FRAMING))
+        .min(PULL_BODY_HARD_MAX);
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
+
 /// REST long-pull transport for the persistent source (noetl/tools#143):
 /// `subscriptions:pull` without `returnImmediately` and a long client
 /// deadline, plus `acknowledge` / `modifyAckDeadline`, all through the shared
@@ -1287,9 +1365,19 @@ impl PullTransport for RestLongPull {
         "pubsub"
     }
 
-    async fn pull(&self, max: u32, timeout: Duration) -> Result<Vec<Received>, TransportError> {
+    async fn pull(
+        &self,
+        max: u32,
+        free_bytes: u64,
+        timeout: Duration,
+    ) -> Result<Vec<Received>, TransportError> {
         self.client
-            .pull_once(&self.subscription, max, timeout)
+            .pull_once(
+                &self.subscription,
+                max,
+                pull_body_limit(max, free_bytes),
+                timeout,
+            )
             .await
     }
 
@@ -2890,6 +2978,9 @@ mod tests {
         })
     }
 
+    /// A free byte allowance far above every test body.
+    const TEST_FREE_BYTES: u64 = 64 * 1024 * 1024;
+
     fn rest(client: Arc<PubSubClient>) -> RestLongPull {
         RestLongPull::new(client, "projects/p/subscriptions/sub".into())
     }
@@ -2919,7 +3010,10 @@ mod tests {
             .mount(&server)
             .await;
         let client = Arc::new(PubSubClient::new(Some(server.uri()), None).unwrap());
-        let got = rest(client).pull(7, Duration::from_secs(10)).await.unwrap();
+        let got = rest(client)
+            .pull(7, TEST_FREE_BYTES, Duration::from_secs(10))
+            .await
+            .unwrap();
         server.verify().await;
         // No Authorization header to an emulator endpoint.
         let req = &server.received_requests().await.unwrap()[0];
@@ -3069,7 +3163,10 @@ mod tests {
                 .mount(&server)
                 .await;
             let t = rest(token_client(server.uri()));
-            let pulled = t.pull(10, Duration::from_secs(5)).await.unwrap_err();
+            let pulled = t
+                .pull(10, TEST_FREE_BYTES, Duration::from_secs(5))
+                .await
+                .unwrap_err();
             let acked = t
                 .acknowledge(&["a1".into()], Duration::from_secs(5))
                 .await
@@ -3113,7 +3210,10 @@ mod tests {
             .await;
         let t = rest(token_client(server.uri()));
         let start = Instant::now();
-        let e = t.pull(10, Duration::from_millis(300)).await.unwrap_err();
+        let e = t
+            .pull(10, TEST_FREE_BYTES, Duration::from_millis(300))
+            .await
+            .unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(e.class, ErrorClass::Timeout, "{e:?}");
         let e = t
@@ -3124,7 +3224,10 @@ mod tests {
         assert!(!e.message.contains("127.0.0.1"), "{}", e.message);
 
         let refused = rest(token_client(refused_endpoint("")));
-        let e = refused.pull(10, Duration::from_secs(5)).await.unwrap_err();
+        let e = refused
+            .pull(10, TEST_FREE_BYTES, Duration::from_secs(5))
+            .await
+            .unwrap_err();
         assert_eq!(e.class, ErrorClass::Transient, "{e:?}");
         assert!(!e.message.contains("127.0.0.1") && !e.message.contains("tok-secret"));
         let e = refused
@@ -3156,7 +3259,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let e = rest(token_client(server.uri()))
-                .pull(10, Duration::from_secs(5))
+                .pull(10, TEST_FREE_BYTES, Duration::from_secs(5))
                 .await
                 .unwrap_err();
             assert_eq!(e.class, ErrorClass::Transient);
@@ -3175,7 +3278,7 @@ mod tests {
             .mount(&server)
             .await;
         let e = rest(token_client(server.uri()))
-            .pull(10, Duration::from_secs(5))
+            .pull(10, TEST_FREE_BYTES, Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(
@@ -3189,7 +3292,7 @@ mod tests {
             .mount(&server)
             .await;
         let got = rest(token_client(server.uri()))
-            .pull(10, Duration::from_secs(5))
+            .pull(10, TEST_FREE_BYTES, Duration::from_secs(5))
             .await
             .unwrap();
         assert!(got.is_empty());
@@ -3242,7 +3345,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let e = rest(token_client(server.uri()))
-                .pull(max, Duration::from_secs(5))
+                .pull(max, TEST_FREE_BYTES, Duration::from_secs(5))
                 .await
                 .unwrap_err();
             assert_eq!(e.class, ErrorClass::Transient, "{body}: {e:?}");
@@ -3271,11 +3374,135 @@ mod tests {
                 .mount(&server)
                 .await;
             let got = rest(token_client(server.uri()))
-                .pull(max, Duration::from_secs(5))
+                .pull(max, TEST_FREE_BYTES, Duration::from_secs(5))
                 .await
                 .unwrap();
             assert_eq!(got.len(), n, "{body}");
         }
+    }
+
+    /// Codex review round 2 P2-5: a successful pull body larger than the
+    /// byte limit (free allowance + one-message headroom + framing) is
+    /// rejected while streaming, before any JSON parsing, as a redacted
+    /// `invalid_response` (`body_too_large`); nothing is buffered or acked.
+    #[tokio::test]
+    async fn rest_pull_rejects_oversized_200_body_before_parsing() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        // Through the transport: no allowance left, one message requested.
+        let limit = pull_body_limit(1, 0);
+        assert_eq!(
+            limit as u64,
+            PULL_ONE_MESSAGE_HEADROOM + PULL_PER_MESSAGE_FRAMING
+        );
+        let huge = format!(
+            r#"{{"receivedMessages":[{{"ackId":"a1-SECRETQ","message":{{"messageId":"1","data":"{}"}}}}]}}"#,
+            "A".repeat(limit + 1)
+        );
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(huge),
+            )
+            .mount(&server)
+            .await;
+        let e = rest(token_client(server.uri()))
+            .pull(1, 0, Duration::from_secs(30))
+            .await
+            .unwrap_err();
+        assert_eq!(e.class, ErrorClass::Transient, "{e:?}");
+        assert!(e.invalid_response && e.body_too_large, "{e:?}");
+        assert!(
+            e.message
+                .contains(&format!("pull response body over {limit} bytes")),
+            "{}",
+            e.message
+        );
+        for leak in ["SECRETQ", "a1", "tok-secret", "127.0.0.1", "AAAA"] {
+            assert!(!e.message.contains(leak), "leaked {leak}: {}", e.message);
+        }
+        assert_eq!(ack_requests(&server).await, 0);
+
+        // A small explicit cap: one byte short fails, exactly at it passes.
+        let body = serde_json::to_vec(&two_messages()).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(body.clone()),
+            )
+            .mount(&server)
+            .await;
+        let client = token_client(server.uri());
+        let sub = "projects/p/subscriptions/sub";
+        let e = client
+            .pull_once(sub, 10, body.len() - 1, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(e.invalid_response && e.body_too_large, "{e:?}");
+        let got = client
+            .pull_once(sub, 10, body.len(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 2);
+    }
+
+    /// The pull body limit grows with the free allowance and `max`, and is
+    /// capped.
+    #[test]
+    fn pull_body_limit_tracks_allowance_and_is_capped() {
+        let base = PULL_ONE_MESSAGE_HEADROOM as usize;
+        let framing = PULL_PER_MESSAGE_FRAMING as usize;
+        assert_eq!(pull_body_limit(1, 0), base + framing);
+        assert_eq!(pull_body_limit(100, 1000), 1000 + base + 100 * framing);
+        assert_eq!(pull_body_limit(1000, u64::MAX) as u64, PULL_BODY_HARD_MAX);
+    }
+
+    /// Codex review round 2 P1-1: a timeout or post-send transport failure of
+    /// `acknowledge` / `modifyAckDeadline` is `ambiguous` (it may still
+    /// apply); an HTTP status answer or a connect failure is definitive.
+    #[tokio::test]
+    async fn rest_settle_outcomes_are_classified_ambiguous_or_definitive() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let slow = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+            .mount(&slow)
+            .await;
+        let e = rest(token_client(slow.uri()))
+            .modify_ack_deadline(&["a1".into()], 60, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(e.class, ErrorClass::Timeout, "{e:?}");
+        assert!(e.ambiguous, "{e:?}");
+
+        let unavailable = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&unavailable)
+            .await;
+        let e = rest(token_client(unavailable.uri()))
+            .modify_ack_deadline(&["a1".into()], 60, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(e.class, ErrorClass::Transient, "{e:?}");
+        assert!(!e.ambiguous, "an HTTP answer is definitive: {e:?}");
+
+        let e = rest(token_client(refused_endpoint("")))
+            .modify_ack_deadline(&["a1".into()], 60, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(!e.ambiguous, "a connect failure sent nothing: {e:?}");
+        // Rejected before any I/O.
+        let e = rest(token_client(refused_endpoint("")))
+            .modify_ack_deadline(&["a1".into()], 601, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(!e.ambiguous, "{e:?}");
     }
 
     /// The bearer token is sent to a real (non-emulator) endpoint on every
@@ -3292,7 +3519,9 @@ mod tests {
             .mount(&server)
             .await;
         let t = rest(token_client(server.uri()));
-        t.pull(1, Duration::from_secs(5)).await.unwrap();
+        t.pull(1, TEST_FREE_BYTES, Duration::from_secs(5))
+            .await
+            .unwrap();
         t.acknowledge(&["a".into()], Duration::from_secs(5))
             .await
             .unwrap();

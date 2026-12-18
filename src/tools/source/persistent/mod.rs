@@ -324,6 +324,7 @@ impl PersistentConfig {
             extension: self.lease_extension,
             refresh_ratio: self.lease_refresh_ratio,
             max_lease: self.max_lease,
+            request_timeout: self.settle_timeout,
         }
     }
 }
@@ -372,8 +373,19 @@ pub struct PersistentStats {
     pub lease_expirations: u64,
     /// Buffered messages removed before delivery (lapsed lease or `max_lease`).
     pub buffer_evictions: u64,
-    /// Pull responses rejected (implausible ids, missing ackId, bad body).
+    /// Pull responses rejected (implausible ids, missing ackId, bad body,
+    /// body over its byte limit).
     pub invalid_responses: u64,
+    /// Nacks (`ack(.., Nack)`, also after shutdown) sent for an id whose
+    /// earlier lease extension had an unknown outcome (client timeout) and
+    /// may still apply after the nack: reported to the caller as failed,
+    /// never as cleanly applied.
+    pub fenced_nacks: u64,
+    /// Source releases (`max_lease` nacks, `manual` / `none` resets) given
+    /// up without confirmation: they kept failing (or an ambiguous
+    /// extension could still overtake them) until the lease the server may
+    /// hold ended, or the driver stopped first.
+    pub releases_unconfirmed: u64,
     /// Gauge: buffered + handed-out-unsettled messages, including those
     /// whose settle or release is not yet confirmed by the backend.
     pub outstanding_messages: u64,
@@ -443,6 +455,10 @@ pub struct ShutdownReport {
     pub nack_errors: u64,
     /// Failed settle requests while shutting down.
     pub settle_errors: u64,
+    /// Source releases (`max_lease` nacks, `manual` / `none` resets) given
+    /// up while shutting down, or still unconfirmed when the driver stopped
+    /// (they redeliver when the lease the server holds ends).
+    pub releases_unconfirmed: u64,
     /// Outstanding messages left to their current lease (not settled, not
     /// nacked; they redeliver when it ends).
     pub unsettled_released: u64,
@@ -530,6 +546,7 @@ impl Core {
         }
         self.stats.buffer_evictions += evicted.len() as u64;
         self.stats.lease_expirations += ex.handed_out as u64;
+        self.stats.releases_unconfirmed += ex.releases_given_up as u64;
         !ex.buffered_max_lease.is_empty()
     }
 }
@@ -658,6 +675,37 @@ fn dedup(ids: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// `(count, longest time left)` of the `ids` under an ambiguity fence at
+/// `now`, if any.
+pub(crate) fn fenced_wait(
+    leases: &LeaseTable,
+    ids: &[String],
+    now: Instant,
+) -> Option<(usize, Duration)> {
+    let mut n = 0;
+    let mut left = Duration::ZERO;
+    for id in ids {
+        if let Some(until) = leases.fenced_until(id, now) {
+            n += 1;
+            left = left.max(until.saturating_duration_since(now));
+        }
+    }
+    (n > 0).then_some((n, left))
+}
+
+/// The redacted error of a nack that was sent but cannot be reported as
+/// cleanly applied (no ids, counts and seconds only).
+pub(crate) fn fenced_error(source: &str, n: usize, left: Duration) -> String {
+    format!(
+        "subscription[{}] modifyAckDeadline sent for {} id(s), but an earlier lease extension \
+         of them timed out with an unknown outcome and may still apply after it; redelivery \
+         may be delayed by up to {} s",
+        source,
+        n,
+        left.as_secs().max(1)
+    )
+}
+
 fn empty_outcome() -> PollOutcome {
     PollOutcome {
         messages: Vec::new(),
@@ -673,12 +721,25 @@ impl<T: PullTransport> PersistentHandle<T> {
     }
 
     /// Unary settle straight on the transport (after the driver exited).
+    ///
+    /// A nack of an id still under an ambiguity fence (an earlier extension
+    /// of it timed out, possibly at shutdown) is sent anyway, but reported
+    /// as failed: the extension may still apply after it.
     async fn direct_settle(
         &self,
         ids: &[String],
         verb: Verb,
         wait: Duration,
     ) -> Result<(), String> {
+        let fenced = match verb {
+            Verb::Ack => None,
+            Verb::Modack(_) => {
+                let now = Instant::now();
+                let mut core = self.shared.core();
+                core.leases.prune_fences(now);
+                fenced_wait(&core.leases, ids, now)
+            }
+        };
         let t = self.transport.clone();
         let timeout = self.settle_timeout;
         let name = self.name();
@@ -697,7 +758,14 @@ impl<T: PullTransport> PersistentHandle<T> {
                 verb.name(),
                 wait.as_millis()
             ))
-        })
+        })?;
+        match fenced {
+            Some((n, left)) => {
+                self.shared.core().stats.fenced_nacks += n as u64;
+                Err(fenced_error(name, n, left))
+            }
+            None => Ok(()),
+        }
     }
 
     /// Settle through the driver (opportunistic batching), waiting up to
@@ -766,20 +834,18 @@ impl<T: PullTransport> SourceClient for PersistentHandle<T> {
                 }
                 let now = Instant::now();
                 wake |= core.expire_due(now);
+                // Strict FIFO: stop at the first buffered message that is not
+                // deliverable right now (its assumed lease ran out while an
+                // extension is in flight; it stays buffered until that
+                // resolves) instead of handing out later ones first.
                 let mut taken: Vec<Buffered> = Vec::new();
-                if !core.buffer.is_empty() {
-                    let mut rest = VecDeque::with_capacity(core.buffer.len());
-                    for b in core.buffer.drain(..) {
-                        // A message whose assumed lease ran out while an
-                        // extension is in flight stays buffered until the
-                        // extension resolves.
-                        if taken.len() < batch && core.leases.deliverable(&b.ack_id, now) {
-                            taken.push(b);
-                        } else {
-                            rest.push_back(b);
+                while taken.len() < batch {
+                    match core.buffer.front() {
+                        Some(b) if core.leases.deliverable(&b.ack_id, now) => {
+                            taken.extend(core.buffer.pop_front());
                         }
+                        _ => break,
                     }
-                    core.buffer = rest;
                 }
                 if !taken.is_empty() {
                     let ids: Vec<String> = taken.iter().map(|b| b.ack_id.clone()).collect();

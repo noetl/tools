@@ -53,6 +53,11 @@ struct Fake {
     /// Per-request delays for `modifyAckDeadline`, consumed in order
     /// (then none): delays / reorders lease requests against settles.
     modack_delays: Mutex<VecDeque<Duration>>,
+    /// Per-request results for `modifyAckDeadline`, consumed in order
+    /// (then the defaults above).
+    modack_results: Mutex<VecDeque<Result<(), TransportError>>>,
+    /// `free_bytes` of every pull, in order.
+    pull_free: Mutex<Vec<u64>>,
     chunk: AtomicUsize,
 }
 
@@ -72,6 +77,8 @@ impl Fake {
             modack_fail: AtomicBool::new(false),
             modack_fail_secs: Mutex::new(None),
             modack_delays: Mutex::new(VecDeque::new()),
+            modack_results: Mutex::new(VecDeque::new()),
+            pull_free: Mutex::new(Vec::new()),
             chunk: AtomicUsize::new(1000),
         })
     }
@@ -150,12 +157,20 @@ impl PullTransport for FakeT {
         "fake"
     }
 
-    async fn pull(&self, max: u32, _timeout: Duration) -> Result<Vec<Received>, TransportError> {
+    async fn pull(
+        &self,
+        max: u32,
+        free_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<Vec<Received>, TransportError> {
         self.0.record(Call::Pull { max });
+        self.0.pull_free.lock().unwrap().push(free_bytes);
         let next = self.0.pulls.lock().unwrap().pop_front();
         match next {
             Some(s) => {
-                tokio::time::sleep(s.delay).await;
+                if !s.delay.is_zero() {
+                    tokio::time::sleep(s.delay).await;
+                }
                 s.result
             }
             None => {
@@ -168,7 +183,9 @@ impl PullTransport for FakeT {
     async fn acknowledge(&self, ids: &[String], _t: Duration) -> Result<(), TransportError> {
         self.0.record(Call::Ack(ids.to_vec()));
         let delay = *self.0.ack_delay.lock().unwrap();
-        tokio::time::sleep(delay).await;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         self.0
             .ack_results
             .lock()
@@ -189,6 +206,10 @@ impl PullTransport for FakeT {
             tokio::time::sleep(d).await;
         }
         self.0.record(Call::ModackDone(ids.to_vec(), secs));
+        let scripted = self.0.modack_results.lock().unwrap().pop_front();
+        if let Some(r) = scripted {
+            return r;
+        }
         let fail_secs = *self.0.modack_fail_secs.lock().unwrap();
         if self.0.modack_fail.load(Ordering::SeqCst) || fail_secs == Some(secs) {
             return Err(TransportError::transient(
@@ -737,7 +758,7 @@ async fn defer_keeps_lease_until_ack() {
 /// `manual` / `none` (noetl/tools#143 review): a message whose lease the
 /// handle set (receipt modAck) is reset to 10 s — the subscription minimum —
 /// right after the hand-out, then left alone: no further extension, no nack,
-/// no ack.  So it redelivers about 10 s after the poll, not after the
+/// no ack.  So it redelivers about 10 s after the reset, not after the
 /// 60 s receipt lease.
 #[tokio::test(start_paused = true)]
 async fn manual_and_none_reset_the_receipt_lease_then_release() {
@@ -1822,4 +1843,479 @@ async fn shutdown_with_duration_max_does_not_panic() {
     let r = src.shutdown(ShutdownMode::Drain, Duration::MAX).await;
     assert!(t.elapsed() <= s(1), "{:?}", t.elapsed());
     assert!(!r.timed_out);
+}
+
+// ---------------------------------------------------------------------------
+// Codex review round 2 regressions (noetl/tools#143)
+// ---------------------------------------------------------------------------
+
+/// A handle plus its shared state (for map-level assertions), driven by a
+/// real driver task, as [`spawn`] builds it.
+fn start_shared(
+    fake: &Arc<Fake>,
+    cfg: PersistentConfig,
+) -> (Arc<PersistentHandle<FakeT>>, Arc<Shared>) {
+    let (cfg, _) = cfg.validated();
+    let shared = Arc::new(Shared::new(cfg.lease_params()));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let t = Arc::new(FakeT(fake.clone()));
+    let settle_timeout = cfg.settle_timeout;
+    tokio::spawn(Driver::new(t.clone(), shared.clone(), cfg, rx).run());
+    let h = Arc::new(PersistentHandle {
+        transport: t,
+        shared: shared.clone(),
+        cmd: tx,
+        settle_timeout,
+    });
+    (h, shared)
+}
+
+/// A client-side timeout: the request may still apply (`ambiguous`).
+fn ambiguous_timeout() -> TransportError {
+    TransportError::timeout("subscription[fake] modifyAckDeadline timed out after 10000 ms")
+}
+
+fn unavailable() -> TransportError {
+    TransportError::transient(
+        "subscription[fake] modifyAckDeadline HTTP 503 Service Unavailable: UNAVAILABLE",
+    )
+}
+
+const SECRET_ID: &str = "ack-SECRET-1";
+
+/// P1-1: the receipt modAck times out client-side (it may still be applied
+/// server-side, after the nack).  A nack queued behind it is still sent,
+/// but never reported as cleanly applied — neither through the driver nor
+/// through the direct fallback after shutdown — until the fence (the
+/// extension's requested deadline after the client deadline) has elapsed.
+/// A definitive failure (HTTP 503) leaves no fence.
+#[tokio::test(start_paused = true)]
+async fn ambiguous_extension_never_lets_a_nack_claim_clean_success() {
+    let fake = Fake::new();
+    fake.delay_modacks(&[3_000]);
+    fake.modack_results
+        .lock()
+        .unwrap()
+        .push_back(Err(ambiguous_timeout()));
+    fake.script(0, Ok(msgs(&[SECRET_ID])));
+    let (h, shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    let out = h.poll(&opts(1, 0, AckMode::Defer)).await.unwrap();
+    assert_eq!(out.ack_ids, ids(&[SECRET_ID]));
+    let nack = AckDisposition::Nack { delay_ms: None };
+    let e = h
+        .ack(&ids(&[SECRET_ID]), nack)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("may still apply"), "{e}");
+    assert!(!e.contains("SECRET"), "id leaked: {e}");
+    // The nack was sent (best effort) after the receipt resolved.
+    let ev = fake.modack_events(SECRET_ID);
+    assert_eq!(
+        ev,
+        vec![
+            (s(0), false, 60),
+            (s(3), true, 60),
+            (s(3), false, 0),
+            (s(3), true, 0)
+        ]
+    );
+    let st = h.stats();
+    assert_eq!(
+        (st.fenced_nacks, st.nacked, st.outstanding_messages),
+        (1, 0, 0)
+    );
+
+    // The fence survives shutdown: the direct fallback refuses to claim
+    // success too.
+    let r = h.shutdown(ShutdownMode::NackBuffered, s(5)).await;
+    assert!(!r.timed_out, "{r:?}");
+    let e = h
+        .ack(&ids(&[SECRET_ID]), nack)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("may still apply"), "{e}");
+    assert_eq!(
+        fake.modacks().last().unwrap().1,
+        ids(&[SECRET_ID]),
+        "still sent"
+    );
+    assert_eq!(h.stats().fenced_nacks, 2);
+    // Bounded: once settle_timeout (10 s) + 60 s + margin have passed since
+    // the extension was sent, the nack is clean and the fence is gone.
+    tokio::time::advance(s(80)).await;
+    h.ack(&ids(&[SECRET_ID]), nack).await.unwrap();
+    assert_eq!(shared.core().leases.fence_len(), 0);
+
+    // A definitive failure (HTTP status) cannot apply later: no fence.
+    let fake = Fake::new();
+    fake.delay_modacks(&[3_000]);
+    fake.modack_results
+        .lock()
+        .unwrap()
+        .push_back(Err(unavailable()));
+    fake.script(0, Ok(msgs(&["b"])));
+    let (h, shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    h.poll(&opts(1, 0, AckMode::Defer)).await.unwrap();
+    h.ack(&ids(&["b"]), nack).await.unwrap();
+    assert_eq!(shared.core().leases.fence_len(), 0);
+    assert_eq!((h.stats().fenced_nacks, h.stats().nacked), (0, 1));
+}
+
+/// P1-1 + P2-4: a shutdown that times out with a receipt modAck still in
+/// flight abandons it: the lease and in-flight maps are emptied, the id is
+/// fenced (its outcome is unknown), and a later direct nack is sent but
+/// reported as failed until the bounded fence ends.
+#[tokio::test(start_paused = true)]
+async fn timed_out_shutdown_cleans_maps_and_fences_abandoned_extensions() {
+    let fake = Fake::new(); // the pull idles 30 s
+    fake.delay_modacks(&[30_000]);
+    fake.script(0, Ok(msgs(&["a", "b"])));
+    let (h, shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    let out = h.poll(&opts(1, 0, AckMode::Defer)).await.unwrap();
+    assert_eq!(out.ack_ids, ids(&["a"]));
+    assert_eq!(shared.core().leases.inflight_len(), 2);
+    let r = h.shutdown(ShutdownMode::NackBuffered, s(2)).await;
+    assert!(r.timed_out, "{r:?}");
+    // b was buffered with its extension still in flight: not nacked.
+    assert_eq!((r.nacked_buffered, r.nack_errors), (0, 1), "{r:?}");
+    {
+        let core = shared.core();
+        assert!(core.leases.is_empty());
+        assert_eq!(core.leases.outstanding(), (0, 0));
+        assert_eq!(core.leases.inflight_len(), 0, "in-flight map cleaned up");
+        assert_eq!(core.leases.fence_len(), 2, "abandoned extensions fenced");
+        assert!(core.finished);
+    }
+    let nack = AckDisposition::Nack { delay_ms: None };
+    let e = h.ack(&ids(&["a"]), nack).await.unwrap_err().to_string();
+    assert!(e.contains("may still apply"), "{e}");
+    let (_, last_ids, last_secs) = fake.modacks().last().unwrap().clone();
+    assert_eq!((last_ids, last_secs), (ids(&["a"]), 0), "still sent");
+    tokio::time::advance(s(80)).await;
+    h.ack(&ids(&["a", "b"]), nack).await.unwrap();
+    assert_eq!(shared.core().leases.fence_len(), 0, "fences are bounded");
+}
+
+/// P2-1: two overlapping acks of one id — the first fails, the second
+/// succeeds — leave nothing tracked or extended.
+#[tokio::test(start_paused = true)]
+async fn overlapping_acks_first_fails_second_succeeds() {
+    let fake = Fake::new();
+    *fake.ack_delay.lock().unwrap() = s(2);
+    fake.ack_results.lock().unwrap().extend([
+        Err(TransportError::transient(
+            "subscription[fake] acknowledge HTTP 503 Service Unavailable: UNAVAILABLE",
+        )),
+        Ok(()),
+    ]);
+    fake.script(0, Ok(msgs(&["a"])));
+    let src = start(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    src.poll(&opts(1, 0, AckMode::Defer)).await.unwrap();
+    let first = {
+        let src = src.clone();
+        tokio::spawn(async move { src.ack(&ids(&["a"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await; // the first ack is in flight
+    let second = {
+        let src = src.clone();
+        tokio::spawn(async move { src.ack(&ids(&["a"]), AckDisposition::Ack).await })
+    };
+    assert!(first.await.unwrap().is_err());
+    assert_eq!(src.stats().outstanding_messages, 1, "second still pending");
+    assert_eq!(second.await.unwrap().unwrap().disposed, 1);
+    assert_eq!(fake.acks(), vec![ids(&["a"]), ids(&["a"])]);
+    let st = src.stats();
+    assert_eq!((st.acked, st.outstanding_messages), (1, 0));
+    let n = fake.modack_events("a").len();
+    settle_for(200_000).await;
+    assert_eq!(fake.modack_events("a").len(), n, "never extended again");
+    assert_eq!(src.stats().lease_expirations, 0);
+}
+
+/// P2-1: an ack and a nack of one id in the same batch — the ack fails,
+/// the nack succeeds — remove the lease (the failed ack does not restore
+/// it).
+#[tokio::test(start_paused = true)]
+async fn overlapping_ack_and_nack_mixed_outcomes() {
+    let fake = Fake::new();
+    *fake.ack_delay.lock().unwrap() = s(1);
+    fake.ack_results.lock().unwrap().extend([
+        Ok(()), // the blocker
+        Err(TransportError::transient(
+            "subscription[fake] acknowledge HTTP 503 Service Unavailable: UNAVAILABLE",
+        )),
+    ]);
+    fake.script(0, Ok(msgs(&["a"])));
+    let src = start(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    src.poll(&opts(1, 0, AckMode::Defer)).await.unwrap();
+    let blocker = {
+        let src = src.clone();
+        tokio::spawn(async move { src.ack(&ids(&["other"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    let acker = {
+        let src = src.clone();
+        tokio::spawn(async move { src.ack(&ids(&["a"]), AckDisposition::Ack).await })
+    };
+    let nacker = {
+        let src = src.clone();
+        tokio::spawn(async move {
+            src.ack(&ids(&["a"]), AckDisposition::Nack { delay_ms: None })
+                .await
+        })
+    };
+    blocker.await.unwrap().unwrap();
+    assert!(acker.await.unwrap().is_err());
+    assert_eq!(nacker.await.unwrap().unwrap().disposed, 1);
+    let st = src.stats();
+    assert_eq!(
+        (st.acked, st.nacked, st.outstanding_messages),
+        (1, 1, 0),
+        "{st:?}"
+    );
+    let n = fake.modack_events("a").len();
+    settle_for(200_000).await;
+    assert_eq!(fake.modack_events("a").len(), n, "never extended again");
+}
+
+/// P2-2: a failed `manual` reset stays outstanding and is retried with a
+/// bounded backoff until it succeeds (conclusively: a success that an
+/// earlier ambiguous reset could still overtake is re-sent after its
+/// fence).
+#[tokio::test(start_paused = true)]
+async fn failed_manual_reset_is_retried_until_it_succeeds() {
+    let fake = Fake::new();
+    fake.modack_results.lock().unwrap().extend([
+        Ok(()),                   // receipt
+        Err(unavailable()),       // reset #1
+        Err(ambiguous_timeout()), // reset #2 (unknown outcome)
+        Ok(()),                   // reset #3: inconclusive, #2 may still apply
+        Ok(()),                   // reset #4, after #2's fence
+    ]);
+    fake.script(0, Ok(msgs(&["a"])));
+    let src = start(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    src.poll(&opts(1, 0, AckMode::Manual)).await.unwrap();
+    settle_for(100).await;
+    assert_eq!(
+        src.stats().outstanding_messages,
+        1,
+        "kept while unconfirmed"
+    );
+    settle_for(10_000).await;
+    assert_eq!(
+        src.stats().outstanding_messages,
+        1,
+        "reset #3 is fenced by the ambiguous #2"
+    );
+    settle_for(20_000).await;
+    let resets: Vec<Duration> = fake
+        .modack_events("a")
+        .into_iter()
+        .filter(|(_, done, secs)| !*done && *secs == lease::RELEASE_RESET_SECS)
+        .map(|(t, _, _)| t)
+        .collect();
+    // Handed out at 1 ms; retried after 1 s, then 2 s; then re-sent once
+    // #2's fence (sent + settle_timeout 10 s + 10 s + 5 s margin) ended,
+    // before the 60 s receipt lease did.
+    assert_eq!(resets, vec![ms(1), ms(1_001), ms(3_001), ms(26_001)]);
+    let st = src.stats();
+    assert_eq!(
+        (
+            st.outstanding_messages,
+            st.settle_errors,
+            st.releases_unconfirmed
+        ),
+        (0, 2, 0)
+    );
+}
+
+/// P2-2: a reset that keeps failing is retried (bounded) until the lease
+/// the handle set has ended, then given up and counted; a shutdown reports
+/// a reset still unconfirmed when it stops.
+#[tokio::test(start_paused = true)]
+async fn failing_manual_reset_is_given_up_at_lease_end_and_reported() {
+    let fake = Fake::new();
+    *fake.modack_fail_secs.lock().unwrap() = Some(lease::RELEASE_RESET_SECS);
+    fake.script(0, Ok(msgs(&["a"])));
+    let src = start(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    src.poll(&opts(1, 0, AckMode::Manual)).await.unwrap();
+    settle_for(59_000).await;
+    assert_eq!(src.stats().outstanding_messages, 1, "receipt lease: 60 s");
+    settle_for(2_000).await;
+    let st = src.stats();
+    assert_eq!(
+        (st.outstanding_messages, st.releases_unconfirmed),
+        (0, 1),
+        "{st:?}"
+    );
+    let resets = fake
+        .modacks()
+        .into_iter()
+        .filter(|(_, _, secs)| *secs == lease::RELEASE_RESET_SECS)
+        .count();
+    // 0, 1, 3, 7, 15, 31 s: the backoff doubles (capped at 30 s).
+    assert_eq!(resets, 6);
+    settle_for(100_000).await;
+    assert_eq!(fake.modacks().len(), 7, "nothing after giving up");
+
+    // Shutdown exposes a reset still unconfirmed at its deadline.
+    let fake = Fake::with_idle(s(1));
+    *fake.modack_fail_secs.lock().unwrap() = Some(lease::RELEASE_RESET_SECS);
+    fake.script(0, Ok(msgs(&["b"])));
+    let src = start(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    src.poll(&opts(1, 0, AckMode::None)).await.unwrap();
+    let r = src.shutdown(ShutdownMode::NackBuffered, s(5)).await;
+    assert!(r.timed_out, "{r:?}");
+    assert_eq!((r.releases_unconfirmed, r.unsettled_released), (1, 1));
+    assert_eq!(src.stats().releases_unconfirmed, 1);
+}
+
+/// P2-3: a sustained burst of commands (wake-ups) never starves the pull,
+/// lease completions or settles.
+#[tokio::test(start_paused = true)]
+async fn sustained_command_burst_does_not_starve_network_futures() {
+    let fake = Fake::new();
+    fake.script(0, Ok(msgs(&["a", "b"])));
+    fake.script(0, Ok(msgs(&["c"])));
+    let src = start(&fake, PersistentConfig::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let producer = {
+        let (src, stop) = (src.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut sent = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                // More per round than the driver's coop budget lets it
+                // receive, so the channel never drains.
+                for _ in 0..512 {
+                    src.resume().await;
+                }
+                sent += 512;
+                tokio::task::yield_now().await;
+            }
+            sent
+        })
+    };
+    let progressed = async {
+        loop {
+            let st = src.stats();
+            if st.received == 3 && st.lease_extensions == 3 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let mut rounds = 0;
+    tokio::pin!(progressed);
+    let ok = loop {
+        tokio::select! {
+            biased;
+            () = &mut progressed => break true,
+            () = tokio::task::yield_now() => {
+                rounds += 1;
+                if rounds > 20_000 { break false; }
+            }
+        }
+    };
+    assert!(ok, "pulls / receipt modAcks starved: {:?}", src.stats());
+    // A settle completes during the burst too.
+    let out = src.poll(&opts(10, 0, AckMode::Defer)).await.unwrap();
+    assert_eq!(out.count(), 3);
+    let acker = {
+        let src = src.clone();
+        tokio::spawn(async move { src.ack(&ids(&["a", "b", "c"]), AckDisposition::Ack).await })
+    };
+    let mut rounds = 0;
+    while !acker.is_finished() {
+        tokio::task::yield_now().await;
+        rounds += 1;
+        assert!(rounds < 20_000, "settle starved");
+    }
+    assert_eq!(acker.await.unwrap().unwrap().disposed, 3);
+    stop.store(true, Ordering::SeqCst);
+    let sent = producer.await.unwrap();
+    assert!(sent >= 1024, "the burst was sustained: {sent}");
+    assert_eq!(src.stats().acked, 3);
+}
+
+/// P2-6: `poll` is strictly FIFO.  The first message's receipt modAck is
+/// delayed past its assumed 10 s lease, so it is temporarily undeliverable;
+/// a later message (from a second pull) is not handed out before it.
+#[tokio::test(start_paused = true)]
+async fn poll_does_not_skip_a_temporarily_undeliverable_front_message() {
+    let mut cfg = PersistentConfig::default();
+    cfg.settle_timeout = s(30); // the delayed extension is not cut at 10 s
+    let fake = Fake::new();
+    fake.delay_modacks(&[15_000, 0]);
+    fake.script(0, Ok(msgs(&["a"])));
+    fake.script(0, Ok(msgs(&["b"])));
+    let src = start(&fake, cfg.clone());
+    settle_for(11_000).await;
+    assert_eq!(fake.pulls_at().len(), 3, "two pulls delivered a, then b");
+    assert_eq!(src.stats().buffered_messages, 2);
+    let out = src.poll(&opts(10, 0, AckMode::Defer)).await.unwrap();
+    assert_eq!(out.count(), 0, "b must not overtake a: {:?}", out.ack_ids);
+    // Once a's extension lands, both come out in order.
+    let t = Instant::now();
+    let out = src.poll(&opts(10, 5_000, AckMode::Defer)).await.unwrap();
+    assert_eq!(out.ack_ids, ids(&["a", "b"]));
+    assert_eq!(t.elapsed(), s(4));
+
+    // If the delayed extension fails instead (cut by a 12 s
+    // settle_timeout), a lapses and is evicted, and a poll waiting behind
+    // it proceeds with b at once.
+    cfg.settle_timeout = s(12);
+    let fake = Fake::new();
+    fake.delay_modacks(&[15_000, 0]);
+    fake.script(0, Ok(msgs(&["a"])));
+    fake.script(0, Ok(msgs(&["b"])));
+    let src = start(&fake, cfg.clone());
+    settle_for(11_000).await;
+    let t = Instant::now();
+    let out = src.poll(&opts(10, 5_000, AckMode::Defer)).await.unwrap();
+    assert_eq!(out.ack_ids, ids(&["b"]));
+    assert_eq!(t.elapsed(), s(1));
+    assert_eq!(src.stats().buffer_evictions, 1);
+}
+
+/// P2-5: the driver passes the free flow-control byte allowance to the
+/// transport, and after a pull body over its byte limit asks for fewer
+/// messages (then doubles back after successful pulls).
+#[tokio::test(start_paused = true)]
+async fn pull_gets_free_bytes_and_shrinks_after_oversized_body() {
+    let fake = Fake::with_idle(s(1));
+    let mut cfg = PersistentConfig::default();
+    cfg.max_outstanding_bytes = MIB;
+    cfg.max_messages_per_pull = 8;
+    let mut too_large = TransportError::invalid(
+        "subscription[pubsub] pull response body over 1 bytes; nothing was buffered",
+    );
+    too_large.body_too_large = true;
+    fake.script(0, Err(too_large));
+    fake.script(0, Ok(vec![rx_sized("a", "m-a", 300_000)]));
+    let src = start(&fake, cfg);
+    settle_for(5_000).await;
+    let maxes: Vec<u32> = fake
+        .calls()
+        .into_iter()
+        .filter_map(|(_, c)| match c {
+            Call::Pull { max } => Some(max),
+            _ => None,
+        })
+        .take(4)
+        .collect();
+    assert_eq!(maxes, vec![8, 4, 8, 8], "halved, then doubled back");
+    let free = fake.pull_free.lock().unwrap().clone();
+    assert_eq!(&free[..3], &[MIB, MIB, MIB - 300_000]);
+    let st = src.stats();
+    assert_eq!((st.invalid_responses, st.transient_errors), (1, 1));
 }

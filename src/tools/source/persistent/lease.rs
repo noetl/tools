@@ -13,6 +13,17 @@
 //! `modifyAckDeadline` (a user nack or a source release) is only sent for an
 //! id with no request in flight, so a positive extension can never land
 //! after — and undo — a nack.
+//!
+//! **Ambiguity fences.**  A positive `modifyAckDeadline` whose outcome is
+//! unknown (client timeout or a transport failure after sending, or a
+//! request abandoned at shutdown) may still be applied server-side after a
+//! later nack.  Its id is then *fenced* until the deadline it requested has
+//! conservatively elapsed (`sent_at + request_timeout + secs +`
+//! [`FENCE_MARGIN`]).  A terminal `modifyAckDeadline` for a fenced id is
+//! still sent, but never reported as cleanly applied: a user nack is
+//! reported as failed and a source release is kept (and re-sent once the
+//! fence ends).  Fences survive shutdown (the direct-settle fallback checks
+//! them) and are pruned once they end, so they are bounded in time.
 
 #![cfg_attr(not(feature = "pubsub"), allow(dead_code))]
 
@@ -32,6 +43,12 @@ pub(crate) const MAX_ACK_DEADLINE_SECS: u32 = 600;
 pub(crate) const RELEASE_RESET_SECS: u32 = 10;
 /// An extension is only worth sending when it adds at least this much.
 const MIN_EXTENSION_GAIN: Duration = Duration::from_secs(1);
+/// Slack added to an ambiguity fence (clock skew, network delivery).
+pub(crate) const FENCE_MARGIN: Duration = Duration::from_secs(5);
+/// First retry delay of a failed source release; doubles per attempt.
+const RELEASE_RETRY_INITIAL: Duration = Duration::from_secs(1);
+/// Largest retry delay of a failed source release.
+pub(crate) const RELEASE_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Lease policy (from `PersistentConfig`, already validated).
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +60,9 @@ pub(crate) struct LeaseParams {
     /// Total lease per message, counted from receipt.  No request ever sets
     /// a deadline past it.
     pub max_lease: Duration,
+    /// Client deadline of one lease request (`settle_timeout`): bounds how
+    /// late an ambiguous request may still be applied.
+    pub request_timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,16 +71,24 @@ pub(crate) enum LeaseState {
     Buffered,
     /// Returned by a `defer` / `on_success` / `auto` poll, not yet settled.
     HandedOut,
-    /// A user settle (`ack` / `nack`) is queued or in flight.  Still counted
-    /// as outstanding and no longer extended.  On success the lease is
-    /// removed; on failure an ack restores lease management (`HandedOut`,
-    /// when `restore`) and a nack drops it (it redelivers when the current
-    /// lease ends).
-    Settling { restore: bool },
+    /// `pending` user settles (`ack` / `nack`) are queued or in flight.
+    /// Still counted as outstanding and no longer extended.  The first
+    /// success removes the lease, whatever the others do.  Only once every
+    /// pending settle failed is the outcome applied: when `restore` (it was
+    /// managed before) and at least one failed settle was an ack
+    /// (`ack_failed`), lease management resumes (`HandedOut`); otherwise
+    /// the lease is dropped (it redelivers when the current lease ends).
+    Settling {
+        restore: bool,
+        pending: u32,
+        ack_failed: bool,
+    },
     /// A source-initiated `modifyAckDeadline(secs)` (a `max_lease` nack of a
     /// buffered message, or the reset of a `manual` / `none` hand-out) is
-    /// pending (`sent == false`, waiting for in-flight requests on the id) or
-    /// in flight.  Counted as outstanding until it completes.
+    /// pending (`sent == false`: waiting for in-flight requests on the id or
+    /// for its retry time) or in flight.  Counted as outstanding until it is
+    /// confirmed, or — after a failure — until the lease the server may
+    /// still hold is known to have ended.
     Releasing { secs: u32, sent: bool },
 }
 
@@ -79,8 +107,12 @@ pub(crate) struct Lease {
     /// (receipt or periodic), so the server deadline may exceed the
     /// subscription's own.
     pub extended: bool,
-    /// After a failed extension, do not retry before this.
+    /// After a failed extension or release, do not retry before this.
     pub not_before: Option<Instant>,
+    /// Release attempts that did not cleanly complete (failed, ambiguous or
+    /// fenced).  A release with attempts is given up once its known lease
+    /// has ended.
+    pub release_attempts: u32,
 }
 
 impl Lease {
@@ -116,6 +148,22 @@ fn capped_secs(p: &LeaseParams, max_at: Instant, now: Instant) -> u32 {
     want.as_secs().min(u64::from(MAX_ACK_DEADLINE_SECS)) as u32
 }
 
+/// Delay before retry `attempt` (1-based) of a failed release.
+fn release_backoff(attempt: u32) -> Duration {
+    let factor = 1u32 << attempt.saturating_sub(1).min(16);
+    RELEASE_RETRY_INITIAL
+        .saturating_mul(factor)
+        .min(RELEASE_RETRY_MAX)
+}
+
+/// Lease requests in flight for one ack id.
+#[derive(Debug, Clone, Copy)]
+struct Inflight {
+    n: u32,
+    /// Largest positive seconds among them (`0`: only nacks).
+    max_secs: u32,
+}
+
 /// What [`LeaseTable::expire`] changed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Expired {
@@ -129,6 +177,9 @@ pub(crate) struct Expired {
     /// Handed-out messages dropped from lease management (lapsed or
     /// `max_lease`); a later ack is still forwarded.
     pub handed_out: usize,
+    /// Source releases given up: they failed (or were fenced) and the
+    /// lease the server may still hold has ended.
+    pub releases_given_up: usize,
 }
 
 /// All leases, keyed by ack id, with running outstanding totals.
@@ -139,7 +190,12 @@ pub(crate) struct LeaseTable {
     bytes: u64,
     /// Lease requests (`modifyAckDeadline`) in flight per ack id, whether or
     /// not the id is still tracked in `leases`.
-    inflight: HashMap<String, u32>,
+    inflight: HashMap<String, Inflight>,
+    /// Ambiguity fences: until when an earlier positive request for the id
+    /// with an unknown outcome may still apply (tracked or not).
+    fences: HashMap<String, Instant>,
+    /// Earliest fence end (prune hint).
+    fence_next: Option<Instant>,
 }
 
 impl LeaseTable {
@@ -149,12 +205,24 @@ impl LeaseTable {
             leases: HashMap::new(),
             bytes: 0,
             inflight: HashMap::new(),
+            fences: HashMap::new(),
+            fence_next: None,
         }
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.leases.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn inflight_len(&self) -> usize {
+        self.inflight.len()
+    }
+
+    #[cfg(test)]
+    pub fn fence_len(&self) -> usize {
+        self.fences.len()
     }
 
     #[cfg(test)]
@@ -206,6 +274,7 @@ impl LeaseTable {
                 state: LeaseState::Buffered,
                 extended: false,
                 not_before: None,
+                release_attempts: 0,
             },
         );
         true
@@ -219,19 +288,24 @@ impl LeaseTable {
 
     // -- per-id request ordering --------------------------------------------
 
-    /// A lease request for `ids` was started.
-    pub fn begin_op(&mut self, ids: &[String]) {
+    /// A lease request `modifyAckDeadline(secs)` for `ids` was started.
+    pub fn begin_op(&mut self, ids: &[String], secs: u32) {
         for id in ids {
-            *self.inflight.entry(id.clone()).or_insert(0) += 1;
+            let e = self
+                .inflight
+                .entry(id.clone())
+                .or_insert(Inflight { n: 0, max_secs: 0 });
+            e.n += 1;
+            e.max_secs = e.max_secs.max(secs);
         }
     }
 
     /// A lease request for `ids` finished (success, failure or timeout).
     pub fn end_op(&mut self, ids: &[String]) {
         for id in ids {
-            if let Some(n) = self.inflight.get_mut(id) {
-                *n -= 1;
-                if *n == 0 {
+            if let Some(e) = self.inflight.get_mut(id) {
+                e.n -= 1;
+                if e.n == 0 {
                     self.inflight.remove(id);
                 }
             }
@@ -243,9 +317,56 @@ impl LeaseTable {
         self.inflight.contains_key(id)
     }
 
-    /// Forget every in-flight request (their futures were dropped).
-    pub fn clear_ops(&mut self) {
-        self.inflight.clear();
+    /// Every in-flight request was abandoned at `now` (its future dropped,
+    /// outcome unknown): each id with a positive one in flight is fenced as
+    /// if that request had just been sent.  Afterwards nothing is in flight.
+    pub fn abandon_ops(&mut self, now: Instant) {
+        let ops: Vec<(String, u32)> = self
+            .inflight
+            .drain()
+            .map(|(id, e)| (id, e.max_secs))
+            .collect();
+        for (id, secs) in ops {
+            self.fence_ambiguous(std::slice::from_ref(&id), now, secs);
+        }
+    }
+
+    // -- ambiguity fences -----------------------------------------------------
+
+    /// A `modifyAckDeadline(secs)` for `ids`, sent at `sent_at`, ended with
+    /// an unknown outcome.  A positive one may still be applied up to the
+    /// client deadline and then hold the message for `secs`: fence the ids
+    /// until that has conservatively elapsed.  A nack (`secs == 0`) needs
+    /// no fence.
+    pub fn fence_ambiguous(&mut self, ids: &[String], sent_at: Instant, secs: u32) {
+        if secs == 0 {
+            return;
+        }
+        let until = sent_at
+            + self.params.request_timeout
+            + Duration::from_secs(u64::from(secs))
+            + FENCE_MARGIN;
+        for id in ids {
+            let e = self.fences.entry(id.clone()).or_insert(until);
+            if *e < until {
+                *e = until;
+            }
+        }
+        self.fence_next = Some(self.fence_next.map_or(until, |n| n.min(until)));
+    }
+
+    /// Until when `id` is fenced, if it still is at `now`.
+    pub fn fenced_until(&self, id: &str, now: Instant) -> Option<Instant> {
+        self.fences.get(id).copied().filter(|u| *u > now)
+    }
+
+    /// Drop the fences that ended by `now` (cheap unless one did).
+    pub fn prune_fences(&mut self, now: Instant) {
+        if self.fence_next.is_none_or(|n| now < n) {
+            return;
+        }
+        self.fences.retain(|_, u| *u > now);
+        self.fence_next = self.fences.values().min().copied();
     }
 
     // -- hand-out -------------------------------------------------------------
@@ -303,35 +424,49 @@ impl LeaseTable {
 
     // -- user settles -----------------------------------------------------------
 
-    /// A user settle for `ids` was queued.  Tracked ids move to `Settling`
-    /// (still outstanding, no longer extended; a pending source release is
-    /// superseded).  Returns `(ids that were buffered, unknown count)`; ids
-    /// already settling count as known.
+    /// A user settle for `ids` was queued (one per id and caller; each is
+    /// later resolved by exactly one [`Self::settle_ok`] or
+    /// [`Self::settle_failed`]).  Tracked ids move to `Settling` (still
+    /// outstanding, no longer extended; a pending source release is
+    /// superseded), or count one more pending settle.  Returns `(ids that
+    /// were buffered, unknown count)`; ids already settling count as known.
     pub fn begin_settle(&mut self, ids: &[String]) -> (Vec<String>, usize) {
         let mut buffered = Vec::new();
         let mut unknown = 0;
+        let settling = |restore| LeaseState::Settling {
+            restore,
+            pending: 1,
+            ack_failed: false,
+        };
         for id in ids {
             match self.leases.get_mut(id) {
                 None => unknown += 1,
                 Some(l) => match l.state {
                     LeaseState::Buffered => {
                         buffered.push(id.clone());
-                        l.state = LeaseState::Settling { restore: true };
+                        l.state = settling(true);
                     }
-                    LeaseState::HandedOut => {
-                        l.state = LeaseState::Settling { restore: true };
+                    LeaseState::HandedOut => l.state = settling(true),
+                    LeaseState::Releasing { .. } => l.state = settling(false),
+                    LeaseState::Settling {
+                        restore,
+                        pending,
+                        ack_failed,
+                    } => {
+                        l.state = LeaseState::Settling {
+                            restore,
+                            pending: pending.saturating_add(1),
+                            ack_failed,
+                        };
                     }
-                    LeaseState::Releasing { .. } => {
-                        l.state = LeaseState::Settling { restore: false };
-                    }
-                    LeaseState::Settling { .. } => {}
                 },
             }
         }
         (buffered, unknown)
     }
 
-    /// The backend confirmed a settle of `id`: stop tracking it.
+    /// The backend confirmed a settle of `id`: stop tracking it, whatever
+    /// other settles of it still pending (or already failed) do.
     pub fn settle_ok(&mut self, id: &str) {
         if matches!(
             self.leases.get(id).map(|l| l.state),
@@ -341,34 +476,49 @@ impl LeaseTable {
         }
     }
 
-    /// A settle of `id` failed.  A failed ack (`restore_on_failure`) puts a
-    /// previously managed id back under lease management (`HandedOut`, so
-    /// it keeps being extended and can be acked again); a failed nack, or an
-    /// id that was being released, is dropped.
-    pub fn settle_failed(&mut self, id: &str, restore_on_failure: bool) {
+    /// A settle of `id` failed (`was_ack`: it was an ack / term).  Nothing
+    /// changes while other settles of the id are pending.  Once all failed,
+    /// a previously managed id with a failed ack goes back under lease
+    /// management (`HandedOut`, so it keeps being extended and can be acked
+    /// again); otherwise (only nacks failed, or it was being released) it
+    /// is dropped.
+    pub fn settle_failed(&mut self, id: &str, was_ack: bool) {
         let Some(l) = self.leases.get_mut(id) else {
             return;
         };
-        match l.state {
-            LeaseState::Settling { restore: true } if restore_on_failure => {
-                l.state = LeaseState::HandedOut;
-            }
-            LeaseState::Settling { .. } => {
-                self.remove(id);
-            }
-            _ => {}
+        let LeaseState::Settling {
+            restore,
+            pending,
+            ack_failed,
+        } = l.state
+        else {
+            return;
+        };
+        let ack_failed = ack_failed || was_ack;
+        let pending = pending.saturating_sub(1);
+        if pending > 0 {
+            l.state = LeaseState::Settling {
+                restore,
+                pending,
+                ack_failed,
+            };
+        } else if restore && ack_failed {
+            l.state = LeaseState::HandedOut;
+        } else {
+            self.remove(id);
         }
     }
 
     // -- source releases --------------------------------------------------------
 
-    /// Source releases ready to send now (no request in flight for the id),
-    /// grouped by seconds.  They are marked sent and their requests begun.
-    pub fn take_releases(&mut self) -> Vec<(u32, Vec<String>)> {
+    /// Source releases ready to send at `now` (no request in flight for
+    /// the id, retry time reached), grouped by seconds.  They are marked
+    /// sent and their requests begun.
+    pub fn take_releases(&mut self, now: Instant) -> Vec<(u32, Vec<String>)> {
         let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
         for (id, l) in self.leases.iter_mut() {
             if let LeaseState::Releasing { secs, sent: false } = l.state {
-                if !self.inflight.contains_key(id) {
+                if !self.inflight.contains_key(id) && l.not_before.is_none_or(|nb| nb <= now) {
                     l.state = LeaseState::Releasing { secs, sent: true };
                     groups.entry(secs).or_default().push(id.clone());
                 }
@@ -381,23 +531,75 @@ impl LeaseTable {
                 (s, ids)
             })
             .collect();
-        for (_, ids) in &out {
-            self.begin_op(ids);
+        for (secs, ids) in &out {
+            self.begin_op(ids, *secs);
         }
         out
     }
 
-    /// A source release of `ids` completed (either way): stop tracking the
-    /// ids that are still releasing (a user settle may have superseded it).
-    pub fn release_done(&mut self, ids: &[String]) {
+    /// A source release of `ids` completed at `now` (`ok`: confirmed).  Ids
+    /// still releasing (a user settle may have superseded it) stop being
+    /// tracked when it was confirmed and no ambiguity fence covers them.
+    /// Otherwise the release stays pending — still outstanding — and is
+    /// re-sent: after a bounded backoff when it failed, or once the fence
+    /// ends when a fence made the success inconclusive.  It is given up
+    /// ([`Self::expire`]) once the lease the server may still hold ended.
+    pub fn release_done(&mut self, ids: &[String], ok: bool, now: Instant) {
         for id in ids {
-            if matches!(
-                self.leases.get(id).map(|l| l.state),
-                Some(LeaseState::Releasing { .. })
-            ) {
+            let fence = self.fenced_until(id, now);
+            let Some(l) = self.leases.get_mut(id) else {
+                continue;
+            };
+            let LeaseState::Releasing { secs, .. } = l.state else {
+                continue;
+            };
+            if ok && fence.is_none() {
                 self.remove(id);
+                continue;
             }
+            l.release_attempts = l.release_attempts.saturating_add(1);
+            l.state = LeaseState::Releasing { secs, sent: false };
+            l.not_before = Some(match fence {
+                Some(until) if ok => until,
+                _ => now + release_backoff(l.release_attempts),
+            });
         }
+    }
+
+    /// When the lease the server may hold for a releasing `id` ends: its
+    /// last confirmed deadline or the end of its ambiguity fence.
+    fn known_end(&self, id: &str, l: &Lease) -> Instant {
+        match self.fences.get(id) {
+            Some(f) if *f > l.expires_at => *f,
+            _ => l.expires_at,
+        }
+    }
+
+    /// Releases not yet confirmed (pending or in flight).
+    pub fn releasing_count(&self) -> usize {
+        self.leases
+            .values()
+            .filter(|l| matches!(l.state, LeaseState::Releasing { .. }))
+            .count()
+    }
+
+    /// The next instant a pending release (not blocked by an in-flight
+    /// request) becomes ready to re-send or is given up.
+    pub fn next_release_deadline(&self) -> Option<Instant> {
+        self.leases
+            .iter()
+            .filter(|(id, l)| {
+                matches!(l.state, LeaseState::Releasing { sent: false, .. })
+                    && !self.inflight.contains_key(*id)
+            })
+            .filter_map(|(id, l)| {
+                let end = (l.release_attempts > 0).then(|| self.known_end(id, l));
+                match (l.not_before, end) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            })
+            .min()
     }
 
     // -- extensions ---------------------------------------------------------------
@@ -412,14 +614,14 @@ impl LeaseTable {
             .min(u64::from(MAX_ACK_DEADLINE_SECS)) as u32
     }
 
-    /// Mark ids as having an extension in flight (receipt modAck).
-    pub fn begin_extension(&mut self, ids: &[String]) {
+    /// Mark ids as having an extension to `secs` in flight (receipt modAck).
+    pub fn begin_extension(&mut self, ids: &[String], secs: u32) {
         for id in ids {
             if let Some(l) = self.leases.get_mut(id) {
                 l.extended = true;
             }
         }
-        self.begin_op(ids);
+        self.begin_op(ids, secs);
     }
 
     /// Leases due for an extension at `now`, grouped by the seconds to send
@@ -453,8 +655,8 @@ impl LeaseTable {
                 (s, ids)
             })
             .collect();
-        for (_, ids) in &out {
-            self.begin_op(ids);
+        for (secs, ids) in &out {
+            self.begin_op(ids, *secs);
         }
         out
     }
@@ -485,13 +687,24 @@ impl LeaseTable {
     /// Expire managed leases at `now`: a lease at `max_lease`, or lapsed
     /// (`now >= expires_at` with no request in flight).  Handed-out ones
     /// are dropped; buffered lapsed ones are dropped; buffered ones at
-    /// `max_lease` move to `Releasing { secs: 0 }`.  Settling / releasing
-    /// leases are left to their request.
+    /// `max_lease` move to `Releasing { secs: 0 }`.  Settling leases are
+    /// left to their request; a release that did not cleanly complete is
+    /// given up once the lease the server may hold has ended.
     pub fn expire(&mut self, now: Instant) -> Expired {
         let p = self.params;
         let mut out = Expired::default();
         let mut gone: Vec<(String, LeaseState, bool)> = Vec::new();
+        let mut given_up: Vec<String> = Vec::new();
         for (id, l) in &self.leases {
+            if let LeaseState::Releasing { sent: false, .. } = l.state {
+                if l.release_attempts > 0
+                    && !self.inflight.contains_key(id)
+                    && now >= self.known_end(id, l)
+                {
+                    given_up.push(id.clone());
+                }
+                continue;
+            }
             if !l.managed() {
                 continue;
             }
@@ -522,6 +735,10 @@ impl LeaseTable {
                 }
             }
         }
+        for id in given_up {
+            self.remove(&id);
+            out.releases_given_up += 1;
+        }
         out.buffered_lapsed.sort();
         out.buffered_max_lease.sort();
         out
@@ -532,7 +749,8 @@ impl LeaseTable {
     /// request's completion, not by time.
     pub fn next_deadline(&self) -> Option<Instant> {
         let p = self.params;
-        self.leases
+        let managed = self
+            .leases
             .iter()
             .filter(|(_, l)| l.managed())
             .map(|(id, l)| {
@@ -545,7 +763,11 @@ impl LeaseTable {
                     max.min(l.expires_at)
                 }
             })
-            .min()
+            .min();
+        match (managed, self.next_release_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Ids in a given state.
@@ -561,7 +783,8 @@ impl LeaseTable {
         v
     }
 
-    /// Drop every lease.  Returns how many there were.
+    /// Drop every lease (ambiguity fences are kept: they outlive the
+    /// driver).  Returns how many there were.
     pub fn clear(&mut self) -> usize {
         let n = self.leases.len();
         self.leases.clear();
@@ -579,6 +802,7 @@ mod tests {
             extension: Duration::from_secs(60),
             refresh_ratio: 0.5,
             max_lease: Duration::from_secs(600),
+            request_timeout: Duration::from_secs(10),
         }
     }
 
@@ -634,7 +858,7 @@ mod tests {
         p.max_lease = s(100);
         let mut t = LeaseTable::new(p);
         t.insert("a", 1, t0);
-        t.begin_extension(&ids(&["a"]));
+        t.begin_extension(&ids(&["a"]), 60);
         assert_eq!(t.receipt_secs(), 60);
         done(&mut t, &ids(&["a"]), t0, 60);
         // At 30 s, 70 s remain: extend by 60.
@@ -670,7 +894,7 @@ mod tests {
         assert_eq!(t.receipt_secs(), 10);
         t.insert("a", 1, t0);
         assert_eq!(t.get("a").unwrap().expires_at, t0 + s(10));
-        t.begin_extension(&ids(&["a"]));
+        t.begin_extension(&ids(&["a"]), 60);
         let secs = t.receipt_secs();
         done(&mut t, &ids(&["a"]), t0, secs);
         for at in [0, 5, 9] {
@@ -710,10 +934,10 @@ mod tests {
         // The buffered one stays outstanding until its nack completes.
         assert_eq!(t.outstanding(), (1, 1));
         assert!(!t.deliverable("buf", t0 + s(30)));
-        assert_eq!(t.take_releases(), vec![(0, ids(&["buf"]))]);
-        assert!(t.take_releases().is_empty(), "sent once");
+        assert_eq!(t.take_releases(t0), vec![(0, ids(&["buf"]))]);
+        assert!(t.take_releases(t0).is_empty(), "sent once");
         t.end_op(&ids(&["buf"]));
-        t.release_done(&ids(&["buf"]));
+        t.release_done(&ids(&["buf"]), true, t0);
         assert!(t.is_empty());
         assert_eq!(t.outstanding(), (0, 0));
     }
@@ -731,10 +955,10 @@ mod tests {
         assert_eq!(due, vec![(25, ids(&["a"]))]);
         let ex = t.expire(t0 + s(30));
         assert_eq!(ex.buffered_max_lease, ids(&["a"]));
-        assert!(t.take_releases().is_empty(), "extension still in flight");
+        assert!(t.take_releases(t0).is_empty(), "extension still in flight");
         t.apply_extension(&ids(&["a"]), t0 + s(5), 25);
         t.end_op(&ids(&["a"]));
-        assert_eq!(t.take_releases(), vec![(0, ids(&["a"]))]);
+        assert_eq!(t.take_releases(t0), vec![(0, ids(&["a"]))]);
         assert!(t.op_in_flight("a"));
     }
 
@@ -762,7 +986,7 @@ mod tests {
         assert_eq!(ex.buffered_lapsed, ids(&["buf"]));
         assert!(ex.buffered_max_lease.is_empty());
         assert_eq!(ex.handed_out, 1);
-        assert!(t.take_releases().is_empty());
+        assert!(t.take_releases(t0).is_empty());
     }
 
     /// Settling ids stay outstanding until confirmed; a failed ack restores
@@ -807,19 +1031,117 @@ mod tests {
         t.insert("x", 1, t0);
         t.insert("y", 1, t0);
         t.insert("z", 1, t0);
-        t.begin_extension(&ids(&["x", "z"]));
+        t.begin_extension(&ids(&["x", "z"]), 60);
         assert!(t.hand_off(&ids(&["x", "y", "z"])));
         assert_eq!(t.outstanding().0, 2, "y dropped at once");
         let (_, unknown) = t.begin_settle(&ids(&["z"]));
         assert_eq!(unknown, 0);
-        assert!(t.take_releases().is_empty(), "receipt still in flight");
+        assert!(t.take_releases(t0).is_empty(), "receipt still in flight");
         t.end_op(&ids(&["x", "z"]));
-        assert_eq!(t.take_releases(), vec![(RELEASE_RESET_SECS, ids(&["x"]))]);
+        assert_eq!(t.take_releases(t0), vec![(RELEASE_RESET_SECS, ids(&["x"]))]);
         t.end_op(&ids(&["x"]));
-        t.release_done(&ids(&["x"]));
+        t.release_done(&ids(&["x"]), true, t0);
         assert_eq!(t.outstanding().0, 1);
         t.settle_failed("z", true);
         assert_eq!(t.outstanding().0, 0, "a superseded release is not restored");
         assert!(!t.hand_off(&ids(&["nope"])));
+    }
+
+    /// Overlapping settles of one id: an earlier failure never restores
+    /// management while another is pending, and any success removes it.
+    #[test]
+    fn overlapping_settles_count_pending_and_any_success_wins() {
+        let t0 = Instant::now();
+        let mut t = LeaseTable::new(params());
+        t.insert("a", 1, t0);
+        t.mark_handed_out(&ids(&["a"]));
+        t.begin_settle(&ids(&["a"]));
+        t.begin_settle(&ids(&["a"]));
+        t.settle_failed("a", true);
+        assert!(matches!(
+            t.get("a").unwrap().state,
+            LeaseState::Settling { pending: 1, .. }
+        ));
+        t.settle_ok("a");
+        assert!(t.is_empty(), "the later success removes it");
+
+        // All fail: restored only when an ack failed.
+        for (first_ack, second_ack, restored) in [
+            (true, false, true),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let mut t = LeaseTable::new(params());
+            t.insert("b", 1, t0);
+            t.mark_handed_out(&ids(&["b"]));
+            t.begin_settle(&ids(&["b"]));
+            t.begin_settle(&ids(&["b"]));
+            t.settle_failed("b", first_ack);
+            t.settle_failed("b", second_ack);
+            assert_eq!(
+                t.get("b").map(|l| l.state),
+                restored.then_some(LeaseState::HandedOut)
+            );
+        }
+    }
+
+    /// A failed release stays outstanding, is retried with a doubling
+    /// backoff, and is given up once the known lease ended.
+    #[test]
+    fn failed_release_is_retried_then_given_up_at_known_lease_end() {
+        let t0 = Instant::now();
+        let mut t = LeaseTable::new(params());
+        t.insert("x", 1, t0);
+        t.begin_extension(&ids(&["x"]), 60);
+        done(&mut t, &ids(&["x"]), t0, 60); // known lease: t0 + 60 s
+        assert!(t.hand_off(&ids(&["x"])));
+        let mut at = t0;
+        let mut sends = Vec::new();
+        loop {
+            let ex = t.expire(at);
+            if ex.releases_given_up == 1 {
+                break;
+            }
+            let r = t.take_releases(at);
+            if !r.is_empty() {
+                sends.push(at - t0);
+                t.end_op(&r[0].1);
+                t.release_done(&r[0].1, false, at);
+                assert_eq!(t.outstanding().0, 1, "still outstanding");
+            }
+            at = t.next_deadline().expect("a retry or the lease end");
+        }
+        assert_eq!(sends, vec![s(0), s(1), s(3), s(7), s(15), s(31)]);
+        assert_eq!(at, t0 + s(60));
+        assert!(t.is_empty());
+        assert_eq!(release_backoff(30), RELEASE_RETRY_MAX);
+    }
+
+    /// Fences: only positive ambiguous requests fence; abandoned requests
+    /// are fenced; fences survive `clear` and are pruned once they end.
+    #[test]
+    fn ambiguity_fences_are_bounded_and_survive_clear() {
+        let t0 = Instant::now();
+        let mut t = LeaseTable::new(params());
+        t.fence_ambiguous(&ids(&["n"]), t0, 0);
+        assert_eq!(t.fence_len(), 0, "a nack needs no fence");
+        t.fence_ambiguous(&ids(&["a"]), t0, 60);
+        let end = t0 + s(10) + s(60) + FENCE_MARGIN;
+        assert_eq!(t.fenced_until("a", t0), Some(end));
+        t.begin_op(&ids(&["b"]), 20);
+        t.abandon_ops(t0 + s(1));
+        assert_eq!(t.inflight_len(), 0);
+        assert_eq!(
+            t.fenced_until("b", t0),
+            Some(t0 + s(1) + s(10) + s(20) + FENCE_MARGIN)
+        );
+        t.insert("c", 1, t0);
+        t.clear();
+        assert_eq!(t.fence_len(), 2, "kept across clear");
+        t.prune_fences(t0 + s(40));
+        assert_eq!(t.fence_len(), 1);
+        assert_eq!(t.fenced_until("a", end), None);
+        t.prune_fences(end);
+        assert_eq!(t.fence_len(), 0);
     }
 }
