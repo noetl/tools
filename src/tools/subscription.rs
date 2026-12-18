@@ -1039,8 +1039,12 @@ pub fn build_persistent_source(
         "pubsub" => {
             let subscription = pubsub_ops::resolve_subscription(cfg)?;
             let client = pubsub_ops::client(cfg, ctx)?;
+            // The settle client's connect stage is sized from the (clamped)
+            // settle_timeout the driver will use.
+            let settle_timeout = persistent.clone().validated().0.settle_timeout;
             let transport =
-                super::source::pubsub::RestLongPull::new(Arc::new(client), subscription);
+                super::source::pubsub::RestLongPull::new(Arc::new(client), subscription)
+                    .for_settle_timeout(settle_timeout);
             super::source::persistent::spawn(transport, persistent)
         }
         kind @ ("nats" | "timer" | "kafka") => Err(ToolError::Configuration(format!(

@@ -620,12 +620,20 @@ what arrives, extends leases and forwards acks.
   call are collapsed; ids the handle does not know (another process's, or
   already expired) are forwarded anyway.  Settles are batched
   opportunistically: while one request is in flight, everything that
-  arrives is sent together next (chunked under the 512 KB limit).  Each
-  caller waits up to `settle_timeout + 1 s` and gets the redacted error of
-  its own chunk.  The path to the driver is bounded: at most 1024 settle
+  arrives is sent together next (chunked under the 512 KB limit).  A batch
+  has one deadline, `settle_timeout` from its start, for all of its chunks:
+  they are sent at most 4 at a time (all `acknowledge` chunks before the
+  `modifyAckDeadline` ones), each with the time left as its own deadline,
+  and a chunk not yet sent when that deadline passes fails without being
+  sent (definitive: no fence).  Each chunk's outcome is applied as soon as
+  it completes, and a caller is answered once all of its ids are resolved.
+  Each caller waits up to `settle_timeout + 1 s` and gets the redacted error
+  of its own chunk.  The path to the driver is bounded: at most 1024 settle
   calls wait in its channel and, while it runs, 1024 in its queue; at
-  shutdown it moves everything still in the channel into its queue, which
-  then holds at most 2048 (memory stays bounded); further callers wait
+  shutdown it admits at most 1024 more already-sent calls into its queue
+  (stopping at the shutdown deadline), which then holds at most 2048 (memory
+  stays bounded) — with `NackBuffered` it closes the channel first, so later
+  callers go straight to the direct path below; further callers wait
   (within their own deadline) for room, and get an error saying nothing was
   sent if none frees up in time.  After shutdown, `ack` calls Pub/Sub
   directly, so a late ack is never refused; those calls go through the
@@ -647,18 +655,24 @@ what arrives, extends leases and forwards acks.
   transport after the request stage began, or gets a retryable HTTP status
   (5xx, 408, 409, 429, 499 — possibly from a proxy after Pub/Sub applied it)
   may still be applied by Pub/Sub later — after a nack.  A status that
-  rejects the request (400, 401, 403, 404, other 4xx), a connect failure,
-  and running out of time while acquiring credentials (nothing was sent)
-  are definitive.  `settle_timeout` is one deadline over credential
-  acquisition and the request, enforced by the transport, which alone knows
-  whether the request stage had begun; the driver does not race it with a
-  second deadline of its own (only a backstop 1 s later, for a transport
-  that ignores its deadline, treated as unknown), so a credential-stage
-  timeout stays definitive end to end and leaves no fence.  A direct `ack`
+  rejects the request (400, 401, 403, 404, other 4xx), a connect failure or
+  connect timeout (DNS, TCP, TLS), a request that could not be built, and
+  running out of time while acquiring credentials (nothing was sent) are
+  definitive.  `settle_timeout` is one deadline over credential
+  acquisition, connecting and the request, enforced by the transport, which
+  alone knows whether the request stage had begun; the driver does not race
+  it with a second deadline of its own (only a backstop 1 s later, for a
+  transport that ignores its deadline, treated as unknown), so a
+  credential-stage timeout stays definitive end to end and leaves no fence.
+  Connecting is bounded by its own timeout of `settle_timeout / 2`, and a
+  request is only started while the time left exceeds that by at least
+  100 ms (otherwise it fails at once, not sent), so a connection stall
+  always ends in a definitive connect timeout before the request deadline
+  and leaves no fence either.  A direct `ack`
   after shutdown hands the transport the shorter of `settle_timeout` and
   its own remaining time the same way.  The ids of an unknown outcome are fenced until the
   deadline it asked for has conservatively elapsed (`sent + settle_timeout
-  + seconds + 5 s`).  A nack of a fenced id is still sent, but is **never
+  + 1 s + seconds + 5 s`).  A nack of a fenced id is still sent, but is **never
   reported as cleanly applied**: `ack(.., nack)` returns a redacted error
   saying an earlier `modifyAckDeadline` may still apply and delay
   redelivery (counted in `fenced_nacks`, not `nacked`).  A source release of
@@ -667,11 +681,12 @@ what arrives, extends leases and forwards acks.
   ran out of time, or by a cancelled `ack` after shutdown, are fenced the
   same way.  A confirmed ack clears its id's fence.  Fences outlive the
   driver and are bounded:
-  - in time: each ends ≤ `settle_timeout` + 600 s + 5 s after its request
-    was sent and is pruned then — by the driver while it runs, and after it
-    exited by a small timer task that runs only while fences remain (it
-    holds no strong reference to the source and exits with the last fence
-    or when the handle is dropped);
+  - in time: each ends ≤ `settle_timeout` + 1 s + 600 s + 5 s after its
+    request was sent and is pruned then — by the driver while it runs, and
+    after it exited by a small timer task that runs only while fences
+    remain (it re-arms when a fence ending earlier is added, holds no strong
+    reference to the source and exits with the last fence or when the
+    handle is dropped);
   - in space: at most 10,000 ids are fenced individually.  A fence beyond
     that is never dropped: it is folded into one *overflow fence* that
     applies to **every** id until it ends, so in that window every nack is
@@ -709,15 +724,16 @@ what arrives, extends leases and forwards acks.
   it never waits behind a settle backlog.
 - **Leases.**  A received message is assumed to be leased for only 10 s (the
   minimum; the subscription's real deadline is unknown) until the receipt
-  `modifyAckDeadline(min(lease_extension, max_lease - settle_timeout))`
+  `modifyAckDeadline(min(lease_extension, max_lease - settle_timeout - 1 s))`
   succeeds.  It is extended again once `lease_refresh_ratio` of the current
   lease has elapsed (default: 30 s into a 60 s lease), with
-  `min(lease_extension, time left to max_lease - settle_timeout)` rounded
-  **down** to whole seconds.  Reserving `settle_timeout` means no request
-  ever sets a deadline past `max_lease`, even if Pub/Sub applies it as late
-  as its client deadline: once the deadline reaches `max_lease -
-  settle_timeout`, no further extension is sent (with `max_lease ≤
-  settle_timeout` not even the receipt modAck).  Since Pub/Sub sets the
+  `min(lease_extension, time left to max_lease - settle_timeout - 1 s)`
+  rounded **down** to whole seconds.  Reserving `settle_timeout` plus the
+  driver's 1 s transport backstop means no request ever sets a deadline
+  past `max_lease`, even if Pub/Sub applies it as late as its success is
+  still accepted: once the deadline reaches `max_lease - settle_timeout -
+  1 s`, no further extension is sent (with `max_lease ≤ settle_timeout +
+  1 s` not even the receipt modAck).  Since Pub/Sub sets the
   deadline somewhere between sending and answering, a confirmed lease is
   assumed to end at the earliest `sent + seconds` (delivery, refresh,
   lapse) and at the latest `answered + seconds` (how long a failing release
@@ -726,7 +742,7 @@ what arrives, extends leases and forwards acks.
   request for it completes), a handed-out one is dropped from lease
   management (a later ack is still forwarded).  If a lease lapses —
   extensions keep failing, or its last extension ran up to `max_lease -
-  settle_timeout` — a buffered message is evicted without a nack (Pub/Sub
+  settle_timeout - 1 s` — a buffered message is evicted without a nack (Pub/Sub
   redelivers it by `max_lease`).  Failed extensions are retried after 1 s.
 - **Errors** are classified from the HTTP status or transport failure, never
   from server text:
@@ -756,10 +772,10 @@ logged) when the source is built.
 | `max_outstanding_bytes` | 64 MiB | 1 MiB – 1 GiB | same, in bytes (approximate; may overshoot by one batch) |
 | `max_messages_per_pull` | 100 | 1 – 1000 | `maxMessages`, also capped by free capacity |
 | `pull_timeout` | 60000 | 10 s – 600 s | client deadline of one long-pull |
-| `lease_extension` | 60000 | 10 s – 600 s | lease set on receipt and by every extension, capped by what is left of `max_lease` minus `settle_timeout` |
+| `lease_extension` | 60000 | 10 s – 600 s | lease set on receipt and by every extension, capped by what is left of `max_lease` minus `settle_timeout` and 1 s |
 | `lease_refresh_ratio` | 0.5 | 0.25 – 0.9 | extend once this fraction of the lease has elapsed |
 | `max_lease` | 600000 | 10 s – 3600 s | total lease per message from receipt |
-| `receipt_modack` | true | | `modifyAckDeadline(min(lease_extension, max_lease - settle_timeout))` right after each pull (none when that is 0); a `manual` / `none` hand-out of an extended message is then reset to 10 s |
+| `receipt_modack` | true | | `modifyAckDeadline(min(lease_extension, max_lease - settle_timeout - 1 s))` right after each pull (none when that is 0); a `manual` / `none` hand-out of an extended message is then reset to 10 s |
 | `backoff_initial` | 500 | 10 ms – 60 s | first reconnect delay |
 | `backoff_max` | 30000 | `backoff_initial` – 600 s | largest reconnect delay |
 | `settle_timeout` | 10000 | 1 s – 60 s | client deadline of one `acknowledge` / `modifyAckDeadline` |

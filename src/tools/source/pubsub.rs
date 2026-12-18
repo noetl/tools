@@ -187,7 +187,19 @@ impl PubSubClient {
         timeout: Option<Duration>,
         bearer: Option<&str>,
     ) -> reqwest::RequestBuilder {
-        let mut req = self.client.post(url).json(body);
+        self.request_on(&self.client, url, body, timeout, bearer)
+    }
+
+    /// [`Self::request`] on a given HTTP client (same endpoint / auth).
+    fn request_on(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        body: &serde_json::Value,
+        timeout: Option<Duration>,
+        bearer: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut req = http.post(url).json(body);
         if let Some(t) = timeout {
             req = req.timeout(t);
         }
@@ -268,14 +280,21 @@ impl PubSubClient {
     ) -> Result<serde_json::Value, ToolError> {
         let Some(deadline) = deadline else {
             return self
-                .post_inner(resource, verb, body, None, bearer)
+                .post_inner(&self.client, resource, verb, body, None, bearer)
                 .await
                 .map_err(|f| f.error);
         };
         let budget = deadline.saturating_duration_since(Instant::now());
         tokio::time::timeout_at(
             deadline.into(),
-            self.post_inner(resource, verb, body, Some((deadline, budget)), bearer),
+            self.post_inner(
+                &self.client,
+                resource,
+                verb,
+                body,
+                Some((deadline, budget)),
+                bearer,
+            ),
         )
         .await
         .unwrap_or_else(|_| Err(PostFailure::plain(timeout_error(verb, budget))))
@@ -286,12 +305,21 @@ impl PubSubClient {
     /// same redacted error text, plus a [`TransportError`] class derived from
     /// the HTTP status / transport failure (never from server text).
     ///
-    /// One deadline covers both stages, but they are told apart: running out
-    /// of time while acquiring credentials (nothing was sent) is a
-    /// non-`ambiguous` timeout; only once the request stage started can a
-    /// timeout be `ambiguous`.
+    /// One deadline covers every stage, but they are told apart: nothing is
+    /// sent while acquiring credentials, building the request or connecting
+    /// (DNS, TCP, TLS), so running out of time — or failing — there is
+    /// non-`ambiguous`; only once the connection is up can a timeout be
+    /// `ambiguous`.  With `staged` (the persistent source's client, whose
+    /// connection stage is bounded by its own connect timeout), the request
+    /// is only started while the time left still covers that whole connect
+    /// timeout plus a margin, so a stalled connect always ends in reqwest's
+    /// own connect error before the request deadline, and the outer deadline
+    /// here is only a backstop [`POST_BACKSTOP_GRACE`] later.  Without
+    /// `staged` an outer deadline hit after credentials is conservatively
+    /// `ambiguous` (the stage is unknown).
     pub(crate) async fn post_classified(
         &self,
+        staged: Option<&StagedHttp>,
         resource: &str,
         verb: &str,
         body: &serde_json::Value,
@@ -313,9 +341,28 @@ impl PubSubClient {
                 .with_ambiguous(false))
             }
         };
+        let (http, backstop) = match staged {
+            Some(st) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left < st.connect_timeout.saturating_add(CONNECT_STAGE_MARGIN) {
+                    return Err(TransportError::timeout(format!(
+                        "subscription[pubsub] {} not sent: {} ms left of its {} ms deadline \
+                         cannot cover connecting ({} ms); nothing was sent",
+                        verb,
+                        left.as_millis(),
+                        timeout.as_millis(),
+                        st.connect_timeout.as_millis()
+                    ))
+                    .with_ambiguous(false));
+                }
+                (&st.client, deadline + POST_BACKSTOP_GRACE)
+            }
+            None => (&self.client, deadline),
+        };
         let res = tokio::time::timeout_at(
-            deadline.into(),
+            backstop.into(),
             self.post_inner(
+                http,
                 resource,
                 verb,
                 body,
@@ -506,6 +553,7 @@ impl PubSubClient {
 
     async fn post_inner(
         &self,
+        http: &reqwest::Client,
         resource: &str,
         verb: &str,
         body: &serde_json::Value,
@@ -533,13 +581,16 @@ impl PubSubClient {
         };
         let transport = |what: &str, e: reqwest::Error| {
             let timed_out = e.is_timeout();
-            let connect = e.is_connect();
+            // Nothing was sent: a connect failure (refused, DNS, TLS
+            // handshake, connect timeout) never reached the server, and a
+            // request-builder failure (an invalid header value) never left
+            // the client.
+            let pre_send = e.is_connect() || e.is_builder();
             let error = match deadline {
-                Some((_, budget)) if e.is_timeout() => timeout_error(verb, budget),
+                Some((_, budget)) if timed_out && !pre_send => timeout_error(verb, budget),
                 _ => {
-                    // A connect error (refused, DNS, TLS handshake) never
-                    // reached the server: nothing can have been published.
-                    let hint = if e.is_connect() { "" } else { hint };
+                    // Nothing can have been published before sending.
+                    let hint = if pre_send { "" } else { hint };
                     publish_error(
                         !hint.is_empty(),
                         format!(
@@ -555,14 +606,12 @@ impl PubSubClient {
             PostFailure {
                 status: None,
                 timed_out,
-                // A connect failure (refused, DNS, TLS handshake, connect
-                // timeout) never reached the server.
-                maybe_sent: !connect,
+                maybe_sent: !pre_send,
                 error,
             }
         };
         let resp = self
-            .request(&url, body, remaining, bearer)
+            .request_on(http, &url, body, remaining, bearer)
             .send()
             .await
             .map_err(|e| transport("failed", e))?;
@@ -1381,14 +1430,65 @@ pub(crate) struct RestLongPull {
     client: Arc<PubSubClient>,
     /// Full `projects/<p>/subscriptions/<s>` path (validated).
     subscription: String,
+    /// The `acknowledge` / `modifyAckDeadline` client, with a bounded
+    /// connection stage (`None` until [`Self::for_settle_timeout`], or if it
+    /// could not be built: requests then use the shared client, and an
+    /// outer-deadline timeout is conservatively ambiguous).
+    settle_http: Option<StagedHttp>,
 }
 
 impl RestLongPull {
+    /// A transport whose settles use the shared client (an outer-deadline
+    /// timeout after credentials is then conservatively ambiguous); the
+    /// persistent source enables a bounded connect stage with
+    /// [`Self::for_settle_timeout`].
     pub(crate) fn new(client: Arc<PubSubClient>, subscription: String) -> Self {
         Self {
             client,
             subscription,
+            settle_http: None,
         }
+    }
+
+    /// Size the settle client's connect timeout for requests of
+    /// `settle_timeout` (half of it, so a connection stall is reported by
+    /// the connect stage — nothing sent — well before the request deadline).
+    pub(crate) fn for_settle_timeout(mut self, settle_timeout: Duration) -> Self {
+        self.settle_http = StagedHttp::new(settle_timeout / 2);
+        self
+    }
+}
+
+/// Slack between the end of the connect stage and the request deadline: a
+/// request is only started while the time left exceeds the connect timeout
+/// by at least this, so a stalled connect always ends first.
+pub(crate) const CONNECT_STAGE_MARGIN: Duration = Duration::from_millis(100);
+
+/// How long after its deadline [`PubSubClient::post_classified`]'s outer
+/// backstop fires, leaving reqwest's own (stage-aware) error to win.  Within
+/// the driver's own backstop grace.
+pub(crate) const POST_BACKSTOP_GRACE: Duration = Duration::from_millis(200);
+const _: () = assert!(
+    POST_BACKSTOP_GRACE.as_millis() < super::persistent::driver::VERB_BACKSTOP_GRACE.as_millis()
+);
+
+/// An HTTP client whose connection stage (DNS, TCP, TLS) is bounded by
+/// `connect_timeout`: a stall there ends in a connect error (nothing sent).
+pub(crate) struct StagedHttp {
+    client: reqwest::Client,
+    connect_timeout: Duration,
+}
+
+impl StagedHttp {
+    fn new(connect_timeout: Duration) -> Option<Self> {
+        reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .build()
+            .ok()
+            .map(|client| Self {
+                client,
+                connect_timeout,
+            })
     }
 }
 
@@ -1426,7 +1526,13 @@ impl PullTransport for RestLongPull {
         check_ack_request_size("acknowledge", &body)
             .map_err(|e| TransportError::permanent(error_text(&e)))?;
         self.client
-            .post_classified(&self.subscription, "acknowledge", &body, timeout)
+            .post_classified(
+                self.settle_http.as_ref(),
+                &self.subscription,
+                "acknowledge",
+                &body,
+                timeout,
+            )
             .await
     }
 
@@ -1449,7 +1555,13 @@ impl PullTransport for RestLongPull {
         check_ack_request_size("modifyAckDeadline", &body)
             .map_err(|e| TransportError::permanent(error_text(&e)))?;
         self.client
-            .post_classified(&self.subscription, "modifyAckDeadline", &body, timeout)
+            .post_classified(
+                self.settle_http.as_ref(),
+                &self.subscription,
+                "modifyAckDeadline",
+                &body,
+                timeout,
+            )
             .await
     }
 
@@ -3841,5 +3953,225 @@ mod tests {
             .await
             .unwrap();
         server.verify().await;
+    }
+
+    // -----------------------------------------------------------------
+    // Codex review round 5 P2-1: connect-stage timeouts (noetl/tools#143)
+    // -----------------------------------------------------------------
+
+    /// An `https://` endpoint whose TLS handshake never completes: the
+    /// listener lets the kernel finish the TCP handshake (backlog) but
+    /// never answers the ClientHello.  Keep the listener alive.
+    async fn stalled_tls_endpoint() -> (tokio::net::TcpListener, String) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", l.local_addr().unwrap());
+        (l, url)
+    }
+
+    /// A stalled connect (TLS never completes) through the persistent
+    /// source's staged client ends in reqwest's connect timeout well before
+    /// the request deadline and is non-ambiguous: nothing was sent.  A
+    /// budget too short to cover the connect stage is refused up front
+    /// (non-ambiguous), and a request-builder failure is pre-send too.
+    #[tokio::test]
+    async fn stalled_connect_and_builder_failures_are_not_ambiguous() {
+        use super::super::persistent::driver::{run_verb, Verb};
+        let (_listener, url) = stalled_tls_endpoint().await;
+        let t = rest(token_client(url.clone())).for_settle_timeout(Duration::from_secs(1));
+        for verb in [Verb::Modack(60), Verb::Modack(0), Verb::Ack] {
+            let started = Instant::now();
+            let e = run_verb(&t, verb, &["a1".into()], Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            let took = started.elapsed();
+            assert!(!e.ambiguous, "{verb:?}: nothing was sent: {e:?}");
+            assert_eq!(e.class, ErrorClass::Timeout, "{verb:?}: {e:?}");
+            assert!(
+                took >= Duration::from_millis(450) && took < Duration::from_millis(900),
+                "{verb:?}: the connect stage (500 ms) ended first: {took:?}"
+            );
+            assert!(!e.message.contains("127.0.0.1"), "redacted: {e:?}");
+        }
+
+        // Less time left than the connect stage may take: not started.
+        let started = Instant::now();
+        let e = t
+            .modify_ack_deadline(&["a1".into()], 60, Duration::from_millis(550))
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(100), "{e:?}");
+        assert_eq!(e.class, ErrorClass::Timeout, "{e:?}");
+        assert!(!e.ambiguous && e.message.contains("not sent"), "{e:?}");
+
+        // An invalid header value fails in the request builder, before
+        // anything is sent — with or without the staged client.
+        for staged in [false, true] {
+            let client = Arc::new(PubSubClient {
+                endpoint: url.clone(),
+                auth: PubSubAuth::Token("tok\nsecret".into()),
+                client: reqwest::Client::new(),
+            });
+            let t = if staged {
+                rest(client).for_settle_timeout(Duration::from_secs(1))
+            } else {
+                rest(client)
+            };
+            let e = t
+                .modify_ack_deadline(&["a1".into()], 60, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(!e.ambiguous, "staged {staged}: {e:?}");
+            assert!(!e.message.contains("secret"), "{e:?}");
+        }
+    }
+
+    /// Pulls from `pull`; settles through `stalled` until `open`, then
+    /// through `ok`.
+    struct SplitSettles {
+        pull: RestLongPull,
+        stalled: RestLongPull,
+        ok: RestLongPull,
+        open: std::sync::atomic::AtomicBool,
+    }
+
+    impl SplitSettles {
+        fn settle(&self) -> &RestLongPull {
+            if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                &self.ok
+            } else {
+                &self.stalled
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PullTransport for Arc<SplitSettles> {
+        fn source_name(&self) -> &'static str {
+            "pubsub"
+        }
+        async fn pull(
+            &self,
+            max: u32,
+            free_bytes: u64,
+            timeout: Duration,
+        ) -> Result<Vec<Received>, TransportError> {
+            self.pull.pull(max, free_bytes, timeout).await
+        }
+        async fn acknowledge(
+            &self,
+            ids: &[String],
+            timeout: Duration,
+        ) -> Result<(), TransportError> {
+            self.settle().acknowledge(ids, timeout).await
+        }
+        async fn modify_ack_deadline(
+            &self,
+            ids: &[String],
+            secs: u32,
+            timeout: Duration,
+        ) -> Result<(), TransportError> {
+            self.settle().modify_ack_deadline(ids, secs, timeout).await
+        }
+        fn chunk_ack_ids(&self, ids: &[String]) -> Vec<Vec<String>> {
+            self.ok.chunk_ack_ids(ids)
+        }
+    }
+
+    /// Codex review round 5 P2-1, end to end through the driver: during a
+    /// connection stall (TLS never completes) the receipt extension and a
+    /// user `nack` with a delay — both positive `modifyAckDeadline`s — fail
+    /// in the connect stage, so neither leaves an ambiguity fence: once
+    /// connectivity is back, nacks of both ids are confirmed, not reported
+    /// as unconfirmed.
+    #[tokio::test]
+    async fn driver_connect_stalls_create_no_ambiguity_fence() {
+        use crate::tools::source::persistent::{spawn, PersistentConfig};
+        use crate::tools::source::{AckDisposition, AckMode, PollOptions};
+        use std::sync::atomic::Ordering;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sub = "projects/p/subscriptions/sub";
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:pull")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(two_messages()))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:pull")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({}))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:modifyAckDeadline")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let (_listener, stalled_url) = stalled_tls_endpoint().await;
+        let settle = Duration::from_secs(1);
+        let emulator = || Arc::new(PubSubClient::new(Some(server.uri()), None).unwrap());
+        let split = Arc::new(SplitSettles {
+            pull: rest(emulator()),
+            stalled: rest(token_client(stalled_url)).for_settle_timeout(settle),
+            ok: rest(emulator()).for_settle_timeout(settle),
+            open: std::sync::atomic::AtomicBool::new(false),
+        });
+        let cfg = PersistentConfig {
+            settle_timeout: settle,
+            ..PersistentConfig::default()
+        };
+        let src = spawn(split.clone(), cfg).unwrap();
+
+        // The receipt extension of a1 / a2 stalls in the connect stage.
+        tokio::time::sleep(Duration::from_millis(1_400)).await;
+        let st = src.stats();
+        assert!(st.lease_extension_errors >= 1, "{st:?}");
+        let out = src
+            .poll(&PollOptions {
+                batch: 10,
+                timeout_ms: 2_000,
+                ack: AckMode::Defer,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.ack_ids, vec!["a1".to_string(), "a2".to_string()]);
+
+        // A user nack with a delay of a2 fails the same way, reported as
+        // not sent rather than "may still apply".
+        let started = Instant::now();
+        let e = src
+            .ack(
+                &["a2".into()],
+                AckDisposition::Nack {
+                    delay_ms: Some(30_000),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(started.elapsed() < Duration::from_secs(2), "{e}");
+        assert!(!e.contains("may still apply"), "{e}");
+
+        // Nothing was sent by either: nacks of both are confirmed.
+        split.open.store(true, Ordering::SeqCst);
+        for id in ["a1", "a2"] {
+            src.ack(&[id.into()], AckDisposition::Nack { delay_ms: None })
+                .await
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let st = src.stats();
+        assert_eq!((st.fenced_nacks, st.nacked), (0, 2), "{st:?}");
+        src.shutdown(
+            crate::tools::source::ShutdownMode::NackBuffered,
+            Duration::from_secs(2),
+        )
+        .await;
     }
 }

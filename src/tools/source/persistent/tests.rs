@@ -628,10 +628,10 @@ async fn max_lease_stops_extension_and_counts_expiration() {
         .into_iter()
         .map(|(t, _, secs)| (t, secs))
         .collect();
-    // 0: receipt 20 s; 10: min(20, 40 - 10 - 10 s client deadline) reaches
-    // max_lease even if applied at its client deadline; nothing after that
-    // (never past max_lease).
-    assert_eq!(m, vec![(s(0), 20), (s(10), 20)]);
+    // 0: receipt 20 s; 10: min(20, 40 - 10 - 10 s client deadline - 1 s
+    // backstop grace) reaches max_lease even if its success is accepted as
+    // late as possible; nothing after that (never past max_lease).
+    assert_eq!(m, vec![(s(0), 20), (s(10), 19)]);
     let st = src.stats();
     assert_eq!(st.lease_expirations, 1);
     assert_eq!(st.outstanding_messages, 0);
@@ -1825,13 +1825,18 @@ async fn failed_nack_drops_the_lease_without_extending_again() {
 /// no extension ever reaches past `max_lease`.
 #[tokio::test(start_paused = true)]
 async fn receipt_and_extensions_never_pass_max_lease() {
-    // The client deadline (settle_timeout, 10 s) is reserved: a request
-    // applied as late as that still ends by max_lease.  With max_lease
+    // The client deadline (settle_timeout, 10 s) and the 1 s backstop grace
+    // are reserved (Codex review round 5 P3-2): a request whose success is
+    // accepted as late as that still ends by max_lease.  With max_lease
     // 10 s there is no room for any.
     for (ext, max, want) in [
         (600, 10, vec![]),
-        (60, 100, vec![(s(0), 60), (s(30), 60)]),
-        (60, 120, vec![(s(0), 60), (s(30), 60), (s(60), 50)]),
+        (60, 100, vec![(s(0), 60), (s(30), 59)]),
+        (60, 120, vec![(s(0), 60), (s(30), 60), (s(60), 49)]),
+        // Boundary: 11 s leaves nothing (before round 5: a 1 s receipt
+        // modAck), 12 s leaves 1 s.
+        (60, 11, vec![]),
+        (60, 12, vec![(s(0), 1)]),
     ] {
         let fake = Fake::new();
         let mut cfg = PersistentConfig::default();
@@ -1850,8 +1855,8 @@ async fn receipt_and_extensions_never_pass_max_lease() {
         assert_eq!(m, want, "lease_extension {ext} s, max_lease {max} s");
         for (t, secs) in &m {
             assert!(
-                *t + s(10) + s(u64::from(*secs)) <= s(max),
-                "{t:?} + 10 s + {secs} s"
+                *t + s(10) + driver::VERB_BACKSTOP_GRACE + s(u64::from(*secs)) <= s(max),
+                "{t:?} + 10 s + 1 s + {secs} s"
             );
         }
         assert_eq!(src.stats().lease_expirations, 1);
@@ -2167,9 +2172,9 @@ async fn failed_manual_reset_is_retried_until_it_succeeds() {
         .map(|(t, _, _)| t)
         .collect();
     // Handed out at 1 ms; retried after 1 s, then 2 s; then re-sent once
-    // #2's fence (sent + settle_timeout 10 s + 10 s + 5 s margin) ended,
-    // before the 60 s receipt lease did.
-    assert_eq!(resets, vec![ms(1), ms(1_001), ms(3_001), ms(26_001)]);
+    // #2's fence (sent + settle_timeout 10 s + 1 s backstop grace + 10 s +
+    // 5 s margin) ended, before the 60 s receipt lease did.
+    assert_eq!(resets, vec![ms(1), ms(1_001), ms(3_001), ms(27_001)]);
     let st = src.stats();
     assert_eq!(
         (
@@ -3032,4 +3037,197 @@ async fn run_verb_backstops_a_transport_ignoring_its_deadline() {
         .unwrap_err();
     assert_eq!(t0.elapsed(), s(10));
     assert!(!e.ambiguous, "{e:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Codex review round 5 regressions (noetl/tools#143)
+// ---------------------------------------------------------------------------
+
+/// P2-3: a multi-chunk settle has one absolute deadline for the whole batch
+/// (not one per chunk).  Chunks still unsent when it passes fail without
+/// being sent — definitively, so they leave no fence — while sent chunks
+/// that timed out are fenced; the driver is free again right after.
+#[tokio::test(start_paused = true)]
+async fn multi_chunk_settle_has_one_batch_deadline() {
+    let fake = Fake::new();
+    fake.chunk.store(1, Ordering::SeqCst);
+    let mut cfg = PersistentConfig::default();
+    cfg.receipt_modack = false;
+    let names: Vec<String> = (0..8).map(|i| format!("m{i}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    fake.script(0, Ok(msgs(&refs)));
+    let (h, shared) = start_shared(&fake, cfg);
+    settle_for(1).await;
+    assert_eq!(
+        h.poll(&opts(10, 0, AckMode::Defer)).await.unwrap().count(),
+        8
+    );
+
+    // Every request stalls past the 10 s settle deadline.
+    fake.delay_modacks(&[60_000; 8]);
+    let t0 = Instant::now();
+    let r = h.ack(&names, nack_secs(30)).await;
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(t0.elapsed(), s(10), "one deadline for the whole batch");
+    fake.modack_delays.lock().unwrap().clear();
+
+    let sent: Vec<String> = fake
+        .modacks()
+        .into_iter()
+        .filter(|(_, _, secs)| *secs == 30)
+        .flat_map(|(_, ids, _)| ids)
+        .collect();
+    assert_eq!(sent.len(), driver::SETTLE_CHUNK_CONCURRENCY, "{sent:?}");
+    {
+        let core = shared.core();
+        assert_eq!(
+            core.leases.fence_len(),
+            sent.len(),
+            "only sent chunks fenced"
+        );
+        for id in &names {
+            assert!(!core.leases.op_in_flight(id), "{id} still in flight");
+        }
+    }
+    assert_eq!(h.stats().settle_errors, 8);
+
+    // The driver is not occupied by the unsent chunks.
+    let t1 = Instant::now();
+    h.ack(&ids(&["other"]), AckDisposition::Ack).await.unwrap();
+    assert!(t1.elapsed() < s(1), "{:?}", t1.elapsed());
+
+    // Unsent ids nack cleanly; sent ones are reported unconfirmed.
+    let unsent: Vec<String> = names
+        .iter()
+        .filter(|n| !sent.contains(n))
+        .cloned()
+        .collect();
+    assert_eq!(unsent.len(), 8 - driver::SETTLE_CHUNK_CONCURRENCY);
+    h.ack(&unsent, AckDisposition::Nack { delay_ms: None })
+        .await
+        .unwrap();
+    assert!(h
+        .ack(&sent[..1], AckDisposition::Nack { delay_ms: None })
+        .await
+        .is_err());
+}
+
+/// P2-3: each chunk is applied as it completes: a caller whose chunk is
+/// confirmed is answered at once, not after a stalled chunk of another
+/// caller in the same batch.
+#[tokio::test(start_paused = true)]
+async fn settle_callers_are_answered_as_their_chunks_complete() {
+    let fake = Fake::new();
+    fake.chunk.store(1, Ordering::SeqCst);
+    let (h, _shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    // p is in flight (200 ms) while a and b queue into the next batch, in
+    // which a stalls past the deadline and b is answered immediately.
+    fake.delay_modacks(&[200, 60_000, 0]);
+    let nack = |id: &'static str| {
+        let h = h.clone();
+        tokio::spawn(async move {
+            let r = h
+                .ack(&ids(&[id]), AckDisposition::Nack { delay_ms: None })
+                .await;
+            (r.is_ok(), Instant::now())
+        })
+    };
+    let t0 = Instant::now();
+    let p = nack("p");
+    settle_for(10).await;
+    let a = nack("a");
+    let b = nack("b");
+    let (p_ok, _) = p.await.unwrap();
+    let (b_ok, b_at) = b.await.unwrap();
+    let (a_ok, a_at) = a.await.unwrap();
+    assert!(p_ok && b_ok && !a_ok);
+    assert!(
+        b_at - t0 <= ms(250),
+        "b answered with its chunk: {:?}",
+        b_at - t0
+    );
+    assert!(a_at - t0 >= s(10), "{:?}", a_at - t0);
+}
+
+/// P2-2: under sustained settle traffic on a multi-threaded runtime,
+/// shutdown admits a bounded snapshot of already-sent commands (the driver
+/// queue never exceeds twice `SETTLE_QUEUE_MAX`) and the driver itself
+/// completes within the shutdown deadline, in both modes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_admits_a_bounded_snapshot_under_sustained_settles() {
+    for mode in [ShutdownMode::NackBuffered, ShutdownMode::Drain] {
+        let fake = Fake::new();
+        *fake.ack_delay.lock().unwrap() = ms(50);
+        let (h, shared) = start_shared(&fake, PersistentConfig::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let producers: Vec<_> = (0..driver::SETTLE_QUEUE_MAX * 3)
+            .map(|i| {
+                let h = h.clone();
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::SeqCst) {
+                        let _ = h.ack(&[format!("p{i}-{n}")], AckDisposition::Ack).await;
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(ms(300)).await;
+        let within = s(2);
+        let t0 = std::time::Instant::now();
+        let r = h.shutdown(mode, within).await;
+        let took = t0.elapsed();
+        assert!(
+            shared.core().finished,
+            "{mode:?}: the driver completed: {r:?}"
+        );
+        assert!(took < within + s(1), "{mode:?}: {took:?}");
+        stop.store(true, Ordering::SeqCst);
+        for p in producers {
+            p.await.unwrap();
+        }
+        let peak = shared.core().settle_backlog_peak;
+        assert!(
+            peak <= 2 * driver::SETTLE_QUEUE_MAX,
+            "{mode:?}: queue peak {peak}"
+        );
+    }
+}
+
+/// P3-1: a janitor sleeping for a long fence re-arms when a fence that
+/// ends earlier is added after the driver exited, and prunes it on time.
+#[tokio::test(start_paused = true)]
+async fn janitor_rearms_for_an_earlier_fence() {
+    let fake = Fake::with_idle(s(1));
+    let (h, shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    h.shutdown(ShutdownMode::NackBuffered, s(5)).await;
+    assert!(shared.core().finished);
+    let now = Instant::now();
+    shared
+        .core()
+        .leases
+        .fence_ambiguous(&ids(&["long"]), now, 600);
+    ensure_janitor(&shared);
+    settle_for(1).await;
+    let now = Instant::now();
+    shared
+        .core()
+        .leases
+        .fence_ambiguous(&ids(&["short"]), now, 10);
+    ensure_janitor(&shared);
+    // 10 s + 11 s (settle_timeout + backstop grace) + 5 s margin.
+    tokio::time::advance(s(27)).await;
+    settle_for(1).await;
+    assert_eq!(
+        shared.core().leases.fence_len(),
+        1,
+        "the earlier fence was pruned on time"
+    );
+    tokio::time::advance(s(700)).await;
+    settle_for(1).await;
+    assert_eq!(shared.core().leases.fence_len(), 0);
+    assert!(!shared.janitor.load(Ordering::Acquire));
 }

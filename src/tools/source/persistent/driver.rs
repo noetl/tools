@@ -35,7 +35,7 @@
 
 #![cfg_attr(not(feature = "pubsub"), allow(dead_code))]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -47,9 +47,15 @@ use tokio::time::Instant;
 
 /// Capacity of the settle channel, and the most settle callers the driver
 /// queues before it stops receiving (backpressure).  At shutdown the driver
-/// drains the whole channel into its queue, which then holds at most twice
+/// admits at most this many more already-sent commands into its queue (and
+/// stops at the shutdown deadline), so the queue never holds more than twice
 /// this.
 pub(crate) const SETTLE_QUEUE_MAX: usize = 1024;
+
+/// Chunks of one settle batch in flight at once.  A batch has one absolute
+/// deadline (`settle_timeout` from its start); chunks not started by then
+/// are failed without being sent.
+pub(crate) const SETTLE_CHUNK_CONCURRENCY: usize = 4;
 
 use super::backoff::Backoff;
 use super::transport::{ErrorClass, PullTransport, Received, TransportError};
@@ -78,7 +84,9 @@ impl Verb {
 
 /// Slack [`run_verb`]'s backstop allows past the transport's own deadline.
 /// Shorter than [`super::lease::FENCE_MARGIN`], so the ambiguity fence of a
-/// request cut off by the backstop still covers it.
+/// request cut off by the backstop still covers it, and reserved (with
+/// `settle_timeout`) by the `max_lease` calculation, so a success accepted
+/// this late still never sets a deadline past `max_lease`.
 pub(crate) const VERB_BACKSTOP_GRACE: Duration = Duration::from_secs(1);
 const _: () = assert!(VERB_BACKSTOP_GRACE.as_millis() < super::lease::FENCE_MARGIN.as_millis());
 
@@ -87,8 +95,8 @@ const _: () = assert!(VERB_BACKSTOP_GRACE.as_millis() < super::lease::FENCE_MARG
 /// The transport enforces `timeout` itself, as one absolute deadline over
 /// credential acquisition, the request and the response, and it alone knows
 /// whether transmission had begun when that deadline hit: a timeout while
-/// acquiring credentials is non-`ambiguous`, one after the request stage
-/// began is `ambiguous`.  `run_verb` therefore does not race the transport
+/// acquiring credentials or connecting is non-`ambiguous`, one after the
+/// request stage began is `ambiguous`.  `run_verb` therefore does not race the transport
 /// with a second deadline of the same length (which, starting first, would
 /// win and turn every pre-send timeout into an ambiguous one); it only adds
 /// a backstop [`VERB_BACKSTOP_GRACE`] later for a transport that does not
@@ -139,13 +147,42 @@ struct PendingSettle {
 /// `(verb, chunk, sent_at, result)` of one settle request.
 type ChunkResult = (Verb, Vec<String>, Instant, Result<(), TransportError>);
 
-struct SettleDone {
+/// What one caller of a settle batch is still waiting for.
+#[derive(Default)]
+struct CallerState {
+    /// Ids not resolved yet (the caller is answered at zero).
+    left: usize,
+    /// The redacted error of the first failed chunk with one of its ids.
+    err: Option<String>,
+    /// Its nacks sent for ids under an ambiguity fence.
+    fenced: usize,
+}
+
+/// The settle batch in flight: its chunks run grouped by verb (a group
+/// starts once the previous one finished, so an `acknowledge` and a
+/// `modifyAckDeadline` of one id keep their order), at most
+/// [`SETTLE_CHUNK_CONCURRENCY`] at a time, all within one absolute
+/// `deadline`.  Each chunk's outcome is applied (lease state, per-id
+/// request tracking, fences) as soon as it completes, and a caller is
+/// answered once all of its ids are resolved.
+struct SettleBatch {
+    deadline: Instant,
+    /// Chunks not started yet, in send order.
+    unsent: VecDeque<(Verb, Vec<String>)>,
+    inflight: FuturesUnordered<BoxFut<ChunkResult>>,
+    /// Verb of the chunks in `inflight`.
+    inflight_verb: Option<Verb>,
     callers: Vec<PendingSettle>,
-    results: Vec<ChunkResult>,
+    state: Vec<CallerState>,
+    /// `(verb, id)` -> the callers settling that id with that verb.
+    index: HashMap<(Verb, String), Vec<usize>>,
     /// Nacked ids under an ambiguity fence when the batch was sent, with
     /// the longest time left on those fences.
     fenced: HashSet<String>,
     fence_left: Duration,
+    /// Failed requests and fenced nacks so far (logged once at the end).
+    failed: u64,
+    fenced_nacks: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -170,7 +207,8 @@ type PullResult = (Instant, Result<Vec<Received>, TransportError>);
 enum Event {
     Cmd(Option<Command>),
     Pull(PullResult),
-    Settled(SettleDone),
+    /// One chunk of the settle batch completed.
+    Chunk(ChunkResult),
     Lease(LeaseDone),
     /// A timer, a coalesced wake-up or the shutdown signal.
     Timer,
@@ -193,6 +231,18 @@ async fn poll_opt<F: Future + Unpin>(f: &mut Option<F>) -> F::Output {
     }
 }
 
+/// The next completed chunk of the settle batch (pending without one in
+/// flight).
+async fn next_chunk(batch: &mut Option<SettleBatch>) -> ChunkResult {
+    match batch.as_mut() {
+        Some(b) if !b.inflight.is_empty() => match b.inflight.next().await {
+            Some(r) => r,
+            None => std::future::pending().await,
+        },
+        _ => std::future::pending().await,
+    }
+}
+
 async fn sleep_opt(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -206,7 +256,7 @@ pub(crate) struct Driver<T: PullTransport> {
     cfg: PersistentConfig,
     rx: mpsc::Receiver<Command>,
     pull: Option<BoxFut<PullResult>>,
-    settle: Option<BoxFut<SettleDone>>,
+    settle: Option<SettleBatch>,
     queue: Vec<PendingSettle>,
     lease_ops: FuturesUnordered<BoxFut<LeaseDone>>,
     backoff: Backoff,
@@ -309,7 +359,7 @@ impl<T: PullTransport> Driver<T> {
         let ev = tokio::select! {
             c = self.rx.recv(), if receive => Event::Cmd(c),
             r = poll_opt(&mut self.pull) => Event::Pull(r),
-            r = poll_opt(&mut self.settle) => Event::Settled(r),
+            r = next_chunk(&mut self.settle) => Event::Chunk(r),
             Some(r) = self.lease_ops.next(), if !self.lease_ops.is_empty() => Event::Lease(r),
             () = sleep_opt(wake) => Event::Timer,
             () = woken => Event::Timer,
@@ -322,9 +372,9 @@ impl<T: PullTransport> Driver<T> {
                 self.pull = None;
                 self.on_pull(r);
             }
-            Event::Settled(d) => {
-                self.settle = None;
-                self.on_settled(d);
+            Event::Chunk(r) => {
+                self.on_chunk(r);
+                self.pump_settles();
             }
             Event::Lease(d) => self.on_lease(d),
             Event::Timer => {}
@@ -665,101 +715,195 @@ impl<T: PullTransport> Driver<T> {
             }
             (fenced, left)
         };
-        let chunks: Vec<(Verb, Vec<String>)> = groups
+        let unsent: VecDeque<(Verb, Vec<String>)> = groups
             .into_iter()
             .flat_map(|(v, ids)| self.t.chunk_ack_ids(&ids).into_iter().map(move |c| (v, c)))
             .collect();
-        let t = self.t.clone();
-        let to = self.cfg.settle_timeout;
-        self.settle = Some(Box::pin(async move {
-            let mut results = Vec::with_capacity(chunks.len());
-            for (verb, chunk) in chunks {
-                let sent_at = Instant::now();
-                let r = run_verb(&*t, verb, &chunk, to).await;
-                results.push((verb, chunk, sent_at, r));
+        let mut index: HashMap<(Verb, String), Vec<usize>> = HashMap::new();
+        let mut state = Vec::with_capacity(callers.len());
+        for (i, c) in callers.iter_mut().enumerate() {
+            for id in &c.ids {
+                index.entry((c.verb, id.clone())).or_default().push(i);
             }
-            SettleDone {
-                callers,
-                results,
-                fenced,
-                fence_left,
+            state.push(CallerState {
+                left: c.ids.len(),
+                ..CallerState::default()
+            });
+            if c.ids.is_empty() {
+                if let Some(reply) = c.reply.take() {
+                    let _ = reply.send(Ok(()));
+                }
             }
-        }));
+        }
+        self.settle = Some(SettleBatch {
+            deadline: Instant::now() + self.cfg.settle_timeout,
+            unsent,
+            inflight: FuturesUnordered::new(),
+            inflight_verb: None,
+            callers,
+            state,
+            index,
+            fenced,
+            fence_left,
+            failed: 0,
+            fenced_nacks: 0,
+        });
+        self.pump_settles();
     }
 
-    fn on_settled(&mut self, d: SettleDone) {
+    /// Start the settle batch's next chunks (same verb group, up to
+    /// [`SETTLE_CHUNK_CONCURRENCY`] in flight), each with the time left
+    /// until the batch deadline as its own deadline.  Once that deadline has
+    /// passed, every chunk not started yet fails without being sent (a
+    /// definitive, non-ambiguous outcome).  Ends the batch when nothing is
+    /// left.
+    fn pump_settles(&mut self) {
         let name = self.name();
-        // Outcome per (verb, id): the request result, except that a nack of
-        // a fenced id is never reported as cleanly applied.
-        let mut outcome: HashMap<(Verb, &str), Result<(), String>> = HashMap::new();
-        let (mut acked, mut nacked, mut fenced, mut failed) = (0u64, 0u64, 0u64, 0u64);
-        for (verb, chunk, _, r) in &d.results {
-            if r.is_err() {
-                failed += 1;
+        loop {
+            let Some(b) = self.settle.as_mut() else {
+                return;
+            };
+            let now = Instant::now();
+            let mut unsent_failed: Vec<ChunkResult> = Vec::new();
+            while let Some(&(verb, _)) = b.unsent.front() {
+                if now >= b.deadline {
+                    let (verb, chunk) = b.unsent.pop_front().expect("front");
+                    let e = TransportError::timeout(format!(
+                        "subscription[{}] {} not sent: the settle batch used up its {} ms \
+                         deadline on earlier requests",
+                        name,
+                        verb.name(),
+                        self.cfg.settle_timeout.as_millis()
+                    ))
+                    .with_ambiguous(false);
+                    unsent_failed.push((verb, chunk, now, Err(e)));
+                    continue;
+                }
+                if !b.inflight.is_empty()
+                    && (b.inflight_verb != Some(verb)
+                        || b.inflight.len() >= SETTLE_CHUNK_CONCURRENCY)
+                {
+                    break;
+                }
+                let (verb, chunk) = b.unsent.pop_front().expect("front");
+                b.inflight_verb = Some(verb);
+                let t = self.t.clone();
+                let left = b.deadline.saturating_duration_since(now);
+                b.inflight.push(Box::pin(async move {
+                    let sent_at = Instant::now();
+                    let r = run_verb(&*t, verb, &chunk, left).await;
+                    (verb, chunk, sent_at, r)
+                }));
             }
-            for id in chunk {
-                let o = match (r, verb) {
-                    (Err(e), _) => Err(e.message.clone()),
+            let progressed = !unsent_failed.is_empty();
+            for r in unsent_failed {
+                self.on_chunk(r);
+            }
+            let done = self
+                .settle
+                .as_ref()
+                .is_some_and(|b| b.inflight.is_empty() && b.unsent.is_empty());
+            if done {
+                let b = self.settle.take().expect("batch");
+                if b.failed > 0 || b.fenced_nacks > 0 {
+                    tracing::warn!(
+                        source = name,
+                        failed_requests = b.failed,
+                        fenced_nacks = b.fenced_nacks,
+                        "persistent source settle request(s) failed or not confirmed"
+                    );
+                }
+                return;
+            }
+            if !progressed {
+                return;
+            }
+        }
+    }
+
+    /// Apply one completed (or unsent) chunk of the settle batch: per-id
+    /// request tracking, fences, lease state, buffer and statistics; answer
+    /// every caller whose ids are now all resolved.
+    fn on_chunk(&mut self, (verb, chunk, sent_at, r): ChunkResult) {
+        let name = self.name();
+        let Some(b) = self.settle.as_mut() else {
+            return;
+        };
+        let failed = u64::from(r.is_err());
+        let (mut acked, mut nacked, mut fenced) = (0u64, 0u64, 0u64);
+        let mut complete: Vec<usize> = Vec::new();
+        let fenced_now = {
+            let mut core = self.shared.core();
+            // The nack is no longer in flight; one with an unknown outcome
+            // may still apply: a positive one fences its ids.  A confirmed
+            // ack clears its ids' fences.
+            let mut fenced_now = false;
+            match (verb, &r) {
+                (Verb::Modack(secs), r) => {
+                    core.leases.end_op(&chunk);
+                    if matches!(r, Err(e) if e.ambiguous) {
+                        fenced_now = core.leases.fence_ambiguous(&chunk, sent_at, secs);
+                    }
+                }
+                (Verb::Ack, Ok(())) => {
+                    for id in &chunk {
+                        core.leases.clear_fence(id);
+                    }
+                }
+                (Verb::Ack, Err(_)) => {}
+            }
+            // Only now does a settled id stop counting as outstanding.  Each
+            // caller's settle of each id resolves exactly one pending settle
+            // begun by `begin_settle`: any success removes the lease; once
+            // all failed, the prior state is restored (see
+            // `LeaseTable::settle_failed`).  Outcome per id: the request
+            // result, except that a nack of a fenced id is never reported as
+            // cleanly applied (`Err(None)`).
+            let mut unbuffer: HashSet<&str> = HashSet::new();
+            for id in &chunk {
+                let o: Result<(), Option<&str>> = match (&r, verb) {
+                    (Err(e), _) => Err(Some(e.message.as_str())),
                     (Ok(()), Verb::Ack) => {
                         acked += 1;
                         Ok(())
                     }
-                    (Ok(()), Verb::Modack(_)) if d.fenced.contains(id) => {
+                    (Ok(()), Verb::Modack(_)) if b.fenced.contains(id) => {
                         fenced += 1;
-                        Err(String::new()) // filled in per caller below
+                        Err(None)
                     }
                     (Ok(()), Verb::Modack(_)) => {
                         nacked += 1;
                         Ok(())
                     }
                 };
-                outcome.insert((*verb, id.as_str()), o);
-            }
-        }
-        self.settled_ok += acked + nacked;
-        self.settle_failures += failed;
-        let fenced_now = {
-            let mut core = self.shared.core();
-            // The nacks are no longer in flight; one with an unknown outcome
-            // may still apply: a positive one fences its ids.  A confirmed
-            // ack clears its ids' fences.
-            let mut fenced_now = false;
-            for (verb, chunk, sent_at, r) in &d.results {
-                match (verb, r) {
-                    (Verb::Modack(secs), r) => {
-                        core.leases.end_op(chunk);
-                        if matches!(r, Err(e) if e.ambiguous) {
-                            fenced_now |= core.leases.fence_ambiguous(chunk, *sent_at, *secs);
-                        }
-                    }
-                    (Verb::Ack, Ok(())) => {
-                        for id in chunk {
-                            core.leases.clear_fence(id);
-                        }
-                    }
-                    (Verb::Ack, Err(_)) => {}
-                }
-            }
-            // Only now does a settled id stop counting as outstanding.  Each
-            // caller's settle of each id resolves exactly one pending settle
-            // begun by `begin_settle`: any success removes the lease; once
-            // all failed, the prior state is restored (see
-            // `LeaseTable::settle_failed`).
-            let mut unbuffer: HashSet<&str> = HashSet::new();
-            for c in &d.callers {
-                for id in &c.ids {
-                    let drop_entry = match outcome.get(&(c.verb, id.as_str())) {
-                        Some(Ok(())) => core.leases.settle_ok(id),
-                        _ => core.leases.settle_failed(id, c.verb == Verb::Ack),
+                let Some(callers) = b.index.remove(&(verb, id.clone())) else {
+                    continue;
+                };
+                for i in callers {
+                    let drop_entry = match o {
+                        Ok(()) => core.leases.settle_ok(id),
+                        Err(_) => core.leases.settle_failed(id, verb == Verb::Ack),
                     };
                     if drop_entry {
                         unbuffer.insert(id.as_str());
+                    }
+                    let st = &mut b.state[i];
+                    match o {
+                        Err(Some(m)) => {
+                            st.err.get_or_insert_with(|| m.to_string());
+                        }
+                        Err(None) => st.fenced += 1,
+                        Ok(()) => {}
+                    }
+                    st.left = st.left.saturating_sub(1);
+                    if st.left == 0 {
+                        complete.push(i);
                     }
                 }
             }
             if !unbuffer.is_empty() {
                 core.buffer
-                    .retain(|b| !unbuffer.contains(b.ack_id.as_str()));
+                    .retain(|e| !unbuffer.contains(e.ack_id.as_str()));
             }
             core.stats.acked += acked;
             core.stats.nacked += nacked;
@@ -767,6 +911,20 @@ impl<T: PullTransport> Driver<T> {
             core.stats.settle_errors += failed;
             fenced_now
         };
+        b.failed += failed;
+        b.fenced_nacks += fenced;
+        for i in complete {
+            let st = std::mem::take(&mut b.state[i]);
+            let mut err = st.err;
+            if err.is_none() && st.fenced > 0 {
+                err = Some(super::fenced_error(name, st.fenced, b.fence_left));
+            }
+            if let Some(reply) = b.callers[i].reply.take() {
+                let _ = reply.send(err.map_or(Ok(()), Err));
+            }
+        }
+        self.settled_ok += acked + nacked;
+        self.settle_failures += failed;
         if fenced_now {
             super::ensure_janitor(&self.shared);
         }
@@ -774,33 +932,6 @@ impl<T: PullTransport> Driver<T> {
         // settling buffered entry may proceed.
         self.shared.ops_done.notify_waiters();
         self.shared.arrived.notify_waiters();
-        if failed > 0 || fenced > 0 {
-            tracing::warn!(
-                source = name,
-                failed_requests = failed,
-                fenced_nacks = fenced,
-                "persistent source settle request(s) failed or not confirmed"
-            );
-        }
-        for caller in d.callers {
-            let mut fenced_mine = 0usize;
-            let mut err: Option<String> = None;
-            for id in &caller.ids {
-                match outcome.get(&(caller.verb, id.as_str())) {
-                    Some(Err(m)) if m.is_empty() => fenced_mine += 1,
-                    Some(Err(m)) => {
-                        err.get_or_insert_with(|| m.clone());
-                    }
-                    _ => {}
-                }
-            }
-            if err.is_none() && fenced_mine > 0 {
-                err = Some(super::fenced_error(name, fenced_mine, d.fence_left));
-            }
-            if let Some(reply) = caller.reply {
-                let _ = reply.send(err.map_or(Ok(()), Err));
-            }
-        }
     }
 
     /// Send a lease request for `ids`, whose requests were already begun in
@@ -893,15 +1024,15 @@ impl<T: PullTransport> Driver<T> {
             let retry = retry.map(|at| at.max(now + Duration::from_millis(1)));
             let ev = tokio::select! {
                 biased;
-                d = poll_opt(&mut self.settle) => Event::Settled(d),
+                r = next_chunk(&mut self.settle) => Event::Chunk(r),
                 Some(d) = self.lease_ops.next(), if !self.lease_ops.is_empty() => Event::Lease(d),
                 () = tokio::time::sleep_until(deadline) => return false,
                 () = sleep_opt(retry) => Event::Timer,
             };
             match ev {
-                Event::Settled(d) => {
-                    self.settle = None;
-                    self.on_settled(d);
+                Event::Chunk(r) => {
+                    self.on_chunk(r);
+                    self.pump_settles();
                 }
                 Event::Lease(d) => self.on_lease(d),
                 _ => {}
@@ -948,12 +1079,25 @@ impl<T: PullTransport> Driver<T> {
         }
         self.pull = None;
 
-        // 2. Flush queued settles (including commands already sent, at most
-        //    the channel's capacity), pending source releases and in-flight
+        // 2. Flush queued settles, pending source releases and in-flight
         //    lease requests, so no extension can land after the release
-        //    below.
-        while let Ok(c) = self.rx.try_recv() {
-            self.on_command(c);
+        //    below.  Commands already sent are admitted first — at most
+        //    `SETTLE_QUEUE_MAX` of them and only before the deadline, so the
+        //    queue stays within twice that even while callers keep sending.
+        //    Outside `Drain` (which keeps servicing settles) the channel is
+        //    closed first: later callers, and any command left in it, fall
+        //    back to a direct call instead of waiting for the driver.
+        if mode != ShutdownMode::Drain {
+            self.rx.close();
+        }
+        for _ in 0..SETTLE_QUEUE_MAX {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match self.rx.try_recv() {
+                Ok(c) => self.on_command(c),
+                Err(_) => break,
+            }
         }
         if !self.flush(deadline).await {
             r.timed_out = true;
@@ -1065,6 +1209,15 @@ impl<T: PullTransport> Driver<T> {
         let out = {
             let mut core = self.shared.core();
             core.buffer.clear();
+            // Nacks of the settle batch that were never sent end cleanly;
+            // only those in flight are abandoned (fenced) below.
+            if let Some(b) = self.settle.as_mut() {
+                for (verb, chunk) in b.unsent.drain(..) {
+                    if matches!(verb, Verb::Modack(_)) {
+                        core.leases.end_op(&chunk);
+                    }
+                }
+            }
             // Includes the nacks of a settle batch still in flight (dropped
             // by `finish`).
             core.leases.abandon_ops(Instant::now());

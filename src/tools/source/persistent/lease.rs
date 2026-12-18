@@ -72,8 +72,9 @@ pub(crate) struct LeaseParams {
     /// Total lease per message, counted from receipt.  No request ever sets
     /// a deadline past it, even when applied as late as its client deadline.
     pub max_lease: Duration,
-    /// Client deadline of one lease request (`settle_timeout`): bounds how
-    /// late a request may still be applied.
+    /// How late a lease request's outcome may still be accepted: the client
+    /// deadline (`settle_timeout`) plus the driver's transport backstop
+    /// grace.  Bounds how late a request may still be applied.
     pub request_timeout: Duration,
 }
 

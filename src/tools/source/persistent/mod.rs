@@ -178,9 +178,9 @@ pub struct PersistentConfig {
     pub pull_timeout: Duration,
     /// Lease sent to `modifyAckDeadline` on receipt and on every extension
     /// (default 60 s, `[10 s, 600 s]`), always capped by what is left of
-    /// `max_lease` minus `settle_timeout` (rounded down): no request sets a
-    /// deadline past `max_lease`, even if applied as late as its client
-    /// deadline.
+    /// `max_lease` minus `settle_timeout` and the 1 s transport backstop
+    /// (rounded down): no request sets a deadline past `max_lease`, even if
+    /// applied as late as its success is still accepted.
     #[serde(with = "duration_ms")]
     pub lease_extension: Duration,
     /// Extend once this fraction of the current lease has elapsed
@@ -190,7 +190,7 @@ pub struct PersistentConfig {
     /// after it the handle stops extending.
     #[serde(with = "duration_ms")]
     pub max_lease: Duration,
-    /// `modifyAckDeadline(min(lease_extension, max_lease - settle_timeout))`
+    /// `modifyAckDeadline(min(lease_extension, max_lease - settle_timeout - 1 s))`
     /// right after each pull (default true; none when that is 0).  Until it
     /// succeeds the lease is assumed to be 10 s.  A message the handle extended (receipt or periodic) and then
     /// hands out with `ack: manual` / `none` gets its deadline reset to 10 s
@@ -327,7 +327,12 @@ impl PersistentConfig {
             extension: self.lease_extension,
             refresh_ratio: self.lease_refresh_ratio,
             max_lease: self.max_lease,
-            request_timeout: self.settle_timeout,
+            // The latest a lease request's success is still accepted: the
+            // transport's own deadline plus `run_verb`'s backstop grace, so
+            // even a late success can never set a deadline past `max_lease`.
+            request_timeout: self
+                .settle_timeout
+                .saturating_add(driver::VERB_BACKSTOP_GRACE),
         }
     }
 }
@@ -581,6 +586,10 @@ pub(crate) struct Shared {
     shutdown_req: Mutex<Option<(ShutdownMode, Instant)>>,
     /// A janitor task is pruning ambiguity fences.
     janitor: AtomicBool,
+    /// Re-arms a sleeping janitor when a fence ending earlier than the one
+    /// it sleeps for was added.  Its own `Arc`, so the janitor can wait on
+    /// it without keeping [`Shared`] alive.
+    janitor_wake: Arc<Notify>,
     /// The final report, published by the driver.
     report: watch::Sender<Option<ShutdownReport>>,
 }
@@ -607,6 +616,7 @@ impl Shared {
             ops_done: Notify::new(),
             shutdown_req: Mutex::new(None),
             janitor: AtomicBool::new(false),
+            janitor_wake: Arc::new(Notify::new()),
             report: watch::channel(None).0,
         }
     }
@@ -640,24 +650,29 @@ impl Shared {
 /// Make sure a janitor prunes the ambiguity fences on time, even when the
 /// driver has exited.  At most one runs; it holds only a `Weak` reference
 /// and exits once no fence remains (or the source was dropped), so it never
-/// outlives the fences.  Outside a Tokio runtime fences are still pruned
+/// outlives the fences.  A running janitor is woken to re-arm its timer, so
+/// a newly added fence that ends earlier than the one it sleeps for is
+/// pruned on time too.  Outside a Tokio runtime fences are still pruned
 /// lazily by the next `modifyAckDeadline`.
 pub(crate) fn ensure_janitor(shared: &Arc<Shared>) {
     if shared.core().leases.next_fence_end().is_none() {
         return;
     }
     if shared.janitor.swap(true, Ordering::AcqRel) {
+        // Stored as a permit when the janitor is not waiting right now: it
+        // then re-reads the earliest fence end before sleeping again.
+        shared.janitor_wake.notify_one();
         return;
     }
     match tokio::runtime::Handle::try_current() {
         Ok(rt) => {
-            rt.spawn(janitor(Arc::downgrade(shared)));
+            rt.spawn(janitor(Arc::downgrade(shared), shared.janitor_wake.clone()));
         }
         Err(_) => shared.janitor.store(false, Ordering::Release),
     }
 }
 
-async fn janitor(shared: Weak<Shared>) {
+async fn janitor(shared: Weak<Shared>, wake: Arc<Notify>) {
     loop {
         let next = {
             let Some(shared) = shared.upgrade() else {
@@ -675,7 +690,10 @@ async fn janitor(shared: Weak<Shared>) {
                 }
             }
         };
-        tokio::time::sleep_until(next).await;
+        tokio::select! {
+            () = tokio::time::sleep_until(next) => {}
+            () = wake.notified() => {}
+        }
     }
 }
 
