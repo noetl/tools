@@ -567,8 +567,9 @@ pub(crate) struct Core {
     /// the shutdown's buffer release closed registration and not finished
     /// yet: the shutdown waits for them (within its deadline) before it
     /// releases the buffer.  Only settles naming at least one id
-    /// outstanding on this handle are registered (and counted); a settle
-    /// of foreign ids only is never waited for.
+    /// outstanding on this handle are registered (and counted), and only
+    /// until their local chunks are done; a settle of foreign ids only —
+    /// or the foreign chunks of a mixed one — is never waited for.
     pub direct_open: usize,
     /// The shutdown's buffer-release phase started: direct settles
     /// registered from now on are not waited for.
@@ -750,7 +751,11 @@ pub(crate) fn ensure_janitor(shared: &Arc<Shared>) {
     }
     match tokio::runtime::Handle::try_current() {
         Ok(rt) => {
-            rt.spawn(janitor(Arc::downgrade(shared), shared.janitor_wake.clone()));
+            // The guard is created here, outside the future: a task the
+            // runtime drops without polling it (it is shutting down)
+            // still resets the flag.
+            let flag = JanitorFlag(Some(Arc::downgrade(shared)));
+            rt.spawn(janitor(flag, shared.janitor_wake.clone()));
         }
         Err(_) => shared.janitor.store(false, Ordering::Release),
     }
@@ -764,10 +769,26 @@ pub(crate) fn fences_changed(shared: &Shared) {
     }
 }
 
-async fn janitor(shared: Weak<Shared>, wake: Arc<Notify>) {
+/// Owned by a janitor task: resets `Shared::janitor` when the task ends
+/// without clearing it itself — cancelled, or dropped unpolled by a runtime
+/// shutting down — so a later fence can start a new janitor instead of the
+/// flag staying set (and fences piling up) forever.  Disarmed when the
+/// janitor clears the flag under the core lock, so it never clears the
+/// flag of a janitor started after that.
+struct JanitorFlag(Option<Weak<Shared>>);
+
+impl Drop for JanitorFlag {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take().and_then(|w| w.upgrade()) {
+            shared.janitor.store(false, Ordering::Release);
+        }
+    }
+}
+
+async fn janitor(mut flag: JanitorFlag, wake: Arc<Notify>) {
     loop {
         let next = {
-            let Some(shared) = shared.upgrade() else {
+            let Some(shared) = flag.0.as_ref().and_then(Weak::upgrade) else {
                 return;
             };
             let mut core = shared.core();
@@ -778,6 +799,7 @@ async fn janitor(shared: Weak<Shared>, wake: Arc<Notify>) {
                     // Cleared under the core lock: a fence recorded after
                     // this sees `false` and starts a new janitor.
                     shared.janitor.store(false, Ordering::Release);
+                    flag.0 = None;
                     return;
                 }
             }
@@ -1269,8 +1291,14 @@ impl<T: PullTransport> PersistentHandle<T> {
     /// `modifyAckDeadline` of those ids, queued, in flight or direct.  A
     /// positive one with an unknown outcome fences its ids.  A nack of an id
     /// still under an ambiguity fence is sent anyway, but reported as
-    /// failed: the earlier request may still apply after it.  Every chunk
-    /// is sent; the statistics follow the driver's rules (`acked` /
+    /// failed: the earlier request may still apply after it.  The chunks
+    /// are attempted sequentially within `deadline` — those of the ids
+    /// `tracked` registered first, then the foreign ones, in separate
+    /// chunks — and the remaining chunks fail without being sent once it
+    /// has passed.  `tracked` is dropped (ending its `Core::direct_open`
+    /// count) as soon as its local chunks are done, so a stalled foreign
+    /// chunk never holds up a shutdown.  The statistics follow the
+    /// driver's rules (`acked` /
     /// `nacked` / `fenced_nacks` per id of a successful chunk,
     /// `settle_errors` per failed chunk, `unknown_settles` per id not
     /// outstanding here).  `prior`: an error the driver already reported
@@ -1349,10 +1377,31 @@ impl<T: PullTransport> PersistentHandle<T> {
                 }));
             }
         };
-        // 2. Every chunk, in order, within the deadline.
+        // 2. The chunks, in order, within the deadline: those of the ids
+        //    this settle registered locally first, then the foreign ones
+        //    (never in the same chunk).  Once the local chunks are done the
+        //    guard is dropped, so the shutdown stops waiting for this
+        //    settle even while foreign chunks are still being sent.
         let t = self.transport.clone();
+        let (chunks, n_local) = match tracked.as_ref() {
+            Some(tr) => {
+                let mine: HashSet<&str> = tr.ids.iter().map(String::as_str).collect();
+                let (local, foreign): (Vec<String>, Vec<String>) =
+                    ids.into_iter().partition(|id| mine.contains(id.as_str()));
+                let mut chunks = t.chunk_ack_ids(&local);
+                let n_local = chunks.len();
+                chunks.extend(t.chunk_ack_ids(&foreign));
+                (chunks, n_local)
+            }
+            None => (t.chunk_ack_ids(&ids), 0),
+        };
         let mut first_err: Option<String> = None;
-        for chunk in t.chunk_ack_ids(&ids) {
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            if i >= n_local {
+                // Every local registration is resolved (any left over — not
+                // named in this call — ends as failed, as at the end).
+                drop(tracked.take());
+            }
             // The time left is handed to the transport as its own (stage-
             // aware) deadline rather than imposed from outside, so running
             // out of it before anything was sent (credentials) is not
@@ -1483,7 +1532,8 @@ impl<T: PullTransport> PersistentHandle<T> {
                     // owned and waited for: a foreign id (settled here for
                     // another handle) cannot restore anything in the local
                     // buffer, so the shutdown never waits for it.  Every
-                    // id is still sent and counted below.
+                    // id is still attempted and counted below (local ones
+                    // first, in their own chunks).
                     let local: Vec<String> = if core.finished {
                         Vec::new()
                     } else {

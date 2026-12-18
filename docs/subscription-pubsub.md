@@ -637,9 +637,14 @@ what arrives, extends leases and forwards acks.
   (within their own deadline) for room, and get an error saying nothing was
   sent if none frees up in time.  After shutdown, `ack` calls Pub/Sub
   directly, so a late ack is never refused; those calls go through the
-  same per-id ordering and fences as the driver (below), every chunk is
-  sent, and they update `acked`, `nacked`, `fenced_nacks`, `settle_errors`
-  and `unknown_settles` by the same rules.
+  same per-id ordering and fences as the driver (below).  Their chunks are
+  attempted sequentially within the caller's deadline — those of ids still
+  outstanding on this handle first, then foreign ids in their own chunks —
+  and once that deadline has passed the remaining chunks fail without being
+  sent.  A `NackBuffered` shutdown waits only for the local chunks, never
+  for the foreign ones.  These calls update `acked`, `nacked`,
+  `fenced_nacks`, `settle_errors` and `unknown_settles` by the same rules,
+  and the caller gets the combined outcome of all its chunks.
 - **modAck ordering.**  Every `modifyAckDeadline` — the receipt modAck and
   extensions, the handle's own releases (`max_lease` nacks, `manual` /
   `none` resets), every `ack(.., nack)` with or without a delay, and direct
@@ -873,8 +878,9 @@ shutting down, the task is cancelled and the leases simply expire:
 at-least-once still holds.  A driver task that ends unexpectedly (cancelled
 with its runtime, or a panic) still drops its buffered messages and its
 leases locally — only messages handed off to a live pending settle are
-kept — so a handle retained elsewhere holds no payloads and its gauges
-return to zero.
+kept — so a handle retained elsewhere holds no payloads: its
+`buffered_messages` returns to zero at once, while `outstanding_messages` /
+`outstanding_bytes` can stay nonzero until those live hand-offs resolve.
 
 ### `stats()` and `health()`
 

@@ -4283,3 +4283,132 @@ async fn partially_completed_multi_chunk_ack_resends_only_unresolved_ids() {
     assert!(core.leases.is_empty());
     assert_eq!(core.leases.inflight_len(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Codex review round 11 regressions (noetl/tools#143)
+// ---------------------------------------------------------------------------
+
+/// Codex review round 11 P2-1: a multi-chunk direct ack mixing a local
+/// buffered id with foreign ids, made while a `NackBuffered` shutdown is
+/// still flushing driver-owned work.  The local id is sent first, in its
+/// own chunk; once it resolves the settle stops counting as local work, so
+/// a later foreign-only chunk that stalls near `settle_timeout` does not
+/// hold up the shutdown: the other buffered message is released well
+/// before the deadline.  The caller still gets the combined outcome.
+#[tokio::test(start_paused = true)]
+async fn mixed_multi_chunk_direct_settle_stalled_foreign_chunk_is_not_waited_for() {
+    let fake = Fake::with_idle(ms(50));
+    let t0 = Instant::now();
+    let (h, shared, slow_ack, stop) = shutdown_flushing_with_buffered(&fake, s(5)).await;
+    fake.chunk.store(1, Ordering::SeqCst);
+    // Sent in order `b`, `f1`, `f2`: `f2` stalls for 9 s.
+    fake.ack_delays.lock().unwrap().extend([ms(0), ms(0), s(9)]);
+    let direct = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["f1", "b", "f2"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    {
+        let core = shared.core();
+        assert!(core.direct_owned.is_empty(), "`b` resolved");
+        assert_eq!(core.direct_open, 0, "no local work left");
+    }
+    let sent = fake.acks();
+    assert_eq!(
+        sent[sent.len() - 3..].to_vec(),
+        vec![ids(&["b"]), ids(&["f1"]), ids(&["f2"])],
+        "the local chunk first, foreign ids in their own chunks"
+    );
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert!(!direct.is_finished(), "the foreign chunk is still stalled");
+    assert!(t0.elapsed() < s(3), "not held up: {:?}", t0.elapsed());
+    assert!(!r.timed_out, "{r:?}");
+    assert_eq!(zero_modacks(&fake, "b"), 0, "acked, not released");
+    assert_eq!(zero_modacks(&fake, "c"), 1, "released in time");
+    assert_eq!(r.nacked_buffered, 1, "{r:?}");
+    assert_eq!((r.nack_errors, r.left_to_direct_settles), (0, 0), "{r:?}");
+    direct.await.unwrap().unwrap();
+    let core = shared.core();
+    assert_eq!(core.stats.acked, 4, "a, b, f1, f2: {:?}", core.stats);
+    assert_eq!(core.stats.unknown_settles, 2, "{:?}", core.stats);
+    assert!(core.direct_owned.is_empty());
+    assert_eq!(core.direct_open, 0);
+    assert!(core.leases.is_empty());
+}
+
+/// Codex review round 11 P2-1: the combined outcome is preserved — a
+/// failed foreign chunk after a confirmed local one still fails the call.
+#[tokio::test(start_paused = true)]
+async fn mixed_multi_chunk_direct_settle_reports_a_failed_foreign_chunk() {
+    let fake = Fake::with_idle(ms(50));
+    let (h, shared, slow_ack, stop) = shutdown_flushing_with_buffered(&fake, s(5)).await;
+    fake.chunk.store(1, Ordering::SeqCst);
+    fake.ack_delays.lock().unwrap().extend([ms(0), ms(0)]);
+    fake.ack_results
+        .lock()
+        .unwrap()
+        .extend([Ok(()), Err(unavailable())]);
+    let res = h.ack(&ids(&["f", "b"]), AckDisposition::Ack).await;
+    assert!(res.is_err(), "the foreign chunk failed: {res:?}");
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert!(!r.timed_out, "{r:?}");
+    assert_eq!(zero_modacks(&fake, "b"), 0, "`b` was confirmed");
+    assert_eq!(zero_modacks(&fake, "c"), 1);
+    let core = shared.core();
+    assert_eq!(core.stats.settle_errors, 1, "{:?}", core.stats);
+    assert!(core.direct_owned.is_empty());
+    assert_eq!(core.direct_open, 0);
+}
+
+/// Codex review round 11 P3-1: the driver's runtime is destroyed while a
+/// positive `modifyAckDeadline` is in flight and a handle is retained.  The
+/// driver's teardown fences the abandoned request and starts a janitor on
+/// the runtime being destroyed, which drops it unpolled: the janitor flag
+/// is reset anyway, so a later fence starts a new janitor that prunes it.
+#[test]
+fn janitor_dropped_by_its_runtime_shutting_down_resets_its_flag() {
+    let fake = Fake::with_idle(s(30));
+    fake.script(0, Ok(msgs(&["a"])));
+    // The receipt modAck (positive) stalls: in flight at the shutdown.
+    fake.delay_modacks(&[60_000]);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let (h, shared) = rt.block_on(async {
+        let (h, shared) = start_shared(&fake, PersistentConfig::default());
+        settle_for(10).await;
+        assert!(fake
+            .modack_events("a")
+            .iter()
+            .any(|(_, done, secs)| !*done && *secs > 0));
+        assert!(!shared.janitor.load(Ordering::Acquire));
+        (h, shared)
+    });
+    drop(rt);
+    assert!(
+        shared.core().leases.next_fence_end().is_some(),
+        "the abandoned modAck is fenced"
+    );
+    assert!(
+        !shared.janitor.load(Ordering::Acquire),
+        "the unpolled janitor reset its flag"
+    );
+    // A later runtime: a new janitor starts and prunes the fence on time.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        ensure_janitor(&shared);
+        assert!(shared.janitor.load(Ordering::Acquire), "a new janitor");
+        settle_for(3_600_000).await;
+        assert!(shared.core().leases.next_fence_end().is_none(), "pruned");
+        assert!(!shared.janitor.load(Ordering::Acquire), "and exited");
+    });
+    drop(h);
+}
