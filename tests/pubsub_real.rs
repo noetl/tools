@@ -1,10 +1,22 @@
-//! Live checks of the `subscription` tool against **real** Google Pub/Sub
-//! (noetl/tools#143): a floor probe (`timeout_ms: 1000` must still wait for
-//! a message published 2 s into the poll, noetl/tools#57) → `publish` →
-//! `poll` (`ack: defer`) → `extend` (`modifyAckDeadline`) and a hold past the
-//! subscription's ack deadline → `ack` → watch for redelivery.
+//! Live checks against **real** Google Pub/Sub (noetl/tools#143).  Two tests:
 //!
-//! Ignored by default.  With `--ignored`, the test prints a note and passes
+//! - `real_pubsub_publish_poll_extend_ack` — the bounded `subscription` tool:
+//!   a floor probe (`timeout_ms: 1000` must still wait for a message published
+//!   2 s into the poll, noetl/tools#57) → `publish` → `poll` (`ack: defer`) →
+//!   `extend` (`modifyAckDeadline`) and a hold past the subscription's ack
+//!   deadline → `ack` → watch for redelivery.
+//! - `real_pubsub_persistent_receive_ack_shutdown` — the persistent source
+//!   (`build_persistent_source`, REST long-pull): receive latency with 1 s
+//!   polls → automatic lease extension held past the ack deadline with no
+//!   manual `extend` → ack without redelivery → shutdown releases buffered
+//!   messages (`modifyAckDeadline 0`), which a bounded tool poll then sees
+//!   long before their extended lease would have lapsed.
+//!
+//! Both share the subscription, so each takes a process-wide lock first
+//! (`SERIAL`); `--test-threads=1` is still recommended so their output does
+//! not interleave.
+//!
+//! Ignored by default.  With `--ignored`, each test prints a note and passes
 //! when **none** of the three required variables is set (the optional
 //! variables are then not read at all).  When all three are set it panics if
 //! `PUBSUB_EMULATOR_HOST` is set too, or if an optional timing variable is not
@@ -51,18 +63,29 @@
 //! See `docs/subscription-pubsub.md` ("Tests") for setup and IAM.
 //!
 //! ```text
-//! cargo test --locked --test pubsub_real -- --ignored --nocapture
+//! cargo test --locked --test pubsub_real -- --ignored --nocapture --test-threads=1
 //! ```
 
 #![cfg(feature = "pubsub")]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use noetl_tools::tools::SubscriptionTool;
+use noetl_tools::tools::source::{
+    AckDisposition, AckMode, PersistentConfig, PersistentSource, PollOptions, ShutdownMode,
+    SourceHealth,
+};
+use noetl_tools::tools::{build_persistent_source, SubscriptionConfig, SubscriptionTool};
 use noetl_tools::{ExecutionContext, Tool, ToolConfig};
 use serde_json::{json, Value};
+
+/// Both tests use the same subscription and libtest runs tests in parallel:
+/// each one holds this lock for its whole run.
+fn serial() -> &'static tokio::sync::Mutex<()> {
+    static SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 /// Attribute carrying the per-run marker.
 const MARKER_ATTR: &str = "noetl_test_run";
@@ -636,6 +659,7 @@ async fn await_delivery(
 #[tokio::test]
 #[ignore = "needs real Google Pub/Sub (NOETL_TOOLS_REAL_PUBSUB_*, see docs)"]
 async fn real_pubsub_publish_poll_extend_ack() {
+    let _serial = serial().lock().await;
     let e = env_or_skip!();
     let conn = Conn::new(&e);
     let run_id = format!("noetl-tools-143-{}", uuid::Uuid::new_v4().simple());
@@ -876,4 +900,330 @@ async fn real_pubsub_publish_poll_extend_ack() {
     if !redelivered_once.is_empty() {
         eprintln!("redelivered once after ack (tolerated): seq {redelivered_once:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent source (noetl/tools#143)
+// ---------------------------------------------------------------------------
+
+/// Lease the persistent handle sets on receipt and on every extension.
+const PERSIST_LEASE_SECS: u64 = 20;
+/// Total lease per message on the persistent handle.  Foreign messages it
+/// hands out are extended until then and then left to expire.
+const PERSIST_MAX_LEASE_SECS: u64 = 120;
+/// `timeout_ms` of every persistent poll (no 5 s floor: it is a local buffer).
+const PERSIST_POLL_TIMEOUT_MS: u64 = 1000;
+/// Bound of one persistent `defer` poll: the wait plus 1 s (the slot rule).
+const PERSIST_POLL_BOUND_MS: u64 = PERSIST_POLL_TIMEOUT_MS + 1000;
+/// Hold the handed-out messages this long without any manual `extend`: past
+/// the 10 s subscription ack deadline and past one 20 s lease, so only the
+/// handle's automatic extensions can keep them from coming back.
+const PERSIST_HOLD_MS: u64 = 25_000;
+/// Messages released at shutdown must be redelivered within this long (well
+/// before the 20 s extended lease would have lapsed).
+const PERSIST_RELEASE_SEEN_MS: u64 = 15_000;
+/// Budget of the persistent handle's shutdown.
+const PERSIST_SHUTDOWN_SECS: u64 = 10;
+/// Sequence numbers published for the shutdown check.
+const PERSIST_RELEASE_SEQS: [u64; 2] = [10, 11];
+
+/// Shuts the persistent handle down when the test fails, on a separate
+/// thread with its own runtime (`Drop` cannot await).  The test runs on a
+/// multi-thread runtime, so the driver task keeps running meanwhile.  On
+/// success the test has already shut the handle down.
+struct PersistentGuard {
+    src: Arc<dyn PersistentSource>,
+}
+
+impl Drop for PersistentGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let src = self.src.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pubsub-real-persistent-cleanup".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        eprintln!("cleanup: could not build a runtime ({e})");
+                        return;
+                    }
+                };
+                let r =
+                    rt.block_on(src.shutdown(ShutdownMode::NackBuffered, Duration::from_secs(5)));
+                eprintln!(
+                    "cleanup: persistent handle shut down (released {}, timed out: {})",
+                    r.nacked_buffered, r.timed_out
+                );
+            });
+        match spawned {
+            Ok(h) => {
+                if h.join().is_err() {
+                    eprintln!("cleanup: the persistent cleanup thread panicked");
+                }
+            }
+            Err(e) => eprintln!("cleanup: could not start the persistent cleanup thread ({e})"),
+        }
+    }
+}
+
+/// One persistent `ack: defer` poll with `timeout_ms: 1000`.  Own ack ids go
+/// straight into the guard; foreign messages are counted and never settled.
+/// Asserts the defer result shape and the per-poll bound.
+async fn persistent_poll(src: &dyn PersistentSource, guard: &AckGuard, slack_ms: u64) -> Polled {
+    let opts = PollOptions::new(
+        Some(BATCH as u32),
+        Some(PERSIST_POLL_TIMEOUT_MS),
+        AckMode::Defer,
+    );
+    let start = Instant::now();
+    let out = src
+        .poll(&opts)
+        .await
+        .unwrap_or_else(|e| panic!("persistent poll failed: {e}"));
+    let elapsed = start.elapsed();
+    let mut own = Vec::new();
+    for m in &out.messages {
+        let v = serde_json::to_value(m).expect("message serializes");
+        if let (Some(seq), Some(id)) = (own_seq(&v, &guard.run_id), m.ack_id.as_deref()) {
+            guard.add(id);
+            own.push((seq, id.to_string()));
+        }
+    }
+    assert!(!out.acked, "defer poll must not ack");
+    assert!(out.ack_error.is_none());
+    for (_, id) in &own {
+        assert!(
+            out.ack_ids.contains(id),
+            "own message's ack_id is missing from the outcome's ack_ids"
+        );
+    }
+    let bound = Duration::from_millis(PERSIST_POLL_BOUND_MS + slack_ms);
+    assert!(
+        elapsed <= bound,
+        "persistent poll took {elapsed:?}, over the {bound:?} bound (timeout_ms + 1 s + \
+         NOETL_TOOLS_REAL_PUBSUB_LATENCY_SLACK_MS)"
+    );
+    Polled {
+        own,
+        total: out.messages.len(),
+        elapsed,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs real Google Pub/Sub (NOETL_TOOLS_REAL_PUBSUB_*, see docs)"]
+async fn real_pubsub_persistent_receive_ack_shutdown() {
+    let _serial = serial().lock().await;
+    let e = env_or_skip!();
+    let conn = Conn::new(&e);
+    let run_id = format!("noetl-tools-143p-{}", uuid::Uuid::new_v4().simple());
+    let auth = if e.token.is_some() { "token" } else { "ADC" };
+    eprintln!("real Pub/Sub persistent run {run_id} (auth: {auth})");
+    let guard = AckGuard {
+        conn: conn.clone(),
+        run_id: run_id.clone(),
+        pending: Arc::new(Mutex::new(BTreeSet::new())),
+    };
+    let slack = e.latency_slack_ms;
+    let deadline = Duration::from_millis(e.deadline_ms);
+
+    // (1) Build the handle: real endpoint, ADC or the token alias.
+    let cfg: SubscriptionConfig =
+        serde_json::from_value(conn.base("poll")).expect("subscription config");
+    let mut pc = PersistentConfig::default();
+    pc.max_outstanding_messages = 20;
+    pc.lease_extension = Duration::from_secs(PERSIST_LEASE_SECS);
+    pc.max_lease = Duration::from_secs(PERSIST_MAX_LEASE_SECS);
+    let src = build_persistent_source(&cfg, &conn.ctx, pc)
+        .unwrap_or_else(|err| panic!("build_persistent_source failed: {err}"));
+    let pguard = PersistentGuard { src: src.clone() };
+    let mut saw_connected = false;
+
+    // (2) Receive latency: publish N messages, drain with 1 s polls.
+    let main: Vec<u64> = (0..N).collect();
+    let p = conn
+        .publish(&run_id, &main)
+        .await
+        .unwrap_or_else(|err| panic!("publish failed: {err}"));
+    let published_at = Instant::now();
+    assert_eq!(p["published_count"], json!(N), "publish result: {p}");
+    let mut latest: BTreeMap<u64, String> = BTreeMap::new();
+    let mut delivered: BTreeMap<u64, Instant> = BTreeMap::new();
+    let mut polls = 0u32;
+    while main.iter().any(|s| !delivered.contains_key(s)) && published_at.elapsed() < deadline {
+        let p = persistent_poll(&*src, &guard, slack).await;
+        polls += 1;
+        record(&p.own, &mut latest, &mut delivered);
+        saw_connected |= src.health() == SourceHealth::Connected;
+        if p.total == 0 {
+            continue;
+        }
+        eprintln!(
+            "persistent poll: {} own, {} foreign, {:?}",
+            p.own.len(),
+            p.total - p.own.len(),
+            p.elapsed
+        );
+    }
+    let missing: Vec<u64> = main
+        .iter()
+        .copied()
+        .filter(|s| !delivered.contains_key(s))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "own messages {missing:?} were not delivered by the persistent source within {} ms \
+         of their publish ({polls} polls; health {:?}, stats {:?})",
+        e.deadline_ms,
+        src.health(),
+        src.stats()
+    );
+    eprintln!(
+        "persistent delivery: all {N} own message(s) after {:?}, {polls} polls",
+        published_at.elapsed()
+    );
+
+    // (3) Automatic lease extension: hold past the 10 s ack deadline and
+    // past one 20 s lease with no manual extend; nothing may come back.
+    let ext_before = src.stats().lease_extensions;
+    let hold_start = Instant::now();
+    while hold_start.elapsed() < Duration::from_millis(PERSIST_HOLD_MS) {
+        let p = persistent_poll(&*src, &guard, slack).await;
+        saw_connected |= src.health() == SourceHealth::Connected;
+        assert!(
+            p.own.is_empty(),
+            "own messages {:?} came back {:?} into the hold: the persistent source did not \
+             keep their leases extended (stats {:?})",
+            p.own.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            hold_start.elapsed(),
+            src.stats()
+        );
+    }
+    let st = src.stats();
+    assert!(
+        st.lease_extensions > ext_before,
+        "no automatic lease extension during the {PERSIST_HOLD_MS} ms hold: {st:?}"
+    );
+    assert_eq!(
+        st.lease_extension_errors, 0,
+        "lease extensions failed: {st:?}"
+    );
+    eprintln!(
+        "hold: {PERSIST_HOLD_MS} ms without redelivery, {} lease extension(s)",
+        st.lease_extensions - ext_before
+    );
+
+    // (4) Ack through the handle; watch for redelivery via the same handle.
+    // At-least-once delivery (exactly-once off): one redelivery of an acked
+    // message is tolerated and re-acked, a second one fails the test.
+    let own_ids: Vec<String> = latest.values().cloned().collect();
+    let r = src
+        .ack(&own_ids, AckDisposition::Ack)
+        .await
+        .unwrap_or_else(|err| panic!("persistent ack failed: {err}"));
+    assert_eq!(r.disposed, own_ids.len(), "ack report: {r:?}");
+    assert!(r.errors.is_empty());
+    guard.remove(&own_ids);
+    let watch_until = after(
+        Instant::now(),
+        Duration::from_millis(e.redelivery_window_ms),
+        "NOETL_TOOLS_REAL_PUBSUB_REDELIVERY_WINDOW_MS",
+    );
+    let mut redelivered_once: BTreeSet<u64> = BTreeSet::new();
+    while Instant::now() < watch_until {
+        let p = persistent_poll(&*src, &guard, slack).await;
+        if p.own.is_empty() {
+            continue;
+        }
+        for (seq, _) in &p.own {
+            assert!(
+                redelivered_once.insert(*seq),
+                "own message seq {seq} was redelivered again after being re-acked through \
+                 the persistent handle: the ack is not effective"
+            );
+            eprintln!("note: own message seq {seq} redelivered after its ack; re-acking it");
+        }
+        let ids: Vec<String> = p.own.iter().map(|(_, id)| id.clone()).collect();
+        src.ack(&ids, AckDisposition::Ack)
+            .await
+            .unwrap_or_else(|err| panic!("persistent re-ack failed: {err}"));
+        guard.remove(&ids);
+    }
+
+    // (5) Shutdown releases buffered messages: publish two more, wait (no
+    // polling) until they are buffered, shut down, then a bounded tool poll
+    // must see them long before their 20 s extended lease would lapse.
+    let p = conn
+        .publish(&run_id, &PERSIST_RELEASE_SEQS)
+        .await
+        .unwrap_or_else(|err| panic!("publish failed: {err}"));
+    assert_eq!(p["published_count"], json!(PERSIST_RELEASE_SEQS.len()));
+    let published_at = Instant::now();
+    while src.stats().buffered_messages < PERSIST_RELEASE_SEQS.len() as u64
+        && published_at.elapsed() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let buffered = src.stats().buffered_messages;
+    assert!(
+        buffered >= PERSIST_RELEASE_SEQS.len() as u64,
+        "only {buffered} message(s) buffered {:?} after publishing {}",
+        published_at.elapsed(),
+        PERSIST_RELEASE_SEQS.len()
+    );
+    let report = src
+        .shutdown(
+            ShutdownMode::NackBuffered,
+            Duration::from_secs(PERSIST_SHUTDOWN_SECS),
+        )
+        .await;
+    eprintln!("shutdown report: {report:?}");
+    assert!(
+        report.nacked_buffered >= PERSIST_RELEASE_SEQS.len() as u64,
+        "{report:?}"
+    );
+    assert_eq!(report.nack_errors, 0, "{report:?}");
+    assert!(!report.timed_out, "{report:?}");
+    assert!(!report.repeat);
+    let again = src
+        .shutdown(ShutdownMode::NackBuffered, Duration::from_secs(1))
+        .await;
+    assert!(again.repeat, "second shutdown must report repeat");
+    assert_eq!(src.health(), SourceHealth::ShutDown);
+    assert!(saw_connected, "health() was never Connected during the run");
+
+    let released_at = Instant::now();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    while seen.len() < PERSIST_RELEASE_SEQS.len()
+        && released_at.elapsed() < Duration::from_millis(PERSIST_RELEASE_SEEN_MS)
+    {
+        let p = poll(&guard, POLL_FLOOR_MS, slack).await;
+        if p.own.is_empty() {
+            continue;
+        }
+        let ids: Vec<String> = p.own.iter().map(|(_, id)| id.clone()).collect();
+        seen.extend(p.own.iter().map(|(s, _)| *s));
+        conn.ack(&ids)
+            .await
+            .unwrap_or_else(|err| panic!("ack of released messages failed: {err}"));
+        guard.remove(&ids);
+    }
+    let want: BTreeSet<u64> = PERSIST_RELEASE_SEQS.into_iter().collect();
+    assert!(
+        want.is_subset(&seen),
+        "released messages {:?} were not redelivered within {PERSIST_RELEASE_SEEN_MS} ms of \
+         the shutdown (seen {seen:?}): modifyAckDeadline 0 did not take effect",
+        want.difference(&seen).collect::<Vec<_>>()
+    );
+    eprintln!(
+        "shutdown release: both messages redelivered after {:?}",
+        released_at.elapsed()
+    );
+    drop(pguard);
 }

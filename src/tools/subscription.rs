@@ -89,7 +89,11 @@ use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
 
-use super::source::{AckDisposition, PollOptions, PollOutcome, SourceClient};
+use std::sync::Arc;
+
+use super::source::{
+    AckDisposition, PersistentConfig, PersistentSource, PollOptions, PollOutcome, SourceClient,
+};
 
 // ---------------------------------------------------------------------------
 // Config
@@ -1001,6 +1005,59 @@ pub fn build_source(
         _ => Err(ToolError::Configuration(format!(
             "Unknown or unavailable subscription source. Available: {}",
             available_sources()
+        ))),
+    }
+}
+
+/// Build a persistent (continuously pulling) source — noetl/tools#143.
+///
+/// Only `source: pubsub` is supported (REST long-pull; feature `pubsub`,
+/// on by default).  Other sources, and builds without `pubsub`, return
+/// [`ToolError::Configuration`].  Reads the same connection fields as
+/// [`build_source`] (`subscription` / `project` / `endpoint` / `auth`);
+/// poll-only fields (`batch` / `timeout_ms` / `ack`) are ignored here — they
+/// are per-[`poll`](SourceClient::poll) options.  `persistent` is clamped
+/// into its documented ranges ([`PersistentConfig::validated`]).
+///
+/// Construction does no I/O; the first pull happens in the driver task this
+/// spawns, so it must be called inside a Tokio runtime (otherwise a
+/// `Configuration` error, never a panic).  Call
+/// [`PersistentSource::shutdown`] before dropping the handle; a dropped
+/// handle releases its buffer in the background within 2 s.
+///
+/// Nothing changes for existing callers: [`build_source`], the
+/// `subscription` tool and [`SubscriptionConfig`] are untouched.
+pub fn build_persistent_source(
+    cfg: &SubscriptionConfig,
+    ctx: &ExecutionContext,
+    persistent: PersistentConfig,
+) -> Result<Arc<dyn PersistentSource>, ToolError> {
+    #[cfg(not(feature = "pubsub"))]
+    let _ = (ctx, &persistent);
+    match cfg.source.as_str() {
+        #[cfg(feature = "pubsub")]
+        "pubsub" => {
+            let subscription = pubsub_ops::resolve_subscription(cfg)?;
+            let client = pubsub_ops::client(cfg, ctx)?;
+            // The settle client's connect stage is sized from the (clamped)
+            // settle_timeout the driver will use.
+            let settle_timeout = persistent.clone().validated().0.settle_timeout;
+            let transport =
+                super::source::pubsub::RestLongPull::new(Arc::new(client), subscription)
+                    .for_settle_timeout(settle_timeout);
+            super::source::persistent::spawn(transport, persistent)
+        }
+        kind @ ("nats" | "timer" | "kafka") => Err(ToolError::Configuration(format!(
+            "subscription[{}] does not support persistent mode (only pubsub does)",
+            kind
+        ))),
+        _ => Err(ToolError::Configuration(format!(
+            "Unknown or unavailable subscription source for persistent mode. Available: {}",
+            if cfg!(feature = "pubsub") {
+                "pubsub"
+            } else {
+                "none (this build has no pubsub feature)"
+            }
         ))),
     }
 }
@@ -3874,6 +3931,405 @@ mod tests {
             .await
             .expect("post-ack poll");
         assert_eq!(after.data.unwrap()["count"], 0);
+    }
+
+    // -----------------------------------------------------------------
+    // build_persistent_source (noetl/tools#143)
+    // -----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn build_persistent_source_rejects_non_pubsub_sources() {
+        let ctx = ExecutionContext::default();
+        for kind in ["nats", "timer", "kafka"] {
+            let cfg = cfg_from(serde_json::json!({ "source": kind }));
+            let Err(e) = build_persistent_source(&cfg, &ctx, PersistentConfig::default()) else {
+                panic!("{kind} accepted");
+            };
+            assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+            assert!(
+                e.to_string().contains(&format!(
+                    "subscription[{kind}] does not support persistent mode"
+                )),
+                "{e}"
+            );
+        }
+        // An unknown (possibly credential-bearing) kind is never echoed.
+        let cfg = cfg_from(serde_json::json!({ "source": "https://u:SECRETQ@h/" }));
+        let Err(e) = build_persistent_source(&cfg, &ctx, PersistentConfig::default()) else {
+            panic!("unknown source accepted");
+        };
+        assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+        assert!(!e.to_string().contains("SECRETQ"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[test]
+    fn build_persistent_source_outside_runtime_is_config_error() {
+        let cfg = cfg_from(serde_json::json!({
+            "source": "pubsub", "endpoint": "localhost:8085",
+            "subscription": "projects/p/subscriptions/sub",
+        }));
+        let Err(e) = build_persistent_source(
+            &cfg,
+            &ExecutionContext::default(),
+            PersistentConfig::default(),
+        ) else {
+            panic!("built outside a runtime");
+        };
+        assert!(matches!(e, ToolError::Configuration(_)), "{e}");
+        assert!(e.to_string().contains("Tokio runtime"), "{e}");
+    }
+
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn build_persistent_source_validates_config_like_build_source() {
+        let ctx = ExecutionContext::default();
+        for bad in [
+            serde_json::json!({ "source": "pubsub" }),
+            serde_json::json!({ "source": "pubsub", "subscription": "sub" }),
+            serde_json::json!({ "source": "pubsub", "subscription": "projects/p/subscriptions/a/b" }),
+            serde_json::json!({ "source": "pubsub", "endpoint": "  ",
+                                "subscription": "projects/p/subscriptions/sub" }),
+        ] {
+            let cfg = cfg_from(bad.clone());
+            let Err(e) = build_persistent_source(&cfg, &ctx, PersistentConfig::default()) else {
+                panic!("accepted {bad}");
+            };
+            assert!(matches!(e, ToolError::Configuration(_)), "{bad}: {e}");
+        }
+    }
+
+    /// End to end against a local mock in emulator mode: receive (with the
+    /// receipt modAck) → poll(defer) → ack → shutdown, plus the release
+    /// (`modifyAckDeadline 0`) of a still-buffered message at shutdown.
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn build_persistent_source_end_to_end_against_mock() {
+        use crate::tools::source::{AckMode, ShutdownMode, SourceHealth};
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sub = "projects/p/subscriptions/sub";
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:pull")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "receivedMessages": [
+                    { "ackId": "a1", "message": { "messageId": "1", "data": "eyJ4IjoxfQ==" } },
+                    { "ackId": "a2", "message": { "messageId": "2", "data": "eA==" } },
+                ]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        // Later pulls: an idle long-poll answering empty.
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:pull")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({}))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        for verb in ["acknowledge", "modifyAckDeadline"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/v1/{sub}:{verb}")))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+        }
+
+        let cfg = cfg_from(serde_json::json!({
+            "source": "pubsub", "endpoint": server.uri(), "subscription": sub,
+            // Poll-only fields are ignored by the persistent builder.
+            "batch": 1, "timeout_ms": 1, "ack": "on_success",
+        }));
+        let src = build_persistent_source(
+            &cfg,
+            &ExecutionContext::default(),
+            PersistentConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(src.source_name(), "pubsub");
+        let out = src
+            .as_source_client()
+            .poll(&PollOptions::new(Some(1), Some(5000), AckMode::Defer))
+            .await
+            .unwrap();
+        assert_eq!(out.count(), 1);
+        assert_eq!(out.messages[0].data, serde_json::json!({ "x": 1 }));
+        assert_eq!(out.ack_ids, vec!["a1"]);
+        assert_eq!(src.health(), SourceHealth::Connected);
+        let r = src.ack(&out.ack_ids, AckDisposition::Ack).await.unwrap();
+        assert_eq!(r.disposed, 1);
+        let report = src
+            .shutdown(ShutdownMode::NackBuffered, Duration::from_secs(5))
+            .await;
+        assert_eq!(report.nacked_buffered, 1, "{report:?}");
+        assert_eq!((report.nack_errors, report.unsettled_released), (0, 0));
+        assert!(!report.timed_out, "{report:?}");
+        assert_eq!(src.health(), SourceHealth::ShutDown);
+
+        // Request sequence: pull, receipt modAck(60) for both, ack a1,
+        // release a2 with modifyAckDeadline 0.
+        let reqs = server.received_requests().await.unwrap();
+        let bodies: Vec<(String, serde_json::Value)> = reqs
+            .iter()
+            .map(|r| {
+                (
+                    r.url.path().rsplit(':').next().unwrap().to_string(),
+                    serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null),
+                )
+            })
+            .collect();
+        assert_eq!(bodies[0].0, "pull");
+        assert!(reqs
+            .iter()
+            .all(|r| r.headers.get("authorization").is_none()));
+        let find = |verb: &str, body: serde_json::Value| {
+            bodies.iter().any(|(v, b)| {
+                v == verb
+                    && body
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .all(|(k, val)| b.get(k) == Some(val))
+            })
+        };
+        assert!(find(
+            "modifyAckDeadline",
+            serde_json::json!({ "ackIds": ["a1", "a2"], "ackDeadlineSeconds": 60 })
+        ));
+        assert!(find("acknowledge", serde_json::json!({ "ackIds": ["a1"] })));
+        assert!(find(
+            "modifyAckDeadline",
+            serde_json::json!({ "ackIds": ["a2"], "ackDeadlineSeconds": 0 })
+        ));
+
+        // After shutdown: poll is empty at once, ack still works (direct).
+        let out = src
+            .poll(&PollOptions::new(Some(10), Some(5000), AckMode::Defer))
+            .await
+            .unwrap();
+        assert_eq!(out.count(), 0);
+        src.ack(&["a2".to_string()], AckDisposition::Ack)
+            .await
+            .unwrap();
+    }
+
+    /// Wire-level proof of the documented `manual` / `none` behaviour of the
+    /// persistent source: after the receipt `modifyAckDeadline(60)`, a
+    /// `manual` hand-out resets the lease with `modifyAckDeadline(10)` —
+    /// sent only after the receipt request completed — and nothing else is
+    /// sent for that id (no extension, no nack, no ack).
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn persistent_manual_poll_resets_receipt_lease_on_the_wire() {
+        use crate::tools::source::{AckMode, ShutdownMode};
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sub = "projects/p/subscriptions/sub";
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:pull")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "receivedMessages": [
+                    { "ackId": "m1", "message": { "messageId": "1", "data": "eA==" } },
+                ]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:pull")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({}))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        // The receipt modAck answers slowly, so the reset must wait for it.
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:modifyAckDeadline")))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(400)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:acknowledge")))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let cfg = cfg_from(serde_json::json!({
+            "source": "pubsub", "endpoint": server.uri(), "subscription": sub,
+        }));
+        let src = build_persistent_source(
+            &cfg,
+            &ExecutionContext::default(),
+            PersistentConfig::default(),
+        )
+        .unwrap();
+        let out = src
+            .poll(&PollOptions::new(Some(10), Some(5000), AckMode::Manual))
+            .await
+            .unwrap();
+        assert_eq!(out.ack_ids, vec!["m1"]);
+
+        let modacks = |reqs: &[wiremock::Request]| -> Vec<serde_json::Value> {
+            reqs.iter()
+                .filter(|r| r.url.path().ends_with(":modifyAckDeadline"))
+                .map(|r| serde_json::from_slice(&r.body).unwrap())
+                .collect()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let reqs = server.received_requests().await.unwrap();
+            if modacks(&reqs).len() >= 2 || std::time::Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Long enough for any (wrong) extension or nack to show up.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(
+            modacks(&reqs),
+            vec![
+                serde_json::json!({ "ackIds": ["m1"], "ackDeadlineSeconds": 60 }),
+                serde_json::json!({ "ackIds": ["m1"], "ackDeadlineSeconds": 10 }),
+            ],
+            "receipt modAck, then exactly one reset to 10 s"
+        );
+        assert!(
+            !reqs.iter().any(|r| r.url.path().ends_with(":acknowledge")),
+            "manual mode never acks"
+        );
+        assert_eq!(src.stats().outstanding_messages, 0);
+        let report = src
+            .shutdown(ShutdownMode::NackBuffered, Duration::from_secs(5))
+            .await;
+        assert_eq!(report.nacked_buffered, 0, "{report:?}");
+        assert_eq!(
+            modacks(&server.received_requests().await.unwrap()).len(),
+            2,
+            "nothing released at shutdown: m1 was already handed off"
+        );
+    }
+
+    /// Live emulator proof of the persistent source: publish → persistent
+    /// poll (defer) → ack → shutdown releases a buffered message, which a
+    /// bounded poll then sees immediately.  Same env gate as the other
+    /// emulator tests; skips when `PUBSUB_EMULATOR_HOST` is unset.
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)] // the downstream (non_exhaustive) way
+    async fn pubsub_emulator_persistent_roundtrip() {
+        use crate::tools::source::{AckMode, ShutdownMode};
+        use std::time::Duration;
+        let host = match std::env::var("PUBSUB_EMULATOR_HOST") {
+            Ok(h) if !h.is_empty() => h,
+            _ => return, // skip when no emulator available
+        };
+        let base = if host.starts_with("http") {
+            host.clone()
+        } else {
+            format!("http://{}", host)
+        };
+        let client = reqwest::Client::new();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let project = "noetl-test";
+        let topic_short = format!("persist_{}", suffix);
+        let topic = format!("projects/{}/topics/{}", project, topic_short);
+        let subscription = format!("projects/{}/subscriptions/persist_{}", project, suffix);
+        let _cleanup = EmulatorCleanup {
+            urls: vec![
+                format!("{}/v1/{}", base, subscription),
+                format!("{}/v1/{}", base, topic),
+            ],
+        };
+        for (url, body) in [
+            (format!("{}/v1/{}", base, topic), serde_json::json!({})),
+            (
+                format!("{}/v1/{}", base, subscription),
+                serde_json::json!({ "topic": topic, "ackDeadlineSeconds": 10 }),
+            ),
+        ] {
+            let r = client.put(url).json(&body).send().await.expect("create");
+            assert!(r.status().is_success(), "create: {}", r.status());
+        }
+        let tool = SubscriptionTool::new();
+        let ctx = ExecutionContext::default();
+        let publish = |data: &str| {
+            tool_config(serde_json::json!({
+                "source": "pubsub", "operation": "publish", "endpoint": base,
+                "project": project, "topic": topic_short, "messages": [ { "data": data } ],
+            }))
+        };
+        tool.execute(&publish("first"), &ctx)
+            .await
+            .expect("publish");
+
+        let cfg = cfg_from(serde_json::json!({
+            "source": "pubsub", "endpoint": base, "subscription": subscription,
+        }));
+        let mut pc = PersistentConfig::default();
+        pc.lease_extension = Duration::from_secs(20);
+        let src = build_persistent_source(&cfg, &ctx, pc).expect("build");
+        let mut got = Vec::new();
+        for _ in 0..10 {
+            let out = src
+                .poll(&PollOptions::new(Some(10), Some(1000), AckMode::Defer))
+                .await
+                .expect("poll");
+            got.extend(out.messages);
+            if !got.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data, "first");
+        let id = got[0].ack_id.clone().expect("ack_id");
+        assert_eq!(
+            src.ack(&[id], AckDisposition::Ack)
+                .await
+                .expect("ack")
+                .disposed,
+            1
+        );
+
+        tool.execute(&publish("second"), &ctx)
+            .await
+            .expect("publish");
+        let start = std::time::Instant::now();
+        while src.stats().buffered_messages < 1 && start.elapsed() < Duration::from_secs(15) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(src.stats().buffered_messages, 1);
+        let report = src
+            .shutdown(ShutdownMode::NackBuffered, Duration::from_secs(10))
+            .await;
+        assert_eq!(report.nacked_buffered, 1, "{report:?}");
+
+        // Released with modifyAckDeadline 0: a bounded poll sees it well
+        // before the 20 s extended lease would lapse.
+        let poll = tool_config(serde_json::json!({
+            "source": "pubsub", "operation": "poll", "endpoint": base,
+            "subscription": subscription, "batch": 10, "timeout_ms": 2000, "ack": "on_success",
+        }));
+        let start = std::time::Instant::now();
+        let mut seen = false;
+        while !seen && start.elapsed() < Duration::from_secs(15) {
+            let d = tool.execute(&poll, &ctx).await.expect("poll").data.unwrap();
+            seen = d["messages"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|m| m["data"] == "second"));
+        }
+        assert!(seen, "the released message was not redelivered promptly");
     }
 
     /// Deletes emulator resources on drop (best-effort).  `Drop` cannot
