@@ -809,8 +809,9 @@ settles, then releases every buffered message with `modifyAckDeadline 0`.
 `Duration::MAX` is accepted (no overflow, no panic).  The `ShutdownReport`
 has `acks_flushed` and `settle_errors` (settles through the driver and
 direct settles — callers after the channel closed, or handed back at
-teardown — confirmed or failed before the report is published; later ones
-appear only in the stats), `nacked_buffered`, `nack_errors` (including buffered
+teardown — confirmed or failed before the report is published, counted
+under the same lock that publishes it; later ones appear only in the
+stats), `nacked_buffered`, `nack_errors` (including buffered
 messages whose release may be overtaken by an extension with an unknown
 outcome), `unsettled_released`, `releases_unconfirmed`
 (`max_lease` nacks and `manual` / `none` resets given up during shutdown or
@@ -821,8 +822,16 @@ stopped are also counted in `unsettled_released`), `timed_out` (`within` elapsed
 finished) and `repeat`.  Failed source releases are retried during the
 flush until confirmed or `within` elapses.  When `within` runs out, every
 lease request still in flight is abandoned (its ids fenced, see *Unknown
-outcomes*) and all per-id state is dropped, so a retained handle holds no
-lease or in-flight bookkeeping.
+outcomes*) and the driver's per-id state is dropped, so a retained handle
+holds no lease and no driver-owned request bookkeeping.  Direct callers'
+per-id tickets (nacks sent straight to Pub/Sub once the channel closed, or
+handed back at teardown) are kept until their own bounded calls resolve,
+so a later nack of the same id still waits for them.  A direct ack or nack
+that starts while a `NackBuffered` shutdown is still flushing is
+registered like a queued settle: once it is confirmed, the buffered
+message leaves the buffer and the shutdown's release does not nack it
+again (a direct delayed nack is not cancelled by a later
+`modifyAckDeadline 0`).
 
 Concurrent and repeated calls are safe, including cancelled ones.  The
 first call atomically chooses the mode and the deadline and hands them to

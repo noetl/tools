@@ -3437,3 +3437,251 @@ async fn direct_settles_during_shutdown_count_in_the_report() {
         "the driver's ack and the direct nacks: {r:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Codex review round 7 regressions (noetl/tools#143)
+// ---------------------------------------------------------------------------
+
+/// Codex review round 7 P2-1: a direct delayed nack (and a direct ack) of a
+/// *buffered* message, made while a `NackBuffered` shutdown is still
+/// flushing (the settle channel is closed), is registered like a queued
+/// settle: once confirmed, the message leaves the buffer, so the
+/// shutdown's buffer release never sends a `modifyAckDeadline 0` that
+/// would cancel the confirmed 600 s delay (or nack an acked message).
+#[tokio::test(start_paused = true)]
+async fn direct_settle_of_a_buffered_message_during_shutdown_is_not_released_again() {
+    let fake = Fake::with_idle(ms(50));
+    fake.script(0, Ok(msgs(&["a", "b", "c", "d"])));
+    let (h, shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    // `a` is handed out; `b`, `c` and `d` stay buffered.
+    let got = h.poll(&opts(1, 0, AckMode::Defer)).await.unwrap();
+    assert_eq!(got.messages.len(), 1);
+    assert!(shared.core().leases.is_buffered("b"));
+    assert!(shared.core().leases.is_buffered("c"));
+    // A slow ack keeps the shutdown's flush going after the channel closed.
+    *fake.ack_delay.lock().unwrap() = s(2);
+    let slow_ack = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["a"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    let stop = {
+        let h = h.clone();
+        tokio::spawn(async move { h.shutdown(ShutdownMode::NackBuffered, s(10)).await })
+    };
+    settle_for(100).await;
+    assert!(h.cmd.is_closed(), "the settles below go direct");
+    assert!(
+        !shared.core().finished,
+        "the driver still tracks the buffer"
+    );
+    // A direct delayed nack of a known buffered id completes before the
+    // shutdown reaches its buffer release.
+    h.ack(&ids(&["b"]), nack_secs(600)).await.unwrap();
+    assert!(!shared.core().leases.contains("b"), "settled, not tracked");
+    assert!(
+        shared.core().buffer.iter().all(|e| e.ack_id != "b"),
+        "left the buffer"
+    );
+    // A direct ack of another buffered id, likewise (its ack is quick:
+    // only the in-flight one was slow).
+    *fake.ack_delay.lock().unwrap() = Duration::ZERO;
+    h.ack(&ids(&["c"]), AckDisposition::Ack).await.unwrap();
+    assert!(!shared.core().leases.contains("c"));
+    assert!(shared.core().buffer.iter().all(|e| e.ack_id != "c"));
+    assert!(!shared.core().finished, "still before the buffer release");
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert!(!r.timed_out, "{r:?}");
+    for id in ["b", "c"] {
+        let zero: Vec<_> = fake
+            .modack_events(id)
+            .into_iter()
+            .filter(|(_, _, secs)| *secs == 0)
+            .collect();
+        assert!(
+            zero.is_empty(),
+            "{id}: no later modifyAckDeadline 0: {zero:?}"
+        );
+    }
+    let b: Vec<u32> = fake
+        .modack_events("b")
+        .into_iter()
+        .filter(|(_, done, secs)| !*done && *secs != 10 && *secs != 60)
+        .map(|(_, _, secs)| secs)
+        .collect();
+    assert_eq!(b, vec![600], "only the user's delayed nack");
+    // Only `d` is still buffered and released by the shutdown.
+    let d_zero = fake
+        .modack_events("d")
+        .into_iter()
+        .filter(|(_, done, secs)| !*done && *secs == 0)
+        .count();
+    assert_eq!(d_zero, 1);
+    assert_eq!(r.nacked_buffered, 1, "{r:?}");
+    assert_eq!(r.nack_errors, 0, "{r:?}");
+    assert_eq!(
+        (r.acks_flushed, r.settle_errors),
+        (3, 0),
+        "the driver's ack and both direct settles: {r:?}"
+    );
+    let st = h.stats();
+    assert_eq!(
+        (st.acked, st.nacked, st.unknown_settles),
+        (2, 1, 0),
+        "{st:?}"
+    );
+    assert_eq!(shared.core().leases.inflight_len(), 0);
+}
+
+/// Codex review round 7 P2-1: a direct settle of a buffered message that
+/// fails during shutdown resolves its registration as the driver would: a
+/// failed ack restores the buffered lease (still released by the
+/// shutdown), and a cancelled direct caller never leaves the lease stuck
+/// in `Settling`.
+#[tokio::test(start_paused = true)]
+async fn failed_or_cancelled_direct_settle_during_shutdown_restores_the_buffered_message() {
+    let fake = Fake::with_idle(ms(50));
+    fake.script(0, Ok(msgs(&["a", "b", "c"])));
+    let (h, shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    h.poll(&opts(1, 0, AckMode::Defer)).await.unwrap();
+    *fake.ack_delay.lock().unwrap() = s(2);
+    let slow_ack = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["a"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    let stop = {
+        let h = h.clone();
+        tokio::spawn(async move { h.shutdown(ShutdownMode::NackBuffered, s(10)).await })
+    };
+    settle_for(100).await;
+    assert!(h.cmd.is_closed());
+    // A definitive ack failure: `b` is buffered again, in place.
+    *fake.ack_delay.lock().unwrap() = Duration::ZERO;
+    fake.ack_results
+        .lock()
+        .unwrap()
+        .push_back(Err(unavailable()));
+    assert!(h.ack(&ids(&["b"]), AckDisposition::Ack).await.is_err());
+    assert!(shared.core().leases.is_buffered("b"));
+    assert!(shared.core().buffer.iter().any(|e| e.ack_id == "b"));
+    // A direct ack of `c` whose caller is cancelled mid-request.
+    *fake.ack_delay.lock().unwrap() = s(1);
+    let cancelled = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["c"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    assert!(shared.core().leases.is_settling("c"));
+    cancelled.abort();
+    let _ = cancelled.await;
+    assert!(
+        shared.core().leases.is_buffered("c"),
+        "a cancelled ack restores the buffered lease"
+    );
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    // Both are still buffered: the shutdown releases them.
+    for id in ["b", "c"] {
+        let zero = fake
+            .modack_events(id)
+            .into_iter()
+            .filter(|(_, done, secs)| !*done && *secs == 0)
+            .count();
+        assert_eq!(zero, 1, "{id}");
+    }
+    assert_eq!(r.nacked_buffered, 2, "{r:?}");
+    assert!(shared.core().leases.is_empty());
+}
+
+/// Codex review round 7 P3-1: the report's settle counts are read under
+/// the lock that publishes it, so every direct settle confirmed before the
+/// report was published is counted (multi-thread runtime: callers keep
+/// settling while the driver shuts down).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn report_counts_every_direct_settle_confirmed_before_publication() {
+    for _ in 0..5 {
+        let fake = Fake::with_idle(ms(20));
+        let (h, shared) = start_shared(&fake, PersistentConfig::default());
+        tokio::time::sleep(ms(5)).await;
+        let stop = {
+            let h = h.clone();
+            tokio::spawn(async move { h.shutdown(ShutdownMode::NackBuffered, s(5)).await })
+        };
+        while !h.cmd.is_closed() {
+            tokio::time::sleep(ms(1)).await;
+        }
+        let rx = shared.report.subscribe();
+        let mut tasks = Vec::new();
+        for i in 0..4 {
+            let h = h.clone();
+            let rx = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                // (confirmed, confirmed while the report was unpublished)
+                let (mut ok, mut before) = (0u64, 0u64);
+                for j in 0..400 {
+                    let id = format!("u-{i}-{j}");
+                    let r = h.ack(&[id], NACK_NOW).await;
+                    let published = rx.borrow().is_some();
+                    if r.is_ok() {
+                        ok += 1;
+                        if !published {
+                            before += 1;
+                        }
+                    }
+                    if published {
+                        break;
+                    }
+                }
+                (ok, before)
+            }));
+        }
+        let r = stop.await.unwrap();
+        let (mut ok, mut before) = (0, 0);
+        for t in tasks {
+            let (o, b) = t.await.unwrap();
+            ok += o;
+            before += b;
+        }
+        assert!(
+            r.acks_flushed >= before,
+            "every settle confirmed before publication is counted: {} < {before}",
+            r.acks_flushed
+        );
+        assert!(r.acks_flushed <= ok, "{} > {ok}", r.acks_flushed);
+        assert_eq!(r.settle_errors, 0, "{r:?}");
+    }
+}
+
+/// Codex review round 7 P3-3: an unexpectedly dropped driver (panic or
+/// aborted task) that abandons an in-flight positive lease request fences
+/// its id and starts the janitor, even with no orphaned ticket.
+#[tokio::test(start_paused = true)]
+async fn unexpected_driver_drop_starts_the_janitor_for_abandoned_fences() {
+    let fake = Fake::with_idle(ms(50));
+    let (cfg, _) = PersistentConfig::default().validated();
+    let shared = Arc::new(Shared::new(cfg.lease_params()));
+    let (_tx, rx) = tokio::sync::mpsc::channel(driver::SETTLE_QUEUE_MAX);
+    let driver = Driver::new(Arc::new(FakeT(fake.clone())), shared.clone(), cfg, rx);
+    {
+        let mut core = shared.core();
+        core.leases.insert("x", 1, Instant::now());
+        core.leases.begin_extension(&ids(&["x"]), 60);
+    }
+    assert!(!shared.janitor.load(Ordering::Acquire));
+    drop(driver);
+    assert!(shared.core().finished);
+    assert!(shared
+        .core()
+        .leases
+        .fenced_until("x", Instant::now())
+        .is_some());
+    assert!(
+        shared.janitor.load(Ordering::Acquire),
+        "the janitor prunes the abandoned request's fence"
+    );
+    assert_eq!(shared.core().leases.inflight_len(), 0);
+}

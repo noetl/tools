@@ -308,6 +308,10 @@ pub(crate) struct Driver<T: PullTransport> {
     /// Lowered `maxMessages` cap after a pull body over its byte limit;
     /// doubles back after each successful pull.
     pull_cap: Option<u32>,
+    /// `(settled_ok, settle_failures)` when shutdown started: the report
+    /// counts the settles confirmed (or failed) from then until it is
+    /// published.
+    settle_base: (u64, u64),
 }
 
 impl<T: PullTransport> Driver<T> {
@@ -332,6 +336,7 @@ impl<T: PullTransport> Driver<T> {
             stopping: false,
             last_pull_max: 0,
             pull_cap: None,
+            settle_base: (0, 0),
         }
     }
 
@@ -352,18 +357,30 @@ impl<T: PullTransport> Driver<T> {
                     let r = self
                         .shutdown(ShutdownMode::NackBuffered, Instant::now() + DROP_GRACE)
                         .await;
-                    self.shared.publish_report(r);
+                    self.publish(r);
                     return;
                 }
                 Step::Shutdown { mode, deadline } => {
                     let r = self.shutdown(mode, deadline).await;
                     // Published here, by the driver, so the report survives a
                     // cancelled or dropped `shutdown()` caller.
-                    self.shared.publish_report(r);
+                    self.publish(r);
                     return;
                 }
             }
         }
+    }
+
+    /// Publish the shutdown report.  The settle counts are read and the
+    /// report published under one hold of the shared lock, which is also
+    /// where every settle (driver or direct) is counted: the report holds
+    /// exactly the settles confirmed (or failed) between the start of the
+    /// shutdown and its publication.
+    fn publish(&self, mut r: ShutdownReport) {
+        let core = self.shared.core();
+        r.acks_flushed = core.settled_ok - self.settle_base.0;
+        r.settle_errors = core.settle_failures - self.settle_base.1;
+        self.shared.publish_report(r);
     }
 
     /// One loop iteration: start whatever is due, wait for one event, handle it.
@@ -1141,8 +1158,9 @@ impl<T: PullTransport> Driver<T> {
         self.shared.core().shut_down = true;
         self.shared.arrived.notify_waiters();
         // Settles confirmed while shutting down: the driver's and direct
-        // ones alike (callers go direct once the channel is closed).
-        let (ok_before, err_before) = {
+        // ones alike (callers go direct once the channel is closed); the
+        // counts are taken when the report is published (`publish`).
+        self.settle_base = {
             let core = self.shared.core();
             (core.settled_ok, core.settle_failures)
         };
@@ -1297,11 +1315,6 @@ impl<T: PullTransport> Driver<T> {
         let (n, _) = self.teardown();
         r.unsettled_released = n;
         r.releases_unconfirmed = self.shared.core().stats.releases_unconfirmed - given_up_before;
-        {
-            let core = self.shared.core();
-            r.acks_flushed = core.settled_ok - ok_before;
-            r.settle_errors = core.settle_failures - err_before;
-        }
         self.finish();
         tracing::info!(
             source = self.name(),
@@ -1425,8 +1438,9 @@ impl<T: PullTransport> Drop for Driver<T> {
             }
             core.shut_down = true;
             core.finished = true;
-            core.leases.abandon_ops(Instant::now());
-            core.leases.release_orphans()
+            // Either may record a fence: both start the janitor.
+            let abandoned = core.leases.abandon_ops(Instant::now());
+            core.leases.release_orphans() | abandoned
         };
         if fenced {
             super::ensure_janitor(&self.shared);

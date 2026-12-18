@@ -460,8 +460,9 @@ pub struct ShutdownReport {
     /// Ids settled successfully while shutting down: queued settles
     /// flushed, in `Drain` mode the settles that arrived while draining, and
     /// direct settles (callers once the channel is closed, or handed back by
-    /// the driver) confirmed before the report was published.  Settles
-    /// confirmed after that are only in [`PersistentStats`].
+    /// the driver) confirmed before the report was published (counted
+    /// under the same lock that publishes it).  Settles confirmed after
+    /// that are only in [`PersistentStats`].
     pub acks_flushed: u64,
     /// Buffered messages released with `modifyAckDeadline 0`.
     pub nacked_buffered: u64,
@@ -751,6 +752,78 @@ impl Drop for Ticket {
     }
 }
 
+/// A direct settle registered in the lease table ([`LeaseTable::begin_settle`])
+/// because it started while the driver still tracked the ids (the settle
+/// channel closed by a `NackBuffered` shutdown that is still flushing).
+/// Each registered id is resolved exactly once, as the driver's
+/// `on_chunk` does: per chunk, `settle_ok` on a confirmed result (a nack
+/// of a fenced id excepted), `settle_failed` otherwise, and a buffered id
+/// no longer tracked leaves the buffer — so the shutdown's buffer release
+/// never nacks a message a direct settle already settled.  Dropping the
+/// guard (early return, cancelled caller) resolves what is left as failed.
+struct Tracked {
+    shared: Arc<Shared>,
+    /// Registered ids not resolved yet (one entry per `begin_settle`).
+    ids: Vec<String>,
+    was_ack: bool,
+}
+
+impl Tracked {
+    /// Resolve one registered settle of each id of `chunk` (`ok(id)`: it
+    /// was confirmed).  Returns `true` when a buffer entry was dropped.
+    fn resolve(&mut self, core: &mut Core, chunk: &[String], ok: impl Fn(&str) -> bool) -> bool {
+        let mut mine: Vec<String> = Vec::new();
+        for id in chunk {
+            if let Some(pos) = self.ids.iter().position(|x| x == id) {
+                mine.push(self.ids.swap_remove(pos));
+            }
+        }
+        resolve_settles(core, &mine, self.was_ack, ok)
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.ids);
+        let unbuffered = resolve_settles(&mut self.shared.core(), &ids, self.was_ack, |_| false);
+        if unbuffered {
+            self.shared.arrived.notify_waiters();
+        }
+    }
+}
+
+/// Resolve one pending user settle (begun by [`LeaseTable::begin_settle`])
+/// of each of `ids`: `settle_ok` when `ok(id)`, else `settle_failed`; the
+/// buffer entry of a buffered id no longer tracked is dropped.  Returns
+/// `true` when a buffer entry was dropped.
+fn resolve_settles(
+    core: &mut Core,
+    ids: &[String],
+    was_ack: bool,
+    ok: impl Fn(&str) -> bool,
+) -> bool {
+    let mut unbuffer: HashSet<&str> = HashSet::new();
+    for id in ids {
+        let drop_entry = if ok(id) {
+            core.leases.settle_ok(id)
+        } else {
+            core.leases.settle_failed(id, was_ack)
+        };
+        if drop_entry {
+            unbuffer.insert(id.as_str());
+        }
+    }
+    if unbuffer.is_empty() {
+        return false;
+    }
+    core.buffer
+        .retain(|e| !unbuffer.contains(e.ack_id.as_str()));
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Handle
 // ---------------------------------------------------------------------------
@@ -905,12 +978,18 @@ impl<T: PullTransport> PersistentHandle<T> {
     /// `nacked` / `fenced_nacks` per id of a successful chunk,
     /// `settle_errors` per failed chunk, `unknown_settles` per id not
     /// outstanding here).  `prior`: an error the driver already reported
-    /// for ids it resolved (it wins).
+    /// for ids it resolved (it wins).  `tracked`: the settle was registered
+    /// in the lease table here (the driver still tracked the ids); its
+    /// lease state and buffer entries follow each chunk's outcome as in the
+    /// driver.  `None` when the driver already registered it (a hand-back,
+    /// whose leases the driver dropped) or no longer tracks anything.
+    #[allow(clippy::too_many_arguments)]
     async fn direct_settle(
         &self,
         ids: &[String],
         verb: Verb,
         ticket: Option<Ticket>,
+        mut tracked: Option<Tracked>,
         deadline: Instant,
         wait: Duration,
         prior: Option<String>,
@@ -982,9 +1061,17 @@ impl<T: PullTransport> PersistentHandle<T> {
             // reported as ambiguous.  Nothing is sent once it is gone.
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                let mut core = self.shared.core();
-                core.stats.settle_errors += 1;
-                core.settle_failures += 1;
+                let unbuffered = {
+                    let mut core = self.shared.core();
+                    core.stats.settle_errors += 1;
+                    core.settle_failures += 1;
+                    tracked
+                        .as_mut()
+                        .is_some_and(|tr| tr.resolve(&mut core, &chunk, |_| false))
+                };
+                if unbuffered {
+                    self.shared.arrived.notify_waiters();
+                }
                 first_err.get_or_insert_with(timed_out);
                 continue;
             }
@@ -997,6 +1084,7 @@ impl<T: PullTransport> PersistentHandle<T> {
             let r = run_verb(&*t, verb, &chunk, self.settle_timeout.min(left)).await;
             let mut fenced_now = false;
             let mut cleared = false;
+            let mut unbuffered = false;
             {
                 let mut core = self.shared.core();
                 if let Some(seq) = seq {
@@ -1024,6 +1112,19 @@ impl<T: PullTransport> PersistentHandle<T> {
                         first_err.get_or_insert_with(|| e.message.clone());
                     }
                 }
+                // Lease state and buffer, per id: confirmed (a nack of a
+                // fenced id excepted) or failed, as in `Driver::on_chunk`.
+                if let Some(tr) = tracked.as_mut() {
+                    unbuffered = tr.resolve(&mut core, &chunk, |id| match (&r, verb) {
+                        (Ok(()), Verb::Ack) => true,
+                        (Ok(()), Verb::Modack(_)) => !fenced_ids.contains(id),
+                        (Err(_), _) => false,
+                    });
+                }
+            }
+            if unbuffered {
+                // A FIFO `poll` behind a settling buffered entry may proceed.
+                self.shared.arrived.notify_waiters();
             }
             if seq.is_some() {
                 self.shared.ops_done.notify_waiters();
@@ -1036,6 +1137,7 @@ impl<T: PullTransport> PersistentHandle<T> {
             }
         }
         drop(ticket);
+        drop(tracked);
         if let Some(e) = prior.or(first_err) {
             return Err(e);
         }
@@ -1060,14 +1162,30 @@ impl<T: PullTransport> PersistentHandle<T> {
         let permit = match tokio::time::timeout_at(deadline, self.cmd.reserve()).await {
             Ok(Ok(p)) => p,
             // The channel is closed (shutdown) or the driver exited: call
-            // directly.
+            // directly.  While the driver still tracks leases (a
+            // `NackBuffered` shutdown still flushing), the settle is
+            // registered in the lease table in the same step as its
+            // ticket, as the driver registers a queued one: the shutdown's
+            // buffer release then leaves the ids to it.
             Ok(Err(_)) => {
-                let ticket = match verb {
-                    Verb::Modack(secs) => Some(self.ticket(&mut self.shared.core(), &ids, secs)),
-                    Verb::Ack => None,
+                let (ticket, tracked) = {
+                    let mut core = self.shared.core();
+                    let ticket = match verb {
+                        Verb::Modack(secs) => Some(self.ticket(&mut core, &ids, secs)),
+                        Verb::Ack => None,
+                    };
+                    let tracked = (!core.finished).then(|| {
+                        core.leases.begin_settle(&ids);
+                        Tracked {
+                            shared: self.shared.clone(),
+                            ids: ids.clone(),
+                            was_ack: verb == Verb::Ack,
+                        }
+                    });
+                    (ticket, tracked)
                 };
                 return self
-                    .direct_settle(&ids, verb, ticket, deadline, wait, None)
+                    .direct_settle(&ids, verb, ticket, tracked, deadline, wait, None)
                     .await;
             }
             Err(_) => {
@@ -1128,7 +1246,9 @@ impl<T: PullTransport> PersistentHandle<T> {
         if let Some(t) = ticket.as_mut() {
             t.handed = false;
         }
-        self.direct_settle(&ids, verb, ticket, deadline, wait, prior)
+        // The driver registered this settle itself (and dropped its
+        // leases when it handed it back): not registered again.
+        self.direct_settle(&ids, verb, ticket, None, deadline, wait, prior)
             .await
     }
 }

@@ -565,8 +565,8 @@ impl LeaseTable {
     /// dropped, outcome unknown): each positive one fences its id as if it
     /// had just been sent.  Afterwards no driver request is in flight;
     /// tickets still reserved, and direct callers' requests, are kept (their
-    /// callers end them).
-    pub fn abandon_ops(&mut self, now: Instant) {
+    /// callers end them).  Returns `true` when a fence was recorded.
+    pub fn abandon_ops(&mut self, now: Instant) -> bool {
         let mut gone: Vec<(String, u32)> = Vec::new();
         self.ops.retain(|id, m| {
             m.retain(|_, op| {
@@ -578,9 +578,11 @@ impl LeaseTable {
             });
             !m.is_empty()
         });
+        let mut fenced = false;
         for (id, secs) in gone {
-            self.fence_ambiguous(std::slice::from_ref(&id), now, secs);
+            fenced |= self.fence_ambiguous(std::slice::from_ref(&id), now, secs);
         }
+        fenced
     }
 
     // -- ambiguity fences -----------------------------------------------------
