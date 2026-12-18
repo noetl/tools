@@ -4115,6 +4115,108 @@ mod tests {
             .unwrap();
     }
 
+    /// Wire-level proof of the documented `manual` / `none` behaviour of the
+    /// persistent source: after the receipt `modifyAckDeadline(60)`, a
+    /// `manual` hand-out resets the lease with `modifyAckDeadline(10)` —
+    /// sent only after the receipt request completed — and nothing else is
+    /// sent for that id (no extension, no nack, no ack).
+    #[cfg(feature = "pubsub")]
+    #[tokio::test]
+    async fn persistent_manual_poll_resets_receipt_lease_on_the_wire() {
+        use crate::tools::source::{AckMode, ShutdownMode};
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sub = "projects/p/subscriptions/sub";
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:pull")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "receivedMessages": [
+                    { "ackId": "m1", "message": { "messageId": "1", "data": "eA==" } },
+                ]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:pull")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({}))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        // The receipt modAck answers slowly, so the reset must wait for it.
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:modifyAckDeadline")))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(400)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:acknowledge")))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let cfg = cfg_from(serde_json::json!({
+            "source": "pubsub", "endpoint": server.uri(), "subscription": sub,
+        }));
+        let src = build_persistent_source(
+            &cfg,
+            &ExecutionContext::default(),
+            PersistentConfig::default(),
+        )
+        .unwrap();
+        let out = src
+            .poll(&PollOptions::new(Some(10), Some(5000), AckMode::Manual))
+            .await
+            .unwrap();
+        assert_eq!(out.ack_ids, vec!["m1"]);
+
+        let modacks = |reqs: &[wiremock::Request]| -> Vec<serde_json::Value> {
+            reqs.iter()
+                .filter(|r| r.url.path().ends_with(":modifyAckDeadline"))
+                .map(|r| serde_json::from_slice(&r.body).unwrap())
+                .collect()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let reqs = server.received_requests().await.unwrap();
+            if modacks(&reqs).len() >= 2 || std::time::Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Long enough for any (wrong) extension or nack to show up.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(
+            modacks(&reqs),
+            vec![
+                serde_json::json!({ "ackIds": ["m1"], "ackDeadlineSeconds": 60 }),
+                serde_json::json!({ "ackIds": ["m1"], "ackDeadlineSeconds": 10 }),
+            ],
+            "receipt modAck, then exactly one reset to 10 s"
+        );
+        assert!(
+            !reqs.iter().any(|r| r.url.path().ends_with(":acknowledge")),
+            "manual mode never acks"
+        );
+        assert_eq!(src.stats().outstanding_messages, 0);
+        let report = src
+            .shutdown(ShutdownMode::NackBuffered, Duration::from_secs(5))
+            .await;
+        assert_eq!(report.nacked_buffered, 0, "{report:?}");
+        assert_eq!(
+            modacks(&server.received_requests().await.unwrap()).len(),
+            2,
+            "nothing released at shutdown: m1 was already handed off"
+        );
+    }
+
     /// Live emulator proof of the persistent source: publish → persistent
     /// poll (defer) → ack → shutdown releases a buffered message, which a
     /// bounded poll then sees immediately.  Same env gate as the other

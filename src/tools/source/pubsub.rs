@@ -403,11 +403,7 @@ impl PubSubClient {
                 )))
             }
         };
-        let received = body
-            .get("receivedMessages")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let received = pull_response_messages(&body, max)?;
         validate_pulled_ids(&received, bearer.as_deref())
             .map_err(|e| TransportError::invalid(error_text(&e)))?;
         let mut out = Vec::with_capacity(received.len());
@@ -1228,6 +1224,41 @@ pub(crate) fn normalize_received(rm: &serde_json::Value) -> (PolledMessage, Stri
         },
     };
     (message, ack_id.to_string(), size)
+}
+
+/// The `receivedMessages` of a successful long-pull body, fail-closed: the
+/// top level must be a JSON object; an absent (or, per the proto3 JSON
+/// mapping, `null`) `receivedMessages` is an empty pull; a present value that
+/// is not an array, or an array longer than the requested `max`, is an
+/// `invalid_response` (transient).  Errors carry static text and counts only.
+fn pull_response_messages(
+    body: &serde_json::Value,
+    max: u32,
+) -> Result<Vec<serde_json::Value>, TransportError> {
+    let Some(obj) = body.as_object() else {
+        return Err(TransportError::invalid(
+            "subscription[pubsub] pull response is not a JSON object; nothing was buffered",
+        ));
+    };
+    let received = match obj.get("receivedMessages") {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(a)) => a,
+        Some(_) => {
+            return Err(TransportError::invalid(
+                "subscription[pubsub] pull response receivedMessages is not an array; \
+                 nothing was buffered",
+            ))
+        }
+    };
+    if received.len() > max as usize {
+        return Err(TransportError::invalid(format!(
+            "subscription[pubsub] pull response has {} messages, more than the {} requested; \
+             nothing was buffered",
+            received.len(),
+            max
+        )));
+    }
+    Ok(received.clone())
 }
 
 /// REST long-pull transport for the persistent source (noetl/tools#143):
@@ -3162,6 +3193,89 @@ mod tests {
             .await
             .unwrap();
         assert!(got.is_empty());
+    }
+
+    /// Codex review P2-4: a successful pull body that is not an object, has a
+    /// non-array `receivedMessages`, or more messages than requested is a
+    /// redacted `invalid_response`; nothing is buffered or acked.  An absent
+    /// or `null` `receivedMessages` is an empty pull.
+    #[tokio::test]
+    async fn rest_pull_rejects_malformed_or_oversized_bodies() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let cases: Vec<(serde_json::Value, u32, &str)> = vec![
+            // Non-object top level.
+            (
+                serde_json::json!([{ "ackId": "a1" }]),
+                10,
+                "not a JSON object",
+            ),
+            (serde_json::json!("SECRETQ"), 10, "not a JSON object"),
+            (serde_json::json!(7), 10, "not a JSON object"),
+            // Present, non-array receivedMessages.
+            (
+                serde_json::json!({ "receivedMessages": "SECRETQ" }),
+                10,
+                "receivedMessages is not an array",
+            ),
+            (
+                serde_json::json!({ "receivedMessages": { "ackId": "SECRETQ" } }),
+                10,
+                "receivedMessages is not an array",
+            ),
+            (
+                serde_json::json!({ "receivedMessages": 3 }),
+                10,
+                "receivedMessages is not an array",
+            ),
+            // More messages than maxMessages.
+            (
+                two_messages(),
+                1,
+                "has 2 messages, more than the 1 requested",
+            ),
+        ];
+        for (body, max, want) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(&server)
+                .await;
+            let e = rest(token_client(server.uri()))
+                .pull(max, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert_eq!(e.class, ErrorClass::Transient, "{body}: {e:?}");
+            assert!(e.invalid_response, "{body}: {e:?}");
+            assert!(e.message.contains(want), "{body}: {}", e.message);
+            for leak in ["SECRETQ", "tok-secret", "a1", "127.0.0.1"] {
+                assert!(
+                    !e.message.contains(leak),
+                    "{body} leaked {leak}: {}",
+                    e.message
+                );
+            }
+            assert_eq!(ack_requests(&server).await, 0);
+        }
+        // Absent / null receivedMessages: an empty pull.  Exactly `max`
+        // messages is fine.
+        for (body, max, n) in [
+            (serde_json::json!({}), 10, 0),
+            (serde_json::json!({ "receivedMessages": null }), 10, 0),
+            (serde_json::json!({ "receivedMessages": [] }), 10, 0),
+            (two_messages(), 2, 2),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(&server)
+                .await;
+            let got = rest(token_client(server.uri()))
+                .pull(max, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(got.len(), n, "{body}");
+        }
     }
 
     /// The bearer token is sent to a real (non-emulator) endpoint on every

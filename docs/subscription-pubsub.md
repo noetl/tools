@@ -589,14 +589,18 @@ what arrives, extends leases and forwards acks.
   least one is buffered (it does not wait to fill `batch`).  There is **no
   5 s floor**: the floor protects a *network* pull, and this wait only
   watches memory, so the worker's 1 s default is fine.  Messages have exactly
-  the bounded drain's shape (same normalizer).
+  the bounded drain's shape (same normalizer).  Lease expiry and hand-out
+  are one step under the same lock: `poll` first evicts every buffered
+  message whose lease lapsed or reached `max_lease` (leaving the `max_lease`
+  nack to the driver), and only hands out messages whose lease is still
+  valid at that instant, so it never returns an already-expired ack id.
 - **`ack` modes on `poll`:**
 
   | `ack` | behaviour |
   |---|---|
   | `on_success` / `auto` | ack through the handle and wait up to 1 s for confirmation: `acked: true`, or `acked: false` with `ack_ids` and a redacted `ack_error` (on timeout it says the ack may still apply).  Whole poll ≤ `timeout_ms + 1 s`, the same bound as today. |
   | `defer` | `ack_ids` surfaced; the handle keeps extending the leases until they are settled or `max_lease` is reached. |
-  | `manual` | `ack_ids` surfaced; released from lease management at once (no extension, no nack): redelivered at the subscription's ack deadline, as with the bounded drain. |
+  | `manual` | `ack_ids` surfaced; released from lease management (no further extension, no nack, no ack).  If the handle had already set the message's lease (the receipt modAck, or an extension while it was buffered), it first resets it with one `modifyAckDeadline(10)` — sent only after any in-flight extension of that id completes — so the message redelivers about 10 s after the poll (Pub/Sub's minimum ack deadline) instead of after the longer lease.  A message whose lease the handle never set (`receipt_modack: false`, handed out before its first extension) is dropped at once and redelivers at the subscription's ack deadline, as with the bounded drain.  Until the reset completes the message still counts as outstanding. |
   | `none` | as `manual`, but no `ack_ids` are surfaced. |
 
 - **`ack(ids, disposition)`** goes through the handle: `ack` / `term` →
@@ -609,18 +613,36 @@ what arrives, extends leases and forwards acks.
   caller waits up to `settle_timeout + 1 s` and gets the redacted error of
   its own chunk.  After shutdown, `ack` calls Pub/Sub directly, so a late
   ack is never refused.
-- **Flow control.**  Outstanding = buffered + handed out and not settled.
+- **modAck ordering.**  A nack (any `modifyAckDeadline` from `ack(.., nack)`)
+  for an id whose lease request (receipt modAck or extension) is still in
+  flight — even an id no longer tracked — is held until that request
+  completes, and no extension is started for an id being settled.  So a
+  positive extension can never complete after, and undo, a nack: the nack
+  is the last `modifyAckDeadline` for that id.  The same holds for the
+  handle's own releases (`max_lease` nacks, `manual` / `none` resets).
+- **Settling.**  A settled id stays outstanding (counted in
+  `outstanding_messages` / `outstanding_bytes`, no longer extended) until
+  Pub/Sub confirms the request.  On failure, a failed `ack` / `term` puts
+  the message back under lease management (it keeps being extended and can
+  be acked again); a failed nack drops it from lease management (it
+  redelivers when its current lease ends).
+- **Flow control.**  Outstanding = buffered + handed out and not settled
+  (including settles and releases not yet confirmed by Pub/Sub).
   No pull is issued while `max_outstanding_messages` or
   `max_outstanding_bytes` is reached (Pub/Sub keeps the messages), and
   `maxMessages` is capped by the free message capacity.  Bytes are only
   checked before a pull, so one batch may overshoot the byte limit.
 - **Leases.**  A received message is assumed to be leased for only 10 s (the
   minimum; the subscription's real deadline is unknown) until the receipt
-  `modifyAckDeadline(lease_extension)` succeeds.  It is extended again once
-  `lease_refresh_ratio` of the current lease has elapsed (default: 30 s into
-  a 60 s lease), with `min(lease_extension, time left to max_lease)`
-  (at least 10 s).  At `max_lease` the handle stops extending: a buffered
-  message is nacked and evicted, a handed-out one is dropped from lease
+  `modifyAckDeadline(min(lease_extension, max_lease))` succeeds.  It is
+  extended again once `lease_refresh_ratio` of the current lease has elapsed
+  (default: 30 s into a 60 s lease), with `min(lease_extension, time left
+  to max_lease)` rounded **down** to whole seconds.  No request ever sets a
+  deadline past `max_lease`: once the deadline reaches it, no further
+  extension is sent (so with `max_lease < lease_extension` only the receipt
+  modAck, capped at `max_lease`, is sent).  At `max_lease` the handle stops
+  extending: a buffered message is evicted and nacked (after any in-flight
+  extension of it completes), a handed-out one is dropped from lease
   management (a later ack is still forwarded).  If extensions keep failing
   and a lease lapses, a buffered message is evicted without a nack (Pub/Sub
   already redelivers it).  Failed extensions are retried after 1 s.
@@ -629,7 +651,7 @@ what arrives, extends leases and forwards acks.
 
   | class | cases | effect |
   |---|---|---|
-  | transient | 408, 409, 429, 499, 5xx, connect / DNS / TLS errors, body or decode errors, invalid pull bodies (implausible ids, missing `ackId`: the whole batch is rejected, nothing is buffered), ADC credential fetch failures | backoff `backoff_initial` doubling to `backoff_max`, jitter ×U[0.5, 1.0]; health `Backoff{attempt, retry_in_ms}`; `reconnects` counts recoveries |
+  | transient | 408, 409, 429, 499, 5xx, connect / DNS / TLS errors, body or decode errors, invalid pull bodies (a top level that is not a JSON object, a `receivedMessages` that is present but not an array, more messages than the requested `maxMessages`, implausible ids, missing `ackId`: the whole batch is rejected, nothing is buffered; an absent or `null` `receivedMessages` is an empty pull), ADC credential fetch failures | backoff `backoff_initial` doubling to `backoff_max`, jitter ×U[0.5, 1.0]; health `Backoff{attempt, retry_in_ms}`; `reconnects` counts recoveries |
   | timeout | the client `pull_timeout` elapsed | pull again at once, no backoff; leases granted to a lost response redeliver after the ack deadline |
   | permanent | 400, 403, 404, other 4xx; 401 with a literal token; a second consecutive 401 with ADC (the first is retried so the token can refresh) | stop pulling, health `Failed{reason}`; `poll` returns the already-buffered messages first, then the error; settles and lease extensions continue.  Build a new source to recover. |
 
@@ -652,10 +674,10 @@ logged) when the source is built.
 | `max_outstanding_bytes` | 64 MiB | 1 MiB – 1 GiB | same, in bytes (approximate; may overshoot by one batch) |
 | `max_messages_per_pull` | 100 | 1 – 1000 | `maxMessages`, also capped by free capacity |
 | `pull_timeout` | 60000 | 10 s – 600 s | client deadline of one long-pull |
-| `lease_extension` | 60000 | 10 s – 600 s | lease set on receipt and by every extension |
+| `lease_extension` | 60000 | 10 s – 600 s | lease set on receipt and by every extension, capped by what is left of `max_lease` |
 | `lease_refresh_ratio` | 0.5 | 0.25 – 0.9 | extend once this fraction of the lease has elapsed |
 | `max_lease` | 600000 | 10 s – 3600 s | total lease per message from receipt |
-| `receipt_modack` | true | | `modifyAckDeadline(lease_extension)` right after each pull |
+| `receipt_modack` | true | | `modifyAckDeadline(min(lease_extension, max_lease))` right after each pull; a `manual` / `none` hand-out of an extended message is then reset to 10 s |
 | `backoff_initial` | 500 | 10 ms – 60 s | first reconnect delay |
 | `backoff_max` | 30000 | `backoff_initial` – 600 s | largest reconnect delay |
 | `settle_timeout` | 10000 | 1 s – 60 s | client deadline of one `acknowledge` / `modifyAckDeadline` |
@@ -672,12 +694,22 @@ settles, then releases every buffered message with `modifyAckDeadline 0`.
 - `Drain`: additionally keeps extending handed-out messages and waits for
   them to be settled through `ack()` until `within` elapses.
 
-`within = 0` skips every step.  The `ShutdownReport` has `acks_flushed`,
-`nacked_buffered`, `nack_errors`, `settle_errors`, `unsettled_released`,
-`timed_out` (`within` elapsed before every step finished) and `repeat`.
-Later or concurrent calls return the first report with `repeat: true`, and
-no second release round runs.  After shutdown, `poll` returns an empty
-batch at once, `ack` calls Pub/Sub directly and `health()` is `ShutDown`.
+`within = 0` skips every step.  `within` is clamped to one year, so
+`Duration::MAX` is accepted (no overflow, no panic).  The `ShutdownReport`
+has `acks_flushed`, `nacked_buffered`, `nack_errors`, `settle_errors`,
+`unsettled_released`, `timed_out` (`within` elapsed before every step
+finished) and `repeat`.
+
+Concurrent and repeated calls are safe, including cancelled ones.  The
+first call atomically chooses the mode and the deadline and hands them to
+the driver; the driver runs the sequence once and publishes the report into
+shared state itself, so aborting or dropping the first caller's future
+after that point loses nothing.  Every call returns that report; all but
+the first have `repeat: true`, and no second release round runs.  A call
+never waits past its own `within`: a later call whose `within` ends before
+the report is ready returns `timed_out: true` with zero counts and
+`repeat: true`.  After shutdown, `poll` returns an empty batch at once,
+`ack` calls Pub/Sub directly and `health()` is `ShutDown`.
 
 Dropping the handle without `shutdown` makes the driver release its buffer in
 the background within 2 s (with a warning).  If the runtime itself is
@@ -688,7 +720,8 @@ at-least-once still holds.
 
 `stats()` is a cheap snapshot.  Counters since build: `pulls`,
 `empty_pulls`, `pull_timeouts`, `transient_errors`, `reconnects`,
-`received`, `delivered`, `acked`, `nacked`, `settle_errors`,
+`received`, `delivered`, `acked`, `nacked`, `settle_errors` (failed settle
+requests and failed source releases),
 `unknown_settles`, `redeliveries` (a `messageId` seen again within the last
 4096 ids; approximate), `lease_extensions` (ids whose lease was set by a
 successful `modifyAckDeadline`), `lease_extension_errors`,
@@ -727,17 +760,26 @@ lines carry only static labels and counts.
   source's REST transport they also check the long-pull body (no
   `returnImmediately`), that its messages are identical to the bounded
   drain's, ack / modAck bodies and 512 KB chunking, status → error class,
-  timeouts, hostile pull bodies, and an end-to-end
+  timeouts, hostile, malformed (non-object, non-array `receivedMessages`)
+  and oversized (more than `maxMessages`) pull bodies, an end-to-end
   `build_persistent_source` run (receive → defer poll → ack → shutdown
-  release).
+  release), and the `manual` reset on the wire (receipt
+  `modifyAckDeadline(60)`, then exactly one `modifyAckDeadline(10)`).
 - `cargo test --lib persistent` runs the persistent source's driver tests
   against a scripted fake transport with paused Tokio time (no network):
   poll waits and wakeups, a pull slower than the poll window, flow control,
-  receipt modAck and periodic extension, `max_lease`, lapsed leases, every
-  ack mode, settle batching and chunking, nack validation, backoff with
-  jitter, permanent errors (including the ADC 401 retry), pull timeouts,
-  empty-pull spacing, pause / resume, every shutdown mode, drop, and the
-  redelivery metric.  They also run with `--no-default-features`.
+  receipt modAck and periodic extension, `max_lease` (including
+  `max_lease < lease_extension`), lapsed leases, every ack mode (including
+  the `manual` / `none` reset), settle batching and chunking, nack
+  validation, settles counted as outstanding until confirmed and the
+  failure policy, backoff with jitter, permanent errors (including the ADC
+  401 retry), pull timeouts, empty-pull spacing, pause / resume, every
+  shutdown mode, concurrent shutdowns with different modes, an aborted first
+  shutdown caller, `Duration::MAX`, drop, and the redelivery metric.  A
+  fake transport that delays `modifyAckDeadline` responses proves a nack
+  (user or `max_lease`) is never overtaken by an in-flight extension, and a
+  driverless handle proves `poll` never hands out a lease at its expiry
+  boundary.  They also run with `--no-default-features`.
 - `PUBSUB_EMULATOR_HOST=localhost:8085 cargo test --lib pubsub_emulator`
   additionally runs the live emulator tests.  One drains a message
   (`pubsub_emulator_bounded_drain`).  The other runs publish → poll
@@ -943,13 +985,17 @@ messages (the persistent test 5) and makes a
 few dozen pull / modifyAckDeadline / acknowledge calls, which is far inside
 the Pub/Sub free tier.  Because the defer polls lease whatever is on the
 subscription, use a subscription that nothing else consumes: other messages
-are not lost, but they are held for one ack deadline before they are
-redelivered to their real consumer.
+are not lost, but they are held back before they are redelivered to their
+real consumer.  The bounded test holds a foreign message for one ack
+deadline (it never extends it); the persistent test's handle extends every
+message it leases, so a foreign message it hands out is held until its
+120 s `max_lease`, and one still buffered at shutdown is released at once
+(see "Persistent source test" above).
 
 **Runs that share a subscription must be serialized.**  Concurrent runs do
 not ack each other's messages (each run has its own marker), but each run's
 `defer` polls lease the other run's messages as foreign and hold them for an
-ack deadline, which can push them past the other run's delivery deadline,
+ack deadline (the persistent test: up to its 120 s `max_lease`), which can push them past the other run's delivery deadline,
 make its floor probe miss, or make its redelivery checks see late messages.
 Give every concurrent run (for example each CI shard or developer) its own
 dedicated subscription.

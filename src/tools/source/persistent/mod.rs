@@ -28,13 +28,12 @@
 #![cfg_attr(not(feature = "pubsub"), allow(dead_code))]
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot, Notify, OnceCell};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::Instant;
 
 use crate::error::ToolError;
@@ -76,6 +75,21 @@ pub(crate) const RECENT_IDS: usize = 4096;
 pub(crate) const LEASE_RETRY: Duration = Duration::from_secs(1);
 /// Largest accepted nack delay (Pub/Sub's 600 s ack-deadline ceiling).
 const NACK_DELAY_MAX_MS: u64 = MAX_ACK_DEADLINE_SECS as u64 * 1000;
+/// Largest `within` honoured by [`PersistentSource::shutdown`]; anything
+/// longer (up to `Duration::MAX`) is clamped to it instead of overflowing
+/// `Instant` arithmetic.
+pub const SHUTDOWN_WITHIN_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
+/// Scheduling grace a `shutdown()` caller adds to the driver's deadline.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+
+/// `now + d` that never panics: `d` is clamped to [`SHUTDOWN_WITHIN_MAX`],
+/// and should even that overflow the platform's `Instant`, a shorter bound
+/// (then `now`) is used.
+fn deadline_after(now: Instant, d: Duration) -> Instant {
+    now.checked_add(d.min(SHUTDOWN_WITHIN_MAX))
+        .or_else(|| now.checked_add(Duration::from_secs(3600)))
+        .unwrap_or(now)
+}
 
 // ---------------------------------------------------------------------------
 // Public trait
@@ -103,9 +117,16 @@ pub trait PersistentSource: SourceClient {
     /// Resume pulling.  Idempotent; a no-op after shutdown or failure.
     async fn resume(&self);
 
-    /// Bounded graceful stop (see [`ShutdownMode`]).  Idempotent: later or
-    /// concurrent calls get the first call's report with `repeat = true`.
-    /// Never takes longer than `within` (plus scheduling noise).
+    /// Bounded graceful stop (see [`ShutdownMode`]).  Idempotent and
+    /// cancellation-safe: the first call (atomically) chooses `mode` and the
+    /// deadline and hands them to the driver, which runs the sequence and
+    /// publishes the report itself, so dropping or aborting a caller's
+    /// future does not lose it.  Every call returns that report; all but the
+    /// first have `repeat = true`.  A call never waits longer than its own
+    /// `within` (clamped to [`SHUTDOWN_WITHIN_MAX`], so `Duration::MAX` is
+    /// fine) plus scheduling noise; a later call whose `within` ends before
+    /// the report is ready returns `timed_out: true`, zero counts and
+    /// `repeat: true`.
     async fn shutdown(&self, mode: ShutdownMode, within: Duration) -> ShutdownReport;
 
     /// `&dyn SourceClient` view for run loops that take one (avoids relying
@@ -155,7 +176,8 @@ pub struct PersistentConfig {
     #[serde(with = "duration_ms")]
     pub pull_timeout: Duration,
     /// Lease sent to `modifyAckDeadline` on receipt and on every extension
-    /// (default 60 s, `[10 s, 600 s]`).
+    /// (default 60 s, `[10 s, 600 s]`), always capped by what is left of
+    /// `max_lease` (rounded down): no request sets a deadline past it.
     #[serde(with = "duration_ms")]
     pub lease_extension: Duration,
     /// Extend once this fraction of the current lease has elapsed
@@ -165,8 +187,11 @@ pub struct PersistentConfig {
     /// after it the handle stops extending.
     #[serde(with = "duration_ms")]
     pub max_lease: Duration,
-    /// `modifyAckDeadline(lease_extension)` right after each pull (default
-    /// true).  Until it succeeds the lease is assumed to be 10 s.
+    /// `modifyAckDeadline(min(lease_extension, max_lease))` right after each
+    /// pull (default true).  Until it succeeds the lease is assumed to be
+    /// 10 s.  A message the handle extended (receipt or periodic) and then
+    /// hands out with `ack: manual` / `none` gets its deadline reset to 10 s
+    /// (after any in-flight extension) instead of keeping the longer lease.
     pub receipt_modack: bool,
     /// First reconnect delay (default 500 ms, `[10 ms, 60 s]`).
     #[serde(with = "duration_ms")]
@@ -330,7 +355,8 @@ pub struct PersistentStats {
     /// Ids nacked successfully through `ack(.., Nack)`.
     pub nacked: u64,
     /// Failed `acknowledge` / `modifyAckDeadline` requests for settles and
-    /// source-initiated nacks.
+    /// source-initiated releases (`max_lease` nacks, `manual` / `none`
+    /// resets).
     pub settle_errors: u64,
     /// Settled ids that were not outstanding on this handle (forwarded anyway).
     pub unknown_settles: u64,
@@ -348,7 +374,8 @@ pub struct PersistentStats {
     pub buffer_evictions: u64,
     /// Pull responses rejected (implausible ids, missing ackId, bad body).
     pub invalid_responses: u64,
-    /// Gauge: buffered + handed-out-unsettled messages.
+    /// Gauge: buffered + handed-out-unsettled messages, including those
+    /// whose settle or release is not yet confirmed by the backend.
     pub outstanding_messages: u64,
     /// Gauge: bytes of those messages (approximate).
     pub outstanding_bytes: u64,
@@ -464,7 +491,9 @@ impl RecentIds {
 }
 
 /// State shared by the handle and the driver.  The lock is never held
-/// across an `.await`.
+/// across an `.await`.  Lease expiry and buffer hand-out both happen under
+/// it ([`Core::expire_due`]), so `poll` never hands out a message whose
+/// lease has lapsed or reached `max_lease`.
 #[derive(Debug)]
 pub(crate) struct Core {
     pub buffer: VecDeque<Buffered>,
@@ -483,11 +512,39 @@ pub(crate) struct Core {
     pub recent: RecentIds,
 }
 
+impl Core {
+    /// Expire leases at `now` and evict expired buffered messages: lapsed
+    /// ones are dropped, ones at `max_lease` move to a pending release (the
+    /// driver nacks them once no request for the id is in flight).  Called
+    /// by the driver's housekeeping **and** by `poll` before it hands
+    /// anything out.  Returns `true` when a release became pending.
+    pub fn expire_due(&mut self, now: Instant) -> bool {
+        let ex = self.leases.expire(now);
+        let evicted: HashSet<&String> = ex
+            .buffered_lapsed
+            .iter()
+            .chain(&ex.buffered_max_lease)
+            .collect();
+        if !evicted.is_empty() {
+            self.buffer.retain(|b| !evicted.contains(&b.ack_id));
+        }
+        self.stats.buffer_evictions += evicted.len() as u64;
+        self.stats.lease_expirations += ex.handed_out as u64;
+        !ex.buffered_max_lease.is_empty()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Shared {
     core: Mutex<Core>,
     /// Woken when messages arrive, on failure and on shutdown.
     pub arrived: Notify,
+    /// Deadline of the first `shutdown()` call (`Some` once one was made).
+    /// Electing the first caller and sending its command to the driver
+    /// happen under this lock, with no `.await`.
+    shutdown_req: Mutex<Option<Instant>>,
+    /// The final report, published by the driver.
+    report: watch::Sender<Option<ShutdownReport>>,
 }
 
 impl Shared {
@@ -505,11 +562,25 @@ impl Shared {
                 recent: RecentIds::default(),
             }),
             arrived: Notify::new(),
+            shutdown_req: Mutex::new(None),
+            report: watch::channel(None).0,
         }
     }
 
     pub fn core(&self) -> MutexGuard<'_, Core> {
         self.core.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Publish the final shutdown report (driver side; first one wins).
+    pub fn publish_report(&self, r: ShutdownReport) {
+        self.report.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(r);
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 
@@ -524,8 +595,6 @@ pub(crate) struct PersistentHandle<T: PullTransport> {
     shared: Arc<Shared>,
     cmd: mpsc::UnboundedSender<Command>,
     settle_timeout: Duration,
-    report: OnceCell<ShutdownReport>,
-    shutdown_called: AtomicBool,
 }
 
 /// Spawn the driver for `transport` and return the handle.  Must be called
@@ -559,8 +628,6 @@ pub(crate) fn spawn<T: PullTransport>(
         shared,
         cmd: tx,
         settle_timeout,
-        report: OnceCell::new(),
-        shutdown_called: AtomicBool::new(false),
     }))
 }
 
@@ -673,52 +740,84 @@ impl<T: PullTransport> SourceClient for PersistentHandle<T> {
     /// Drain up to `opts.batch` buffered messages, waiting at most
     /// `min(opts.timeout_ms, POLL_TIMEOUT_MAX_MS)` for the first one.  No
     /// network pull happens here, so there is no real-Pub/Sub floor.
+    ///
+    /// Expiry and hand-out are one step under the shared lock: leases that
+    /// lapsed or reached `max_lease` are evicted first (a `max_lease` nack
+    /// is left to the driver), and only messages whose lease is still valid
+    /// at that instant are handed out.
     async fn poll(&self, opts: &PollOptions) -> Result<PollOutcome, ToolError> {
         let wait = Duration::from_millis(opts.timeout_ms.min(POLL_TIMEOUT_MAX_MS));
         let deadline = Instant::now() + wait;
         let batch = opts.batch.clamp(1, POLL_BATCH_MAX) as usize;
-        let mut released = false;
+        let mut wake = false;
         let taken: Vec<Buffered> = loop {
             let notified = self.shared.arrived.notified();
             tokio::pin!(notified);
             // Register before checking, so a wake-up between the check and
             // the wait is not lost.
             notified.as_mut().enable();
-            {
-                let mut core = self.shared.core();
+            let got = {
+                let mut guard = self.shared.core();
+                let core = &mut *guard;
                 // Shutting down: buffered messages are being released, not
                 // handed out.
                 if core.shut_down {
                     return Ok(empty_outcome());
                 }
+                let now = Instant::now();
+                wake |= core.expire_due(now);
+                let mut taken: Vec<Buffered> = Vec::new();
                 if !core.buffer.is_empty() {
-                    let n = batch.min(core.buffer.len());
-                    let taken: Vec<Buffered> = core.buffer.drain(..n).collect();
+                    let mut rest = VecDeque::with_capacity(core.buffer.len());
+                    for b in core.buffer.drain(..) {
+                        // A message whose assumed lease ran out while an
+                        // extension is in flight stays buffered until the
+                        // extension resolves.
+                        if taken.len() < batch && core.leases.deliverable(&b.ack_id, now) {
+                            taken.push(b);
+                        } else {
+                            rest.push_back(b);
+                        }
+                    }
+                    core.buffer = rest;
+                }
+                if !taken.is_empty() {
                     let ids: Vec<String> = taken.iter().map(|b| b.ack_id.clone()).collect();
                     match opts.ack {
                         AckMode::Defer | AckMode::OnSuccess | AckMode::Auto => {
                             core.leases.mark_handed_out(&ids)
                         }
                         AckMode::Manual | AckMode::None => {
-                            core.leases.release(&ids);
-                            released = true;
+                            // Dropped at once, or reset to 10 s by the
+                            // driver first when the handle had extended it.
+                            core.leases.hand_off(&ids);
+                            wake = true;
                         }
                     }
                     core.stats.delivered += taken.len() as u64;
-                    break taken;
+                    Some(taken)
+                } else if core.buffer.is_empty() && core.failed.is_some() {
+                    // After a permanent failure, already-buffered messages
+                    // are returned first, then the error.
+                    let reason = core.failed.clone().unwrap_or_default();
+                    return Err(ToolError::ExecutionFailed(reason));
+                } else {
+                    None
                 }
-                // After a permanent failure, already-buffered messages are
-                // returned first, then the error.
-                if let Some(reason) = &core.failed {
-                    return Err(ToolError::ExecutionFailed(reason.clone()));
-                }
+            };
+            if let Some(taken) = got {
+                break taken;
+            }
+            if wake {
+                let _ = self.cmd.send(Command::Wake);
+                wake = false;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return Ok(empty_outcome());
             }
         };
-        if released {
-            // Capacity was freed: let the driver pull again.
+        if wake {
+            // Capacity was freed or a release is pending: let the driver act.
             let _ = self.cmd.send(Command::Wake);
         }
 
@@ -835,37 +934,44 @@ impl<T: PullTransport> PersistentSource for PersistentHandle<T> {
     }
 
     async fn shutdown(&self, mode: ShutdownMode, within: Duration) -> ShutdownReport {
-        let first = !self.shutdown_called.swap(true, Ordering::SeqCst);
-        let mut report = self
-            .report
-            .get_or_init(|| async {
-                let deadline = Instant::now() + within;
-                let (tx, rx) = oneshot::channel();
-                if self
-                    .cmd
-                    .send(Command::Shutdown {
-                        mode,
-                        deadline,
-                        reply: tx,
-                    })
-                    .is_err()
-                {
-                    // The driver is already gone (cannot normally happen
-                    // while the handle lives); nothing left to do.
-                    return ShutdownReport::default();
+        let deadline = deadline_after(Instant::now(), within);
+        // Subscribe before electing, so a report published in between is
+        // seen.
+        let mut rx = self.shared.report.subscribe();
+        // Election, parameters and submission are one synchronous step: a
+        // caller cancelled after this point has already handed its mode and
+        // deadline to the driver, which publishes the report itself.
+        let (first, wait_until) = {
+            let mut req = self
+                .shared
+                .shutdown_req
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match *req {
+                Some(first_deadline) => (false, deadline.min(first_deadline)),
+                None => {
+                    *req = Some(deadline);
+                    if self.cmd.send(Command::Shutdown { mode, deadline }).is_err() {
+                        // The driver is already gone (cannot normally happen
+                        // while the handle lives); nothing left to do.
+                        self.shared.publish_report(ShutdownReport::default());
+                    }
+                    (true, deadline)
                 }
-                // The driver honours `deadline` itself; the small grace only
-                // covers scheduling noise.
-                match tokio::time::timeout_at(deadline + Duration::from_millis(250), rx).await {
-                    Ok(Ok(r)) => r,
-                    _ => ShutdownReport {
-                        timed_out: true,
-                        ..Default::default()
-                    },
-                }
-            })
+            }
+        };
+        // The driver honours its deadline itself; the small grace only
+        // covers scheduling noise.
+        let until = wait_until.checked_add(SHUTDOWN_GRACE).unwrap_or(wait_until);
+        let published = tokio::time::timeout_at(until, rx.wait_for(Option::is_some))
             .await
-            .clone();
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|r| (*r).clone());
+        let mut report = published.unwrap_or(ShutdownReport {
+            timed_out: true,
+            ..Default::default()
+        });
         report.repeat = !first;
         report
     }
