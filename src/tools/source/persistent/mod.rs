@@ -654,8 +654,12 @@ pub(crate) struct Shared {
     /// was made).  Electing the first caller and signalling the driver
     /// happen under this lock, with no `.await`.
     shutdown_req: Mutex<Option<(ShutdownMode, Instant)>>,
-    /// A janitor task is pruning ambiguity fences.
+    /// A janitor task is pruning ambiguity fences (a mirror of
+    /// `janitor_state`, written only under its lock).
     janitor: AtomicBool,
+    /// Which janitor runs, and where to restart one should it be cancelled
+    /// (see [`ensure_janitor`]).
+    janitor_state: Mutex<JanitorState>,
     /// Re-arms a sleeping janitor when a fence ending earlier than the one
     /// it sleeps for was added.  Its own `Arc`, so the janitor can wait on
     /// it without keeping [`Shared`] alive.
@@ -701,9 +705,14 @@ impl Shared {
             ops_done: Notify::new(),
             shutdown_req: Mutex::new(None),
             janitor: AtomicBool::new(false),
+            janitor_state: Mutex::new(JanitorState::default()),
             janitor_wake: Arc::new(Notify::new()),
             report: watch::channel(None).0,
         }
+    }
+
+    fn janitor_state(&self) -> MutexGuard<'_, JanitorState> {
+        self.janitor_state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn shutdown_req(&self) -> MutexGuard<'_, Option<(ShutdownMode, Instant)>> {
@@ -732,6 +741,19 @@ impl Shared {
     }
 }
 
+/// The janitor's bookkeeping, under `Shared::janitor_state`.
+#[derive(Debug, Default)]
+pub(crate) struct JanitorState {
+    /// The generation of the running janitor (0: none runs).
+    running: u64,
+    /// The last generation handed out.
+    last: u64,
+    /// The runtime of the latest caller that found a janitor running and
+    /// so did not start one: should that janitor be cancelled (its runtime
+    /// shutting down) rather than exit, a new one is started there.
+    restart: Option<tokio::runtime::Handle>,
+}
+
 /// Make sure a janitor prunes the ambiguity fences on time, even when the
 /// driver has exited.  At most one runs; it holds only a `Weak` reference
 /// and exits once no fence remains (or the source was dropped), so it never
@@ -739,26 +761,58 @@ impl Shared {
 /// a newly added fence that ends earlier than the one it sleeps for is
 /// pruned on time too.  Outside a Tokio runtime fences are still pruned
 /// lazily by the next `modifyAckDeadline`.
+///
+/// Finding a janitor running and its termination are serialized by
+/// `Shared::janitor_state`: a caller that relies on the running janitor
+/// leaves its runtime for a restart, and a janitor that is cancelled
+/// (rather than exiting with no fence left) starts a new one there — so a
+/// fence recorded while a runtime is cancelling its janitor is never left
+/// without one.
 pub(crate) fn ensure_janitor(shared: &Arc<Shared>) {
     if shared.core().leases.next_fence_end().is_none() {
         return;
     }
-    if shared.janitor.swap(true, Ordering::AcqRel) {
-        // Stored as a permit when the janitor is not waiting right now: it
-        // then re-reads the earliest fence end before sleeping again.
-        shared.janitor_wake.notify_one();
-        return;
-    }
-    match tokio::runtime::Handle::try_current() {
-        Ok(rt) => {
-            // The guard is created here, outside the future: a task the
-            // runtime drops without polling it (it is shutting down)
-            // still resets the flag.
-            let flag = JanitorFlag(Some(Arc::downgrade(shared)));
-            rt.spawn(janitor(flag, shared.janitor_wake.clone()));
+    let rt = tokio::runtime::Handle::try_current().ok();
+    {
+        let mut st = shared.janitor_state();
+        if st.running != 0 {
+            if let Some(rt) = &rt {
+                st.restart = Some(rt.clone());
+            }
+            drop(st);
+            // Stored as a permit when the janitor is not waiting right
+            // now: it then re-reads the earliest fence end before sleeping
+            // again.
+            shared.janitor_wake.notify_one();
+            return;
         }
-        Err(_) => shared.janitor.store(false, Ordering::Release),
     }
+    if let Some(rt) = rt {
+        start_janitor(shared, &rt);
+    }
+}
+
+/// Start a janitor on `rt` unless one runs already.
+fn start_janitor(shared: &Arc<Shared>, rt: &tokio::runtime::Handle) {
+    let gen = {
+        let mut st = shared.janitor_state();
+        if st.running != 0 {
+            return;
+        }
+        st.last += 1;
+        st.running = st.last;
+        shared.janitor.store(true, Ordering::Release);
+        st.last
+    };
+    // Spawned outside the lock: a runtime shutting down drops the task —
+    // and its guard, which takes the lock — at once.  The guard is created
+    // here, outside the future: a task the runtime drops without polling
+    // it still resets the state.
+    let flag = JanitorFlag {
+        shared: Some(Arc::downgrade(shared)),
+        gen,
+    };
+    rt.spawn(janitor(flag, shared.janitor_wake.clone()));
 }
 
 /// A fence was cleared: a running janitor re-reads the earliest fence end
@@ -769,18 +823,38 @@ pub(crate) fn fences_changed(shared: &Shared) {
     }
 }
 
-/// Owned by a janitor task: resets `Shared::janitor` when the task ends
-/// without clearing it itself — cancelled, or dropped unpolled by a runtime
-/// shutting down — so a later fence can start a new janitor instead of the
-/// flag staying set (and fences piling up) forever.  Disarmed when the
-/// janitor clears the flag under the core lock, so it never clears the
-/// flag of a janitor started after that.
-struct JanitorFlag(Option<Weak<Shared>>);
+/// Owned by a janitor task of generation `gen`: when the task ends without
+/// exiting itself — cancelled, or dropped unpolled by a runtime shutting
+/// down — it resets the janitor state (only its own generation's), so a
+/// later fence can start a new janitor instead of the flag staying set
+/// (and fences piling up) forever, and starts a new janitor on the runtime
+/// of a caller that relied on this one while fences remain.  Disarmed when
+/// the janitor exits with no fence left.
+struct JanitorFlag {
+    shared: Option<Weak<Shared>>,
+    gen: u64,
+}
 
 impl Drop for JanitorFlag {
     fn drop(&mut self) {
-        if let Some(shared) = self.0.take().and_then(|w| w.upgrade()) {
+        let Some(shared) = self.shared.take().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let restart = {
+            let mut st = shared.janitor_state();
+            if st.running != self.gen {
+                return;
+            }
+            st.running = 0;
             shared.janitor.store(false, Ordering::Release);
+            st.restart.take()
+        };
+        // Taken, so a restart on a runtime that is itself shutting down
+        // (its task dropped at once) does not retry it.
+        if let Some(rt) = restart {
+            if shared.core().leases.next_fence_end().is_some() {
+                start_janitor(&shared, &rt);
+            }
         }
     }
 }
@@ -788,7 +862,7 @@ impl Drop for JanitorFlag {
 async fn janitor(mut flag: JanitorFlag, wake: Arc<Notify>) {
     loop {
         let next = {
-            let Some(shared) = flag.0.as_ref().and_then(Weak::upgrade) else {
+            let Some(shared) = flag.shared.as_ref().and_then(Weak::upgrade) else {
                 return;
             };
             let mut core = shared.core();
@@ -797,9 +871,14 @@ async fn janitor(mut flag: JanitorFlag, wake: Arc<Notify>) {
                 Some(at) => at,
                 None => {
                     // Cleared under the core lock: a fence recorded after
-                    // this sees `false` and starts a new janitor.
-                    shared.janitor.store(false, Ordering::Release);
-                    flag.0 = None;
+                    // this sees no janitor and starts a new one.
+                    let mut st = shared.janitor_state();
+                    if st.running == flag.gen {
+                        st.running = 0;
+                        st.restart = None;
+                        shared.janitor.store(false, Ordering::Release);
+                    }
+                    flag.shared = None;
                     return;
                 }
             }
@@ -1291,14 +1370,17 @@ impl<T: PullTransport> PersistentHandle<T> {
     /// `modifyAckDeadline` of those ids, queued, in flight or direct.  A
     /// positive one with an unknown outcome fences its ids.  A nack of an id
     /// still under an ambiguity fence is sent anyway, but reported as
-    /// failed: the earlier request may still apply after it.  The chunks
-    /// are attempted sequentially within `deadline` — those of the ids
-    /// `tracked` registered first, then the foreign ones, in separate
-    /// chunks — and the remaining chunks fail without being sent once it
-    /// has passed.  `tracked` is dropped (ending its `Core::direct_open`
-    /// count) as soon as its local chunks are done, so a stalled foreign
-    /// chunk never holds up a shutdown.  The statistics follow the
-    /// driver's rules (`acked` /
+    /// failed: the earlier request may still apply after it.  The ids
+    /// `tracked` registered are split from the foreign ones before
+    /// anything waits: the local ids wait for their own turn (per id, so an
+    /// earlier pending request of a foreign id does not hold them up), are
+    /// sent and resolved first; `tracked` is then dropped (ending its
+    /// `Core::direct_open` count) before the foreign ids wait for their
+    /// turn and are sent, in separate chunks, so neither a stalled foreign
+    /// chunk nor an earlier request of a foreign id holds up a shutdown.
+    /// The chunks are attempted sequentially within `deadline`, and the
+    /// remaining chunks fail without being sent once it has passed.  The
+    /// statistics follow the driver's rules (`acked` /
     /// `nacked` / `fenced_nacks` per id of a successful chunk,
     /// `settle_errors` per failed chunk, `unknown_settles` per id not
     /// outstanding here).  `prior`: an error the driver already reported
@@ -1329,165 +1411,180 @@ impl<T: PullTransport> PersistentHandle<T> {
                 wait.as_millis()
             )
         };
-        // 1. Per-id order: start once this ticket is the oldest left for
-        //    every id it still holds.
+        // 1. Split before waiting: the ids this settle registered locally
+        //    form their own phase, waited for, sent and resolved first;
+        //    then the guard is dropped (the shutdown stops waiting for this
+        //    settle) and only then the foreign ids wait for their turn.  A
+        //    nack's ticket orders each id on its own, so a pending earlier
+        //    request of a foreign id never holds up the local ones.
         let seq = ticket.as_ref().map(|t| t.seq);
-        let (ids, fenced, fenced_ids) = loop {
-            let notified = self.shared.ops_done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut core = self.shared.core();
-                let now = Instant::now();
-                core.leases.prune_fences(now);
-                let ids = match seq {
-                    Some(seq) => core.leases.ticket_ids(ids, seq),
-                    None => ids.to_vec(),
-                };
-                if ids.is_empty() {
-                    // Everything was resolved by the driver.
-                    return prior.map_or(Ok(()), Err);
-                }
-                if seq.is_none_or(|seq| core.leases.is_head(&ids, seq)) {
-                    let unknown = ids.iter().filter(|id| !core.leases.contains(id)).count();
-                    core.stats.unknown_settles += unknown as u64;
-                    if verb == Verb::Ack {
-                        break (ids, None, HashSet::new());
-                    }
-                    // One snapshot, taken when the request starts: an
-                    // earlier ambiguous request may still apply after it.
-                    let fenced_ids: HashSet<String> = ids
-                        .iter()
-                        .filter(|id| core.leases.fenced_until(id, now).is_some())
-                        .cloned()
-                        .collect();
-                    let fenced = fenced_wait(&core.leases, &ids, now);
-                    break (ids, fenced, fenced_ids);
-                }
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return Err(prior.unwrap_or_else(|| {
-                    format!(
-                        "subscription[{}] {} not sent within {} ms: an earlier \
-                         modifyAckDeadline of the same id(s) is still pending",
-                        name,
-                        verb.name(),
-                        wait.as_millis()
-                    )
-                }));
-            }
-        };
-        // 2. The chunks, in order, within the deadline: those of the ids
-        //    this settle registered locally first, then the foreign ones
-        //    (never in the same chunk).  Once the local chunks are done the
-        //    guard is dropped, so the shutdown stops waiting for this
-        //    settle even while foreign chunks are still being sent.
-        let t = self.transport.clone();
-        let (chunks, n_local) = match tracked.as_ref() {
+        let phases: Vec<Vec<String>> = match tracked.as_ref() {
             Some(tr) => {
                 let mine: HashSet<&str> = tr.ids.iter().map(String::as_str).collect();
-                let (local, foreign): (Vec<String>, Vec<String>) =
-                    ids.into_iter().partition(|id| mine.contains(id.as_str()));
-                let mut chunks = t.chunk_ack_ids(&local);
-                let n_local = chunks.len();
-                chunks.extend(t.chunk_ack_ids(&foreign));
-                (chunks, n_local)
+                let (local, foreign): (Vec<String>, Vec<String>) = ids
+                    .iter()
+                    .cloned()
+                    .partition(|id| mine.contains(id.as_str()));
+                vec![local, foreign]
             }
-            None => (t.chunk_ack_ids(&ids), 0),
+            None => vec![ids.to_vec()],
         };
+        let t = self.transport.clone();
         let mut first_err: Option<String> = None;
-        for (i, chunk) in chunks.into_iter().enumerate() {
-            if i >= n_local {
+        let mut fenced: Option<(usize, Duration)> = None;
+        'phases: for (phase, ids) in phases.into_iter().enumerate() {
+            if phase > 0 {
                 // Every local registration is resolved (any left over — not
                 // named in this call — ends as failed, as at the end).
                 drop(tracked.take());
             }
-            // The time left is handed to the transport as its own (stage-
-            // aware) deadline rather than imposed from outside, so running
-            // out of it before anything was sent (credentials) is not
-            // reported as ambiguous.  Nothing is sent once it is gone.
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                let (unbuffered, rel) = {
+            if ids.is_empty() {
+                continue;
+            }
+            // 2. Per-id order: start once this ticket is the oldest left
+            //    for every id of this phase it still holds.
+            let (ids, fenced_ids) = loop {
+                let notified = self.shared.ops_done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
                     let mut core = self.shared.core();
-                    core.stats.settle_errors += 1;
-                    core.settle_failures += 1;
-                    tracked
-                        .as_mut()
-                        .map_or((false, None), |tr| tr.resolve(&mut core, &chunk, |_| false))
-                };
+                    let now = Instant::now();
+                    core.leases.prune_fences(now);
+                    let ids = match seq {
+                        Some(seq) => core.leases.ticket_ids(&ids, seq),
+                        None => ids.clone(),
+                    };
+                    if ids.is_empty() {
+                        // Everything was resolved by the driver.
+                        continue 'phases;
+                    }
+                    if seq.is_none_or(|seq| core.leases.is_head(&ids, seq)) {
+                        let unknown = ids.iter().filter(|id| !core.leases.contains(id)).count();
+                        core.stats.unknown_settles += unknown as u64;
+                        if verb == Verb::Ack {
+                            break (ids, HashSet::new());
+                        }
+                        // One snapshot, taken when the request starts: an
+                        // earlier ambiguous request may still apply after it.
+                        let fenced_ids: HashSet<String> = ids
+                            .iter()
+                            .filter(|id| core.leases.fenced_until(id, now).is_some())
+                            .cloned()
+                            .collect();
+                        if let Some((n, left)) = fenced_wait(&core.leases, &ids, now) {
+                            let (n0, l0) = fenced.unwrap_or((0, Duration::ZERO));
+                            fenced = Some((n0 + n, l0.max(left)));
+                        }
+                        break (ids, fenced_ids);
+                    }
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    // `tracked` (if still held) and `ticket` end as failed
+                    // when dropped.
+                    return Err(prior.or(first_err).unwrap_or_else(|| {
+                        format!(
+                            "subscription[{}] {} not sent within {} ms: an earlier \
+                             modifyAckDeadline of the same id(s) is still pending",
+                            name,
+                            verb.name(),
+                            wait.as_millis()
+                        )
+                    }));
+                }
+            };
+            // 3. This phase's chunks, in order, within the deadline.
+            for chunk in t.chunk_ack_ids(&ids) {
+                // The time left is handed to the transport as its own (stage-
+                // aware) deadline rather than imposed from outside, so running
+                // out of it before anything was sent (credentials) is not
+                // reported as ambiguous.  Nothing is sent once it is gone.
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    let (unbuffered, rel) = {
+                        let mut core = self.shared.core();
+                        core.stats.settle_errors += 1;
+                        core.settle_failures += 1;
+                        tracked
+                            .as_mut()
+                            .map_or((false, None), |tr| tr.resolve(&mut core, &chunk, |_| false))
+                    };
+                    if unbuffered {
+                        self.shared.arrived.notify_waiters();
+                    }
+                    if let Some(tr) = tracked.as_ref() {
+                        tr.release(rel);
+                    }
+                    first_err.get_or_insert_with(timed_out);
+                    continue;
+                }
+                if let Some(seq) = seq {
+                    self.shared
+                        .core()
+                        .leases
+                        .mark_sent(&chunk, seq, Instant::now(), false);
+                }
+                let r = run_verb(&*t, verb, &chunk, self.settle_timeout.min(left)).await;
+                let mut fenced_now = false;
+                let mut cleared = false;
+                let mut unbuffered = false;
+                let mut rel = None;
+                {
+                    let mut core = self.shared.core();
+                    if let Some(seq) = seq {
+                        fenced_now = core.leases.end_ticket(
+                            &chunk,
+                            seq,
+                            matches!(&r, Err(e) if e.ambiguous),
+                        );
+                    }
+                    match (&r, verb) {
+                        (Ok(()), Verb::Ack) => {
+                            core.stats.acked += chunk.len() as u64;
+                            core.settled_ok += chunk.len() as u64;
+                            for id in &chunk {
+                                cleared |= core.leases.clear_fence(id);
+                            }
+                        }
+                        (Ok(()), Verb::Modack(_)) => {
+                            let k =
+                                chunk.iter().filter(|id| fenced_ids.contains(*id)).count() as u64;
+                            core.stats.fenced_nacks += k;
+                            core.stats.nacked += chunk.len() as u64 - k;
+                            core.settled_ok += chunk.len() as u64 - k;
+                        }
+                        (Err(e), _) => {
+                            core.stats.settle_errors += 1;
+                            core.settle_failures += 1;
+                            first_err.get_or_insert_with(|| e.message.clone());
+                        }
+                    }
+                    // Lease state and buffer, per id: confirmed (a nack of a
+                    // fenced id excepted) or failed, as in `Driver::on_chunk`.
+                    if let Some(tr) = tracked.as_mut() {
+                        (unbuffered, rel) = tr.resolve(&mut core, &chunk, |id| match (&r, verb) {
+                            (Ok(()), Verb::Ack) => true,
+                            (Ok(()), Verb::Modack(_)) => !fenced_ids.contains(id),
+                            (Err(_), _) => false,
+                        });
+                    }
+                }
                 if unbuffered {
+                    // A FIFO `poll` behind a settling buffered entry may proceed.
                     self.shared.arrived.notify_waiters();
                 }
                 if let Some(tr) = tracked.as_ref() {
                     tr.release(rel);
                 }
-                first_err.get_or_insert_with(timed_out);
-                continue;
-            }
-            if let Some(seq) = seq {
-                self.shared
-                    .core()
-                    .leases
-                    .mark_sent(&chunk, seq, Instant::now(), false);
-            }
-            let r = run_verb(&*t, verb, &chunk, self.settle_timeout.min(left)).await;
-            let mut fenced_now = false;
-            let mut cleared = false;
-            let mut unbuffered = false;
-            let mut rel = None;
-            {
-                let mut core = self.shared.core();
-                if let Some(seq) = seq {
-                    fenced_now =
-                        core.leases
-                            .end_ticket(&chunk, seq, matches!(&r, Err(e) if e.ambiguous));
+                if seq.is_some() {
+                    self.shared.ops_done.notify_waiters();
                 }
-                match (&r, verb) {
-                    (Ok(()), Verb::Ack) => {
-                        core.stats.acked += chunk.len() as u64;
-                        core.settled_ok += chunk.len() as u64;
-                        for id in &chunk {
-                            cleared |= core.leases.clear_fence(id);
-                        }
-                    }
-                    (Ok(()), Verb::Modack(_)) => {
-                        let k = chunk.iter().filter(|id| fenced_ids.contains(*id)).count() as u64;
-                        core.stats.fenced_nacks += k;
-                        core.stats.nacked += chunk.len() as u64 - k;
-                        core.settled_ok += chunk.len() as u64 - k;
-                    }
-                    (Err(e), _) => {
-                        core.stats.settle_errors += 1;
-                        core.settle_failures += 1;
-                        first_err.get_or_insert_with(|| e.message.clone());
-                    }
+                if fenced_now {
+                    ensure_janitor(&self.shared);
                 }
-                // Lease state and buffer, per id: confirmed (a nack of a
-                // fenced id excepted) or failed, as in `Driver::on_chunk`.
-                if let Some(tr) = tracked.as_mut() {
-                    (unbuffered, rel) = tr.resolve(&mut core, &chunk, |id| match (&r, verb) {
-                        (Ok(()), Verb::Ack) => true,
-                        (Ok(()), Verb::Modack(_)) => !fenced_ids.contains(id),
-                        (Err(_), _) => false,
-                    });
+                if cleared {
+                    fences_changed(&self.shared);
                 }
-            }
-            if unbuffered {
-                // A FIFO `poll` behind a settling buffered entry may proceed.
-                self.shared.arrived.notify_waiters();
-            }
-            if let Some(tr) = tracked.as_ref() {
-                tr.release(rel);
-            }
-            if seq.is_some() {
-                self.shared.ops_done.notify_waiters();
-            }
-            if fenced_now {
-                ensure_janitor(&self.shared);
-            }
-            if cleared {
-                fences_changed(&self.shared);
             }
         }
         drop(ticket);

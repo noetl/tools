@@ -4412,3 +4412,211 @@ fn janitor_dropped_by_its_runtime_shutting_down_resets_its_flag() {
     });
     drop(h);
 }
+
+// ---------------------------------------------------------------------------
+// Codex review round 12 regressions (noetl/tools#143)
+// ---------------------------------------------------------------------------
+
+/// Codex review round 12 P2-1: a mixed direct nack of a local buffered id
+/// and a foreign id, made while a `NackBuffered` shutdown is still flushing
+/// and an earlier foreign-only delayed nack of the same foreign id stalls.
+/// The local id is split off before the per-id ordering wait, so it is not
+/// held behind the foreign id's earlier ticket: it is sent and resolved at
+/// once, the shutdown stops waiting for it and releases the other buffered
+/// message well before its deadline.  The foreign id keeps its per-id
+/// order (sent only after the earlier nack ended) and the caller gets the
+/// combined outcome.
+#[tokio::test(start_paused = true)]
+async fn mixed_direct_nack_behind_a_stalled_foreign_nack_is_not_waited_for() {
+    let fake = Fake::with_idle(ms(50));
+    let t0 = Instant::now();
+    let (h, shared, slow_ack, stop) = shutdown_flushing_with_buffered(&fake, s(5)).await;
+    // In order: the foreign nack of `f` (stalls 9 s), the nack of `b`, the
+    // shutdown's release of `c`.
+    fake.delay_modacks(&[9_000, 0, 0]);
+    let foreign = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["f"]), nack_secs(30)).await })
+    };
+    settle_for(10).await;
+    assert_eq!(
+        fake.modack_events("f"),
+        vec![(fake.modack_events("f")[0].0, false, 30)],
+        "the foreign nack is in flight"
+    );
+    let mixed = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["b", "f"]), nack_secs(30)).await })
+    };
+    settle_for(10).await;
+    {
+        let core = shared.core();
+        assert!(core.direct_owned.is_empty(), "`b` resolved");
+        assert_eq!(core.direct_open, 0, "no local work left");
+    }
+    assert!(
+        fake.modack_events("b")
+            .iter()
+            .any(|(_, done, secs)| *done && *secs == 30),
+        "`b` sent without waiting for `f`'s earlier nack"
+    );
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert!(t0.elapsed() < s(3), "not held up: {:?}", t0.elapsed());
+    assert!(!r.timed_out, "{r:?}");
+    assert_eq!(zero_modacks(&fake, "b"), 0, "nacked by the caller");
+    assert_eq!(zero_modacks(&fake, "c"), 1, "released in time");
+    assert_eq!(r.nacked_buffered, 1, "{r:?}");
+    assert_eq!((r.nack_errors, r.left_to_direct_settles), (0, 0), "{r:?}");
+    assert!(!mixed.is_finished(), "`f` still waits for its earlier nack");
+    foreign.await.unwrap().unwrap();
+    mixed.await.unwrap().unwrap();
+    // Per-id order for `f`: the mixed nack started only after the first
+    // one ended.
+    let f = fake.modack_events("f");
+    assert_eq!(
+        f.iter().map(|(_, done, _)| *done).collect::<Vec<_>>(),
+        vec![false, true, false, true],
+        "{f:?}"
+    );
+    let core = shared.core();
+    assert_eq!(core.stats.nacked, 3, "f twice, b: {:?}", core.stats);
+    assert_eq!(core.stats.unknown_settles, 2, "{:?}", core.stats);
+    assert!(core.direct_owned.is_empty());
+    assert_eq!(core.direct_open, 0);
+    assert!(core.leases.is_empty());
+}
+
+/// Codex review round 12 P2-1: the local ids of a mixed direct nack are
+/// confirmed first, but a failed foreign chunk (sent after its earlier
+/// ticket ended) still fails the caller's combined outcome.
+#[tokio::test(start_paused = true)]
+async fn mixed_direct_nack_reports_a_failed_foreign_chunk_after_the_local_one() {
+    let fake = Fake::with_idle(ms(50));
+    let (h, shared, slow_ack, stop) = shutdown_flushing_with_buffered(&fake, s(5)).await;
+    fake.delay_modacks(&[1_000, 0, 0]);
+    // By completion: `b` (at once), the first nack of `f` (1 s) succeed;
+    // the second nack of `f` fails (`c`'s later release succeeds).
+    fake.modack_results
+        .lock()
+        .unwrap()
+        .extend([Ok(()), Ok(()), Err(unavailable())]);
+    let foreign = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["f"]), nack_secs(30)).await })
+    };
+    settle_for(10).await;
+    let res = h.ack(&ids(&["f", "b"]), nack_secs(30)).await;
+    assert!(res.is_err(), "the foreign chunk failed: {res:?}");
+    foreign.await.unwrap().unwrap();
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert!(!r.timed_out, "{r:?}");
+    assert_eq!(zero_modacks(&fake, "b"), 0, "`b` was confirmed");
+    assert_eq!(zero_modacks(&fake, "c"), 1);
+    let core = shared.core();
+    assert_eq!(core.stats.settle_errors, 1, "{:?}", core.stats);
+    assert!(core.direct_owned.is_empty());
+    assert_eq!(core.direct_open, 0);
+}
+
+/// Codex review round 12 P3-1: runtime B records a fence while runtime A's
+/// janitor is still running (so B relies on it and starts none), then A
+/// shuts down, cancelling its janitor.  The cancelled janitor's guard
+/// hands over to a new janitor on B, which prunes B's fence on time —
+/// rather than clearing the flag and leaving no janitor at all.
+#[test]
+fn janitor_cancelled_after_another_runtime_relied_on_it_is_restarted_there() {
+    let (cfg, _) = PersistentConfig::default().validated();
+    let shared = Arc::new(Shared::new(cfg.lease_params()));
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt_a.block_on(async {
+        shared
+            .core()
+            .leases
+            .fence_ambiguous(&ids(&["long"]), Instant::now(), 600);
+        ensure_janitor(&shared);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(shared.janitor.load(Ordering::Acquire), "A's janitor runs");
+    });
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt_b.block_on(async {
+        shared
+            .core()
+            .leases
+            .fence_ambiguous(&ids(&["short"]), Instant::now(), 10);
+        // A's janitor is still alive: B relies on it.
+        ensure_janitor(&shared);
+        assert!(shared.janitor.load(Ordering::Acquire));
+    });
+    // A shuts down, cancelling its janitor after B relied on it.
+    drop(rt_a);
+    assert!(
+        shared.janitor.load(Ordering::Acquire),
+        "a new janitor was started on B"
+    );
+    rt_b.block_on(async {
+        // 10 s + 11 s (settle_timeout + backstop grace) + margin.
+        tokio::time::advance(s(30)).await;
+        settle_for(1).await;
+        assert_eq!(
+            shared.core().leases.fence_len(),
+            1,
+            "B's fence was pruned on time"
+        );
+        assert!(shared.janitor.load(Ordering::Acquire), "for the long one");
+    });
+    drop(rt_b);
+    assert!(
+        !shared.janitor.load(Ordering::Acquire),
+        "B's janitor reset the state when B shut down"
+    );
+}
+
+/// Codex review round 12 P3-1: a janitor whose restart runtime is itself
+/// gone does not loop: its replacement is dropped at once and the state is
+/// reset, so a later fence starts a new janitor.
+#[test]
+fn janitor_restart_on_a_runtime_already_gone_resets_the_state() {
+    let (cfg, _) = PersistentConfig::default().validated();
+    let shared = Arc::new(Shared::new(cfg.lease_params()));
+    let rt = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    };
+    let rt_a = rt();
+    rt_a.block_on(async {
+        shared
+            .core()
+            .leases
+            .fence_ambiguous(&ids(&["f"]), Instant::now(), 600);
+        ensure_janitor(&shared);
+        tokio::task::yield_now().await;
+    });
+    let rt_b = rt();
+    rt_b.block_on(async { ensure_janitor(&shared) });
+    drop(rt_b);
+    drop(rt_a);
+    assert!(!shared.janitor.load(Ordering::Acquire), "no janitor left");
+    let rt_c = rt();
+    rt_c.block_on(async {
+        ensure_janitor(&shared);
+        assert!(shared.janitor.load(Ordering::Acquire), "a new janitor");
+        tokio::time::advance(s(700)).await;
+        settle_for(1).await;
+        assert_eq!(shared.core().leases.fence_len(), 0, "pruned");
+        assert!(!shared.janitor.load(Ordering::Acquire), "and exited");
+    });
+}

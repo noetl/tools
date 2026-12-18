@@ -638,11 +638,14 @@ what arrives, extends leases and forwards acks.
   sent if none frees up in time.  After shutdown, `ack` calls Pub/Sub
   directly, so a late ack is never refused; those calls go through the
   same per-id ordering and fences as the driver (below).  Their chunks are
-  attempted sequentially within the caller's deadline — those of ids still
-  outstanding on this handle first, then foreign ids in their own chunks —
-  and once that deadline has passed the remaining chunks fail without being
-  sent.  A `NackBuffered` shutdown waits only for the local chunks, never
-  for the foreign ones.  These calls update `acked`, `nacked`,
+  attempted sequentially within the caller's deadline — ids still
+  outstanding on this handle are split from foreign ids before any per-id
+  ordering wait, wait for their own turn and are sent first, then foreign
+  ids wait for theirs and are sent in their own chunks — and once that
+  deadline has passed the remaining chunks fail without being sent.  A
+  `NackBuffered` shutdown waits only for the local ids (their ordering wait
+  and their chunks), not for the foreign ones or for an earlier pending
+  request of a foreign id.  These calls update `acked`, `nacked`,
   `fenced_nacks`, `settle_errors` and `unknown_settles` by the same rules,
   and the caller gets the combined outcome of all its chunks.
 - **modAck ordering.**  Every `modifyAckDeadline` — the receipt modAck and
