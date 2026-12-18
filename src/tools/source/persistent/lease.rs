@@ -7,23 +7,32 @@
 //! source-initiated releases are ready to be sent.  The driver performs the
 //! I/O and reports back.
 //!
-//! **Per-id modAck ordering.**  The table also counts the lease requests
-//! (`modifyAckDeadline` extensions and releases) in flight per ack id,
-//! independently of whether the id is still tracked.  A terminal
-//! `modifyAckDeadline` (a user nack or a source release) is only sent for an
-//! id with no request in flight, so a positive extension can never land
-//! after — and undo — a nack.
+//! **Per-id modAck coordinator.**  The table counts every
+//! `modifyAckDeadline` in flight per ack id — lease extensions, source
+//! releases, user nacks (with or without a delay) sent by the driver, and
+//! direct calls made after the driver exited — independently of whether the
+//! id is still tracked.  The table lives in the handle's shared state, so it
+//! outlives the driver.  A `modifyAckDeadline` for an id is only sent once
+//! no other one for that id is in flight, so the server sees them in order
+//! and a positive request can never land after — and undo — a later nack.
 //!
 //! **Ambiguity fences.**  A positive `modifyAckDeadline` whose outcome is
-//! unknown (client timeout or a transport failure after sending, or a
-//! request abandoned at shutdown) may still be applied server-side after a
-//! later nack.  Its id is then *fenced* until the deadline it requested has
-//! conservatively elapsed (`sent_at + request_timeout + secs +`
-//! [`FENCE_MARGIN`]).  A terminal `modifyAckDeadline` for a fenced id is
-//! still sent, but never reported as cleanly applied: a user nack is
-//! reported as failed and a source release is kept (and re-sent once the
-//! fence ends).  Fences survive shutdown (the direct-settle fallback checks
-//! them) and are pruned once they end, so they are bounded in time.
+//! unknown (client timeout, a transport failure after sending, a retryable
+//! HTTP status such as 5xx / 408 / 429, or a request abandoned at shutdown)
+//! may still be applied server-side after a later nack.  Its id is then
+//! *fenced* until the deadline it requested has conservatively elapsed
+//! (`sent_at + request_timeout + secs +` [`FENCE_MARGIN`]).  A
+//! `modifyAckDeadline` for a fenced id is still sent, but never reported as
+//! cleanly applied: a user nack is reported as failed and a source release
+//! is kept (and re-sent once the fence ends).  A confirmed ack clears the
+//! id's fence (nothing can resurrect an acknowledged message).
+//!
+//! Fences are bounded in time (pruned once they end, by the driver and,
+//! after it exited, by a janitor task that runs only while fences remain)
+//! and in space: at most [`FENCE_MAX`] ids are fenced individually.  Past
+//! that cap, a further fence is folded into one *overflow fence* that
+//! applies to every id until it ends: nothing is dropped early, every nack
+//! in that window is conservatively reported as unconfirmed.
 
 #![cfg_attr(not(feature = "pubsub"), allow(dead_code))]
 
@@ -45,6 +54,9 @@ pub(crate) const RELEASE_RESET_SECS: u32 = 10;
 const MIN_EXTENSION_GAIN: Duration = Duration::from_secs(1);
 /// Slack added to an ambiguity fence (clock skew, network delivery).
 pub(crate) const FENCE_MARGIN: Duration = Duration::from_secs(5);
+/// Most ids fenced individually (see the module docs for what happens past
+/// it).  Equal to the largest `max_outstanding_messages`.
+pub(crate) const FENCE_MAX: usize = 10_000;
 /// First retry delay of a failed source release; doubles per attempt.
 const RELEASE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 /// Largest retry delay of a failed source release.
@@ -58,11 +70,26 @@ pub(crate) struct LeaseParams {
     /// Extend once this fraction of the current lease has elapsed.
     pub refresh_ratio: f64,
     /// Total lease per message, counted from receipt.  No request ever sets
-    /// a deadline past it.
+    /// a deadline past it, even when applied as late as its client deadline.
     pub max_lease: Duration,
     /// Client deadline of one lease request (`settle_timeout`): bounds how
-    /// late an ambiguous request may still be applied.
+    /// late a request may still be applied.
     pub request_timeout: Duration,
+}
+
+/// What a settling lease was before its first pending user settle, restored
+/// (exactly) when every pending settle failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prior {
+    /// Buffered: its buffer entry stays in place (skipped by `poll`).
+    Buffered,
+    HandedOut,
+    /// A pending source release (retry metadata stays on the lease).
+    Releasing {
+        secs: u32,
+    },
+    /// A source release confirmed while settling: nothing to restore.
+    Released,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,12 +101,13 @@ pub(crate) enum LeaseState {
     /// `pending` user settles (`ack` / `nack`) are queued or in flight.
     /// Still counted as outstanding and no longer extended.  The first
     /// success removes the lease, whatever the others do.  Only once every
-    /// pending settle failed is the outcome applied: when `restore` (it was
-    /// managed before) and at least one failed settle was an ack
-    /// (`ack_failed`), lease management resumes (`HandedOut`); otherwise
+    /// pending settle failed is the `prior` state restored: a pending
+    /// release always (its reset is still needed), a buffered or handed-out
+    /// lease when at least one failed settle was an ack (`ack_failed`).
+    /// Otherwise (only nacks failed, or the release was confirmed meanwhile)
     /// the lease is dropped (it redelivers when the current lease ends).
     Settling {
-        restore: bool,
+        prior: Prior,
         pending: u32,
         ack_failed: bool,
     },
@@ -100,8 +128,14 @@ pub(crate) struct Lease {
     pub last_set: Instant,
     /// Length of the current lease.
     pub lease_len: Duration,
-    /// `last_set + lease_len`.
+    /// `last_set + lease_len`: the **earliest** the server lease may end
+    /// (the request was applied as soon as it was sent).  Drives delivery,
+    /// refresh and lapse.
     pub expires_at: Instant,
+    /// The **latest** a confirmed lease may end: the completion time of a
+    /// successful extension plus its seconds (it may have been applied just
+    /// before the answer).  Drives when a failing release is given up.
+    pub held_until: Instant,
     pub state: LeaseState,
     /// The handle has sent a `modifyAckDeadline` extension for this id
     /// (receipt or periodic), so the server deadline may exceed the
@@ -120,6 +154,12 @@ impl Lease {
         self.received_at + p.max_lease
     }
 
+    /// Latest deadline a request sent now may set: one applied as late as
+    /// its client deadline must still end by `max_lease`.
+    fn ext_limit(&self, p: &LeaseParams) -> Instant {
+        self.received_at + p.max_lease.saturating_sub(p.request_timeout)
+    }
+
     fn refresh_at(&self, p: &LeaseParams) -> Instant {
         let due = self.last_set + self.lease_len.mul_f64(p.refresh_ratio);
         match self.not_before {
@@ -134,17 +174,23 @@ impl Lease {
     }
 
     /// Another extension would still move the deadline (by at least
-    /// [`MIN_EXTENSION_GAIN`]) without passing `max_lease`.
+    /// [`MIN_EXTENSION_GAIN`]) without passing `max_lease`, even if applied
+    /// as late as its client deadline.
     fn extendable(&self, p: &LeaseParams) -> bool {
-        self.expires_at + MIN_EXTENSION_GAIN <= self.max_at(p)
+        self.expires_at + MIN_EXTENSION_GAIN <= self.ext_limit(p)
     }
 }
 
-/// Whole seconds of `min(extension, max_at - now)`, rounded **down** so the
-/// request never sets a deadline past `max_lease`, capped at
-/// [`MAX_ACK_DEADLINE_SECS`].  `0` means "nothing left to extend".
+/// Whole seconds of `min(extension, max_at - (now + request_timeout))`,
+/// rounded **down** and capped at [`MAX_ACK_DEADLINE_SECS`], so a request
+/// sent at `now` never sets a deadline past `max_lease` even when the server
+/// applies it as late as its client deadline.  `0` means "nothing left to
+/// extend".
 fn capped_secs(p: &LeaseParams, max_at: Instant, now: Instant) -> u32 {
-    let want = p.extension.min(max_at.saturating_duration_since(now));
+    let left = max_at
+        .saturating_duration_since(now)
+        .saturating_sub(p.request_timeout);
+    let want = p.extension.min(left);
     want.as_secs().min(u64::from(MAX_ACK_DEADLINE_SECS)) as u32
 }
 
@@ -192,10 +238,16 @@ pub(crate) struct LeaseTable {
     /// not the id is still tracked in `leases`.
     inflight: HashMap<String, Inflight>,
     /// Ambiguity fences: until when an earlier positive request for the id
-    /// with an unknown outcome may still apply (tracked or not).
+    /// with an unknown outcome may still apply (tracked or not).  At most
+    /// `fence_cap` entries.
     fences: HashMap<String, Instant>,
     /// Earliest fence end (prune hint).
     fence_next: Option<Instant>,
+    /// Individual fences kept at most ([`FENCE_MAX`]).
+    fence_cap: usize,
+    /// The overflow fence: fences past `fence_cap`, folded into one that
+    /// applies to every id until it ends.
+    overflow_until: Option<Instant>,
 }
 
 impl LeaseTable {
@@ -207,7 +259,39 @@ impl LeaseTable {
             inflight: HashMap::new(),
             fences: HashMap::new(),
             fence_next: None,
+            fence_cap: FENCE_MAX,
+            overflow_until: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_fence_cap(&mut self, cap: usize) {
+        self.fence_cap = cap;
+    }
+
+    #[cfg(test)]
+    pub fn overflow_until(&self) -> Option<Instant> {
+        self.overflow_until
+    }
+
+    /// `id` is tracked (outstanding on this handle).
+    pub fn contains(&self, id: &str) -> bool {
+        self.leases.contains_key(id)
+    }
+
+    /// `id` is buffered and not settling.
+    pub fn is_buffered(&self, id: &str) -> bool {
+        self.leases
+            .get(id)
+            .is_some_and(|l| l.state == LeaseState::Buffered)
+    }
+
+    /// `id` has a user settle pending (a buffered one stays in the buffer
+    /// until it is confirmed; `poll` skips it).
+    pub fn is_settling(&self, id: &str) -> bool {
+        self.leases
+            .get(id)
+            .is_some_and(|l| matches!(l.state, LeaseState::Settling { .. }))
     }
 
     #[cfg(test)]
@@ -271,6 +355,7 @@ impl LeaseTable {
                 last_set: now,
                 lease_len: len,
                 expires_at: now + len,
+                held_until: now + len,
                 state: LeaseState::Buffered,
                 extended: false,
                 not_before: None,
@@ -337,36 +422,68 @@ impl LeaseTable {
     /// an unknown outcome.  A positive one may still be applied up to the
     /// client deadline and then hold the message for `secs`: fence the ids
     /// until that has conservatively elapsed.  A nack (`secs == 0`) needs
-    /// no fence.
-    pub fn fence_ambiguous(&mut self, ids: &[String], sent_at: Instant, secs: u32) {
-        if secs == 0 {
-            return;
+    /// no fence.  Past `fence_cap` individual fences, the overflow fence is
+    /// extended instead (never dropping one).  Returns `true` when a fence
+    /// was recorded.
+    pub fn fence_ambiguous(&mut self, ids: &[String], sent_at: Instant, secs: u32) -> bool {
+        if secs == 0 || ids.is_empty() {
+            return false;
         }
         let until = sent_at
             + self.params.request_timeout
             + Duration::from_secs(u64::from(secs))
             + FENCE_MARGIN;
         for id in ids {
-            let e = self.fences.entry(id.clone()).or_insert(until);
-            if *e < until {
-                *e = until;
+            if let Some(e) = self.fences.get_mut(id) {
+                if *e < until {
+                    *e = until;
+                }
+            } else if self.fences.len() < self.fence_cap {
+                self.fences.insert(id.clone(), until);
+                self.fence_next = Some(self.fence_next.map_or(until, |n| n.min(until)));
+            } else {
+                self.overflow_until = Some(self.overflow_until.map_or(until, |o| o.max(until)));
             }
         }
-        self.fence_next = Some(self.fence_next.map_or(until, |n| n.min(until)));
+        true
+    }
+
+    /// The end of `id`'s fence (its own or the overflow fence), ended or not.
+    fn fence_end(&self, id: &str) -> Option<Instant> {
+        match (self.fences.get(id).copied(), self.overflow_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Until when `id` is fenced, if it still is at `now`.
     pub fn fenced_until(&self, id: &str, now: Instant) -> Option<Instant> {
-        self.fences.get(id).copied().filter(|u| *u > now)
+        self.fence_end(id).filter(|u| *u > now)
+    }
+
+    /// A confirmed ack: nothing can resurrect the message, drop its fence.
+    pub fn clear_fence(&mut self, id: &str) {
+        self.fences.remove(id);
     }
 
     /// Drop the fences that ended by `now` (cheap unless one did).
     pub fn prune_fences(&mut self, now: Instant) {
+        if self.overflow_until.is_some_and(|o| o <= now) {
+            self.overflow_until = None;
+        }
         if self.fence_next.is_none_or(|n| now < n) {
             return;
         }
         self.fences.retain(|_, u| *u > now);
         self.fence_next = self.fences.values().min().copied();
+    }
+
+    /// When the next fence ends (the janitor's wake-up), if any remains.
+    pub fn next_fence_end(&self) -> Option<Instant> {
+        match (self.fence_next, self.overflow_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     // -- hand-out -------------------------------------------------------------
@@ -427,85 +544,99 @@ impl LeaseTable {
     /// A user settle for `ids` was queued (one per id and caller; each is
     /// later resolved by exactly one [`Self::settle_ok`] or
     /// [`Self::settle_failed`]).  Tracked ids move to `Settling` (still
-    /// outstanding, no longer extended; a pending source release is
-    /// superseded), or count one more pending settle.  Returns `(ids that
-    /// were buffered, unknown count)`; ids already settling count as known.
-    pub fn begin_settle(&mut self, ids: &[String]) -> (Vec<String>, usize) {
-        let mut buffered = Vec::new();
+    /// outstanding, no longer extended, a pending source release paused),
+    /// remembering their prior state, or count one more pending settle.  A
+    /// buffered id keeps its buffer entry.  Returns how many ids are not
+    /// tracked; ids already settling count as known.
+    pub fn begin_settle(&mut self, ids: &[String]) -> usize {
         let mut unknown = 0;
-        let settling = |restore| LeaseState::Settling {
-            restore,
-            pending: 1,
-            ack_failed: false,
-        };
         for id in ids {
-            match self.leases.get_mut(id) {
-                None => unknown += 1,
-                Some(l) => match l.state {
-                    LeaseState::Buffered => {
-                        buffered.push(id.clone());
-                        l.state = settling(true);
-                    }
-                    LeaseState::HandedOut => l.state = settling(true),
-                    LeaseState::Releasing { .. } => l.state = settling(false),
-                    LeaseState::Settling {
-                        restore,
-                        pending,
+            let Some(l) = self.leases.get_mut(id) else {
+                unknown += 1;
+                continue;
+            };
+            let prior = match l.state {
+                LeaseState::Buffered => Prior::Buffered,
+                LeaseState::HandedOut => Prior::HandedOut,
+                LeaseState::Releasing { secs, .. } => Prior::Releasing { secs },
+                LeaseState::Settling {
+                    prior,
+                    pending,
+                    ack_failed,
+                } => {
+                    l.state = LeaseState::Settling {
+                        prior,
+                        pending: pending.saturating_add(1),
                         ack_failed,
-                    } => {
-                        l.state = LeaseState::Settling {
-                            restore,
-                            pending: pending.saturating_add(1),
-                            ack_failed,
-                        };
-                    }
-                },
-            }
+                    };
+                    continue;
+                }
+            };
+            l.state = LeaseState::Settling {
+                prior,
+                pending: 1,
+                ack_failed: false,
+            };
         }
-        (buffered, unknown)
+        unknown
     }
 
     /// The backend confirmed a settle of `id`: stop tracking it, whatever
-    /// other settles of it still pending (or already failed) do.
-    pub fn settle_ok(&mut self, id: &str) {
-        if matches!(
-            self.leases.get(id).map(|l| l.state),
-            Some(LeaseState::Settling { .. })
-        ) {
-            self.remove(id);
-        }
+    /// other settles of it still pending (or already failed) do.  Returns
+    /// `true` when it was buffered (the caller drops its buffer entry).
+    pub fn settle_ok(&mut self, id: &str) -> bool {
+        let prior = match self.leases.get(id).map(|l| l.state) {
+            Some(LeaseState::Settling { prior, .. }) => prior,
+            _ => return false,
+        };
+        self.remove(id);
+        prior == Prior::Buffered
     }
 
     /// A settle of `id` failed (`was_ack`: it was an ack / term).  Nothing
     /// changes while other settles of the id are pending.  Once all failed,
-    /// a previously managed id with a failed ack goes back under lease
-    /// management (`HandedOut`, so it keeps being extended and can be acked
-    /// again); otherwise (only nacks failed, or it was being released) it
-    /// is dropped.
-    pub fn settle_failed(&mut self, id: &str, was_ack: bool) {
+    /// the prior state is restored exactly — a pending release always (with
+    /// its retry metadata), a buffered (entry still in place) or handed-out
+    /// lease when an ack failed — and otherwise the lease is dropped.
+    /// Returns `true` when a buffered id was dropped (the caller drops its
+    /// buffer entry).
+    pub fn settle_failed(&mut self, id: &str, was_ack: bool) -> bool {
         let Some(l) = self.leases.get_mut(id) else {
-            return;
+            return false;
         };
         let LeaseState::Settling {
-            restore,
+            prior,
             pending,
             ack_failed,
         } = l.state
         else {
-            return;
+            return false;
         };
         let ack_failed = ack_failed || was_ack;
         let pending = pending.saturating_sub(1);
         if pending > 0 {
             l.state = LeaseState::Settling {
-                restore,
+                prior,
                 pending,
                 ack_failed,
             };
-        } else if restore && ack_failed {
-            l.state = LeaseState::HandedOut;
-        } else {
-            self.remove(id);
+            return false;
+        }
+        let restored = match prior {
+            Prior::Releasing { secs } => Some(LeaseState::Releasing { secs, sent: false }),
+            Prior::Buffered if ack_failed => Some(LeaseState::Buffered),
+            Prior::HandedOut if ack_failed => Some(LeaseState::HandedOut),
+            Prior::Buffered | Prior::HandedOut | Prior::Released => None,
+        };
+        match restored {
+            Some(state) => {
+                l.state = state;
+                false
+            }
+            None => {
+                self.remove(id);
+                prior == Prior::Buffered
+            }
         }
     }
 
@@ -550,15 +681,35 @@ impl LeaseTable {
             let Some(l) = self.leases.get_mut(id) else {
                 continue;
             };
-            let LeaseState::Releasing { secs, .. } = l.state else {
-                continue;
+            // A release paused by a pending user settle is updated in the
+            // state that settle restores if it fails.
+            let settling = match l.state {
+                LeaseState::Releasing { .. } => None,
+                LeaseState::Settling {
+                    prior: Prior::Releasing { .. },
+                    pending,
+                    ack_failed,
+                } => Some((pending, ack_failed)),
+                _ => continue,
             };
-            if ok && fence.is_none() {
+            let clean = ok && fence.is_none();
+            if let Some((pending, ack_failed)) = settling {
+                if clean {
+                    l.state = LeaseState::Settling {
+                        prior: Prior::Released,
+                        pending,
+                        ack_failed,
+                    };
+                    continue;
+                }
+            } else if clean {
                 self.remove(id);
                 continue;
             }
             l.release_attempts = l.release_attempts.saturating_add(1);
-            l.state = LeaseState::Releasing { secs, sent: false };
+            if let LeaseState::Releasing { secs, .. } = l.state {
+                l.state = LeaseState::Releasing { secs, sent: false };
+            }
             l.not_before = Some(match fence {
                 Some(until) if ok => until,
                 _ => now + release_backoff(l.release_attempts),
@@ -566,12 +717,13 @@ impl LeaseTable {
         }
     }
 
-    /// When the lease the server may hold for a releasing `id` ends: its
-    /// last confirmed deadline or the end of its ambiguity fence.
+    /// When the lease the server may hold for a releasing `id` ends: the
+    /// latest its last confirmed extension may end, or the end of its
+    /// ambiguity fence.
     fn known_end(&self, id: &str, l: &Lease) -> Instant {
-        match self.fences.get(id) {
-            Some(f) if *f > l.expires_at => *f,
-            _ => l.expires_at,
+        match self.fence_end(id) {
+            Some(f) if f > l.held_until => f,
+            _ => l.held_until,
         }
     }
 
@@ -605,11 +757,13 @@ impl LeaseTable {
     // -- extensions ---------------------------------------------------------------
 
     /// Seconds for the receipt `modifyAckDeadline` of messages received at
-    /// `now`: `min(lease_extension, max_lease)`, rounded down.
+    /// `now`: `min(lease_extension, max_lease - request_timeout)`, rounded
+    /// down (a receipt modAck applied as late as its client deadline still
+    /// ends by `max_lease`).  `0`: no receipt modAck.
     pub fn receipt_secs(&self) -> u32 {
         let p = self.params;
         p.extension
-            .min(p.max_lease)
+            .min(p.max_lease.saturating_sub(p.request_timeout))
             .as_secs()
             .min(u64::from(MAX_ACK_DEADLINE_SECS)) as u32
     }
@@ -625,7 +779,8 @@ impl LeaseTable {
     }
 
     /// Leases due for an extension at `now`, grouped by the seconds to send
-    /// (`min(extension, time left to max_lease)`, rounded down).  The
+    /// (`min(extension, time left to max_lease - request_timeout)`, rounded
+    /// down).  The
     /// returned ids are marked extended and their requests begun.  Leases
     /// not managed, with a request in flight, at or past `max_lease`, or
     /// whose deadline already reaches `max_lease` are skipped.
@@ -661,9 +816,19 @@ impl LeaseTable {
         out
     }
 
-    /// An extension of `ids` to `secs`, sent at `sent_at`, succeeded.  The
-    /// request is ended by the caller ([`Self::end_op`]).
-    pub fn apply_extension(&mut self, ids: &[String], sent_at: Instant, secs: u32) {
+    /// An extension of `ids` to `secs`, sent at `sent_at`, was confirmed at
+    /// `done_at`.  The server set the deadline somewhere in between: the
+    /// lease is assumed to end at the earliest (`sent_at + secs`) for
+    /// delivery and refresh, and at the latest (`done_at + secs`) for how
+    /// long the server may hold it.  The request is ended by the caller
+    /// ([`Self::end_op`]).
+    pub fn apply_extension(
+        &mut self,
+        ids: &[String],
+        sent_at: Instant,
+        done_at: Instant,
+        secs: u32,
+    ) {
         let len = Duration::from_secs(u64::from(secs));
         for id in ids {
             if let Some(l) = self.leases.get_mut(id) {
@@ -671,6 +836,7 @@ impl LeaseTable {
                 l.last_set = sent_at;
                 l.lease_len = len;
                 l.expires_at = sent_at + len;
+                l.held_until = l.held_until.max(done_at + len);
             }
         }
     }
@@ -816,7 +982,7 @@ mod tests {
 
     /// Driver-style completion of an extension.
     fn done(t: &mut LeaseTable, i: &[String], at: Instant, secs: u32) {
-        t.apply_extension(i, at, secs);
+        t.apply_extension(i, at, at, secs);
         t.end_op(i);
     }
 
@@ -849,8 +1015,10 @@ mod tests {
     }
 
     /// noetl/tools#143 review: no request ever sets a deadline past
-    /// `max_lease` — the remaining budget is rounded down, and once the
-    /// deadline reaches `max_lease` nothing more is scheduled.
+    /// `max_lease`, even when the server applies it as late as its client
+    /// deadline (`request_timeout`, 10 s here) — the remaining budget minus
+    /// that deadline is rounded down, and once the deadline reaches it
+    /// nothing more is scheduled.
     #[test]
     fn extension_value_is_capped_by_remaining_max_lease_never_past_it() {
         let t0 = Instant::now();
@@ -861,29 +1029,51 @@ mod tests {
         t.begin_extension(&ids(&["a"]), 60);
         assert_eq!(t.receipt_secs(), 60);
         done(&mut t, &ids(&["a"]), t0, 60);
-        // At 30 s, 70 s remain: extend by 60.
+        // At 30 s, 70 s remain, 60 s once the client deadline is reserved.
         assert_eq!(t.due_extensions(t0 + s(30)), vec![(60, ids(&["a"]))]);
         done(&mut t, &ids(&["a"]), t0 + s(30), 60);
-        // At 60 s, 40 s remain: extend by 40 (not 60) -> exactly max_lease.
-        assert_eq!(t.due_extensions(t0 + s(60)), vec![(40, ids(&["a"]))]);
-        done(&mut t, &ids(&["a"]), t0 + s(60), 40);
-        assert_eq!(t.get("a").unwrap().expires_at, t0 + s(100));
-        // Nothing further, and the timer only waits for max_lease.
-        for at in [80, 95, 99] {
+        assert_eq!(t.get("a").unwrap().expires_at, t0 + s(90));
+        // 90 s is max_lease minus the client deadline: nothing further, and
+        // the timer only waits for the lease to end.
+        for at in [60, 80, 89] {
             assert!(t.due_extensions(t0 + s(at)).is_empty(), "{at}");
         }
-        assert_eq!(t.next_deadline(), Some(t0 + s(100)));
+        assert_eq!(t.next_deadline(), Some(t0 + s(90)));
+
+        // A later refresh gets less: 100 - 70 - 10 = 20 s.
+        let mut t = LeaseTable::new(p);
+        t.insert("c", 1, t0);
+        done(&mut t, &ids(&["c"]), t0 + s(60), 10);
+        assert_eq!(t.due_extensions(t0 + s(70)), vec![(20, ids(&["c"]))]);
 
         // A sub-second remainder rounds down.
         let mut t = LeaseTable::new(p);
         t.insert("b", 1, t0);
         done(&mut t, &ids(&["b"]), t0, 60);
         let due = t.due_extensions(t0 + s(59) + Duration::from_millis(500));
-        assert_eq!(due, vec![(40, ids(&["b"]))]);
+        assert_eq!(due, vec![(30, ids(&["b"]))]);
     }
 
-    /// `max_lease` below `lease_extension`: the receipt modAck and the
-    /// first lease are capped at `max_lease`, and no extension follows.
+    /// Codex review round 3 P2-4: a confirmed extension is assumed to end at
+    /// the earliest from its send time (delivery, refresh) but at the
+    /// latest from its completion time (how long the server may hold it).
+    #[test]
+    fn confirmed_lease_end_counts_from_completion() {
+        let t0 = Instant::now();
+        let mut t = LeaseTable::new(params());
+        t.insert("a", 1, t0);
+        t.begin_extension(&ids(&["a"]), 60);
+        // Sent at t0, answered 9 s later.
+        t.apply_extension(&ids(&["a"]), t0, t0 + s(9), 60);
+        t.end_op(&ids(&["a"]));
+        let l = t.get("a").unwrap();
+        assert_eq!((l.expires_at, l.held_until), (t0 + s(60), t0 + s(69)));
+        assert!(!t.deliverable("a", t0 + s(60)), "earliest end");
+    }
+
+    /// `max_lease` below `lease_extension`: the receipt modAck is capped at
+    /// `max_lease - request_timeout` (none at all when that is zero), and no
+    /// extension follows once the deadline reaches it.
     #[test]
     fn max_lease_shorter_than_extension_caps_receipt_and_skips_extensions() {
         let t0 = Instant::now();
@@ -891,22 +1081,23 @@ mod tests {
         p.extension = s(600);
         p.max_lease = s(10);
         let mut t = LeaseTable::new(p);
-        assert_eq!(t.receipt_secs(), 10);
+        assert_eq!(t.receipt_secs(), 0, "no room for a receipt modAck");
         t.insert("a", 1, t0);
         assert_eq!(t.get("a").unwrap().expires_at, t0 + s(10));
-        t.begin_extension(&ids(&["a"]), 60);
-        let secs = t.receipt_secs();
-        done(&mut t, &ids(&["a"]), t0, secs);
         for at in [0, 5, 9] {
             assert!(t.due_extensions(t0 + s(at)).is_empty(), "{at}");
         }
         assert_eq!(t.next_deadline(), Some(t0 + s(10)));
+        let mut p1 = p;
+        p1.max_lease = s(40);
+        assert_eq!(LeaseTable::new(p1).receipt_secs(), 30);
         // Without a receipt modAck either.
         let mut p2 = p;
-        p2.max_lease = s(15);
+        p2.max_lease = s(25);
         let mut t = LeaseTable::new(p2);
         t.insert("b", 1, t0);
-        // 10 s lease, refresh at 5 s: 10 s left -> 10, reaching max_lease.
+        // 10 s lease, refresh at 5 s: 25 - 5 - 10 = 10 s left -> 10, which
+        // ends by max_lease even if applied 10 s late.
         assert_eq!(t.due_extensions(t0 + s(5)), vec![(10, ids(&["b"]))]);
         done(&mut t, &ids(&["b"]), t0 + s(5), 10);
         assert_eq!(t.get("b").unwrap().expires_at, t0 + s(15));
@@ -923,7 +1114,7 @@ mod tests {
         t.insert("out", 1, t0);
         t.mark_handed_out(&ids(&["out"]));
         for id in ["buf", "out"] {
-            t.apply_extension(&ids(&[id]), t0, 30);
+            t.apply_extension(&ids(&[id]), t0, t0, 30);
         }
         // At max_lease nothing is due for extension any more.
         assert!(t.due_extensions(t0 + s(30)).is_empty());
@@ -952,11 +1143,11 @@ mod tests {
         let mut t = LeaseTable::new(p);
         t.insert("a", 1, t0);
         let due = t.due_extensions(t0 + s(5));
-        assert_eq!(due, vec![(25, ids(&["a"]))]);
+        assert_eq!(due, vec![(15, ids(&["a"]))]);
         let ex = t.expire(t0 + s(30));
         assert_eq!(ex.buffered_max_lease, ids(&["a"]));
         assert!(t.take_releases(t0).is_empty(), "extension still in flight");
-        t.apply_extension(&ids(&["a"]), t0 + s(5), 25);
+        t.apply_extension(&ids(&["a"]), t0 + s(5), t0 + s(5), 15);
         t.end_op(&ids(&["a"]));
         assert_eq!(t.take_releases(t0), vec![(0, ids(&["a"]))]);
         assert!(t.op_in_flight("a"));
@@ -1001,9 +1192,9 @@ mod tests {
         t.mark_handed_out(&ids(&["a", "b"]));
         assert_eq!(t.outstanding(), (3, 157));
         assert_eq!(t.oldest_age(t0 + s(10)), Some(s(10)));
-        let (buffered, unknown) = t.begin_settle(&ids(&["a", "b", "c", "zzz"]));
-        assert_eq!(buffered, ids(&["c"]));
+        let unknown = t.begin_settle(&ids(&["a", "b", "c", "zzz"]));
         assert_eq!(unknown, 1);
+        assert!(t.is_settling("c"), "a buffered id settles in place");
         assert_eq!(t.outstanding(), (3, 157), "still counted while settling");
         assert_eq!(t.unsettled_count(), 3, "a Drain waits for every settle");
         // Not extended, not expired while settling.
@@ -1034,7 +1225,7 @@ mod tests {
         t.begin_extension(&ids(&["x", "z"]), 60);
         assert!(t.hand_off(&ids(&["x", "y", "z"])));
         assert_eq!(t.outstanding().0, 2, "y dropped at once");
-        let (_, unknown) = t.begin_settle(&ids(&["z"]));
+        let unknown = t.begin_settle(&ids(&["z"]));
         assert_eq!(unknown, 0);
         assert!(t.take_releases(t0).is_empty(), "receipt still in flight");
         t.end_op(&ids(&["x", "z"]));
@@ -1043,7 +1234,14 @@ mod tests {
         t.release_done(&ids(&["x"]), true, t0);
         assert_eq!(t.outstanding().0, 1);
         t.settle_failed("z", true);
-        assert_eq!(t.outstanding().0, 0, "a superseded release is not restored");
+        assert_eq!(
+            t.get("z").map(|l| l.state),
+            Some(LeaseState::Releasing {
+                secs: RELEASE_RESET_SECS,
+                sent: false
+            }),
+            "a release paused by a failed settle is restored"
+        );
         assert!(!t.hand_off(&ids(&["nope"])));
     }
 

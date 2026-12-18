@@ -2,21 +2,29 @@
 //! over the in-flight pull, the command channel, the in-flight settle batch,
 //! in-flight lease requests and a timer (lease deadlines / backoff).
 //!
-//! **modAck ordering.**  Every `modifyAckDeadline` the driver sends is
-//! tracked per ack id ([`super::lease::LeaseTable::begin_op`]).  A user nack
-//! (`Settle` with [`Verb::Modack`]) or a source release (`max_lease` nack,
-//! `manual` / `none` reset) for an id is only sent once no request for that
-//! id is in flight, and no extension is started for an id that is settling or
-//! releasing, so a positive extension can never complete after — and undo —
-//! a nack.  A positive request whose outcome is unknown (timeout, transport
-//! failure after sending, or abandoned at shutdown) leaves an ambiguity
-//! fence on its ids ([`super::lease`]): a later nack of a fenced id is still
-//! sent but reported as failed, and a source release is kept and re-sent
-//! after the fence instead of being reported done.
+//! **modAck ordering.**  Every `modifyAckDeadline` the driver sends — lease
+//! extensions, source releases (`max_lease` nack, `manual` / `none` reset)
+//! and user nacks with or without a delay — is tracked per ack id in the
+//! shared coordinator ([`super::lease::LeaseTable::begin_op`]), which the
+//! direct post-shutdown path uses too.  A `modifyAckDeadline` for an id is
+//! only sent once no other one for that id is in flight (user nacks of one id
+//! keep their submission order), and no extension is started for an id that
+//! is settling or releasing, so a positive request can never complete after —
+//! and undo — a nack.  A positive request whose outcome is unknown (timeout,
+//! transport failure after sending, retryable HTTP status, or abandoned at
+//! shutdown) leaves an ambiguity fence on its ids ([`super::lease`]): a later
+//! nack of a fenced id is still sent but reported as failed, and a source
+//! release is kept and re-sent after the fence instead of being reported
+//! done.
 //!
-//! **Fairness.**  The event loop uses an unbiased `tokio::select!`, so a
-//! sustained stream of commands (acks, wake-ups) cannot starve the pull, the
-//! settle batch or lease completions.
+//! **Fairness and bounds.**  The event loop uses an unbiased
+//! `tokio::select!`, so a sustained stream of settles cannot starve the pull,
+//! the settle batch or lease completions.  Settles arrive over a bounded
+//! channel ([`SETTLE_QUEUE_MAX`]) and the driver stops receiving while its own
+//! queue is full, so callers feel backpressure instead of growing memory.
+//! Wake-ups (`pause` / `resume`, capacity freed) are coalesced in a `Notify`,
+//! and shutdown is a separate signal checked before every event, so it never
+//! waits behind a settle backlog.
 //!
 //! **Shutdown report.**  The driver itself publishes the final
 //! [`ShutdownReport`] into shared state, so it survives a cancelled
@@ -36,6 +44,10 @@ use std::time::Duration;
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+
+/// Capacity of the settle channel, and the most settle callers the driver
+/// queues before it stops receiving (backpressure).
+pub(crate) const SETTLE_QUEUE_MAX: usize = 1024;
 
 use super::backoff::Backoff;
 use super::transport::{ErrorClass, PullTransport, Received, TransportError};
@@ -86,7 +98,9 @@ pub(crate) async fn run_verb<T: PullTransport>(
     }
 }
 
-/// Handle → driver messages.
+/// Handle → driver messages over the bounded settle channel.  Wake-ups and
+/// shutdown are not commands: they go through [`Shared`]'s `wake` /
+/// `shutdown_signal` so they are coalesced and never queue behind settles.
 pub(crate) enum Command {
     /// Settle ids (already de-duplicated and validated) and reply with the
     /// redacted error of any failed chunk containing them.
@@ -94,13 +108,6 @@ pub(crate) enum Command {
         ids: Vec<String>,
         verb: Verb,
         reply: oneshot::Sender<Result<(), String>>,
-    },
-    /// Re-evaluate (capacity freed, pause / resume changed).
-    Wake,
-    /// Run the shutdown sequence, publish its report and exit.
-    Shutdown {
-        mode: ShutdownMode,
-        deadline: Instant,
     },
 }
 
@@ -110,9 +117,12 @@ struct PendingSettle {
     reply: Option<oneshot::Sender<Result<(), String>>>,
 }
 
+/// `(verb, chunk, sent_at, result)` of one settle request.
+type ChunkResult = (Verb, Vec<String>, Instant, Result<(), TransportError>);
+
 struct SettleDone {
     callers: Vec<PendingSettle>,
-    results: Vec<(Verb, Vec<String>, Result<(), TransportError>)>,
+    results: Vec<ChunkResult>,
     /// Nacked ids under an ambiguity fence when the batch was sent, with
     /// the longest time left on those fences.
     fenced: HashSet<String>,
@@ -143,6 +153,7 @@ enum Event {
     Pull(PullResult),
     Settled(SettleDone),
     Lease(LeaseDone),
+    /// A timer, a coalesced wake-up or the shutdown signal.
     Timer,
 }
 
@@ -174,7 +185,7 @@ pub(crate) struct Driver<T: PullTransport> {
     t: Arc<T>,
     shared: Arc<Shared>,
     cfg: PersistentConfig,
-    rx: mpsc::UnboundedReceiver<Command>,
+    rx: mpsc::Receiver<Command>,
     pull: Option<BoxFut<PullResult>>,
     settle: Option<BoxFut<SettleDone>>,
     queue: Vec<PendingSettle>,
@@ -201,7 +212,7 @@ impl<T: PullTransport> Driver<T> {
         t: Arc<T>,
         shared: Arc<Shared>,
         cfg: PersistentConfig,
-        rx: mpsc::UnboundedReceiver<Command>,
+        rx: mpsc::Receiver<Command>,
     ) -> Self {
         Self {
             t,
@@ -256,23 +267,37 @@ impl<T: PullTransport> Driver<T> {
 
     /// One loop iteration: start whatever is due, wait for one event, handle it.
     async fn step(&mut self, until: Option<Instant>) -> Step {
+        // Shutdown has priority over everything queued (checked before any
+        // event; it is a separate signal, never behind the settle backlog).
+        let shared = self.shared.clone();
+        let shutdown_signal = shared.shutdown_signal.notified();
+        tokio::pin!(shutdown_signal);
+        shutdown_signal.as_mut().enable();
+        if !self.stopping {
+            if let Some((mode, deadline)) = self.shared.shutdown_requested() {
+                return Step::Shutdown { mode, deadline };
+            }
+        }
         let now = Instant::now();
         self.housekeeping(now);
         let wake = self.next_wake(now, until);
+        // Backpressure: stop receiving while the queue is full; senders then
+        // wait on the bounded channel.
+        let receive = self.queue.len() < SETTLE_QUEUE_MAX;
+        let woken = shared.wake.notified();
         // Unbiased: a sustained command stream must not starve the network
         // futures (and vice versa).
         let ev = tokio::select! {
-            c = self.rx.recv() => Event::Cmd(c),
+            c = self.rx.recv(), if receive => Event::Cmd(c),
             r = poll_opt(&mut self.pull) => Event::Pull(r),
             r = poll_opt(&mut self.settle) => Event::Settled(r),
             Some(r) = self.lease_ops.next(), if !self.lease_ops.is_empty() => Event::Lease(r),
             () = sleep_opt(wake) => Event::Timer,
+            () = woken => Event::Timer,
+            () = &mut shutdown_signal, if !self.stopping => Event::Timer,
         };
         match ev {
             Event::Cmd(None) => return Step::Closed,
-            Event::Cmd(Some(Command::Shutdown { mode, deadline })) => {
-                return Step::Shutdown { mode, deadline }
-            }
             Event::Cmd(Some(c)) => self.on_command(c),
             Event::Pull(r) => {
                 self.pull = None;
@@ -418,7 +443,14 @@ impl<T: PullTransport> Driver<T> {
                             message: m.message,
                         });
                     }
-                    if self.cfg.receipt_modack {
+                    // `0`: `max_lease` leaves no room for one (see
+                    // `LeaseTable::receipt_secs`).
+                    let receipt_secs = if self.cfg.receipt_modack {
+                        receipt_secs
+                    } else {
+                        0
+                    };
+                    if receipt_secs > 0 {
                         core.leases.begin_extension(&new_ids, receipt_secs);
                     }
                     receipt_secs
@@ -427,7 +459,7 @@ impl<T: PullTransport> Driver<T> {
                     tracing::info!(source = self.name(), "persistent source pull recovered");
                 }
                 if !new_ids.is_empty() {
-                    if self.cfg.receipt_modack {
+                    if receipt_secs > 0 {
                         self.spawn_lease(LeaseKind::Extend(receipt_secs), new_ids);
                     }
                     self.shared.arrived.notify_waiters();
@@ -438,26 +470,37 @@ impl<T: PullTransport> Driver<T> {
                     None
                 };
             }
-            Err(e) => match e.class {
-                ErrorClass::Timeout => {
-                    self.shared.core().stats.pull_timeouts += 1;
-                    self.next_pull_at = None;
+            Err(e) => {
+                // Only *consecutive* refreshable-credential 401s count: any
+                // other outcome resets the counter.
+                if !(e.class == ErrorClass::Permanent && e.auth_rejected) {
+                    self.auth_rejections = 0;
                 }
-                ErrorClass::Transient => {
-                    if e.body_too_large {
-                        // Ask for fewer messages next time (one message
-                        // always fits the limit, so this converges).
-                        self.pull_cap = Some((self.last_pull_max / 2).max(1));
-                    }
-                    self.on_transient(&e, now)
+                self.on_pull_error(e, now);
+            }
+        }
+    }
+
+    fn on_pull_error(&mut self, e: TransportError, now: Instant) {
+        match e.class {
+            ErrorClass::Timeout => {
+                self.shared.core().stats.pull_timeouts += 1;
+                self.next_pull_at = None;
+            }
+            ErrorClass::Transient => {
+                if e.body_too_large {
+                    // Ask for fewer messages next time (one message
+                    // always fits the limit, so this converges).
+                    self.pull_cap = Some((self.last_pull_max / 2).max(1));
                 }
-                ErrorClass::Permanent if e.auth_rejected && self.auth_rejections == 0 => {
-                    // A refreshable credential gets one retry.
-                    self.auth_rejections += 1;
-                    self.on_transient(&e, now);
-                }
-                ErrorClass::Permanent => self.on_permanent(&e),
-            },
+                self.on_transient(&e, now)
+            }
+            ErrorClass::Permanent if e.auth_rejected && self.auth_rejections == 0 => {
+                // A refreshable credential gets one retry.
+                self.auth_rejections += 1;
+                self.on_transient(&e, now);
+            }
+            ErrorClass::Permanent => self.on_permanent(&e),
         }
     }
 
@@ -510,43 +553,60 @@ impl<T: PullTransport> Driver<T> {
                 {
                     let mut core = self.shared.core();
                     // Tracked ids become `Settling`: still outstanding, no
-                    // longer extended, until the backend confirms.
-                    let (buffered, unknown) = core.leases.begin_settle(&ids);
+                    // longer extended, until the backend confirms.  A
+                    // buffered one keeps its buffer entry (`poll` skips it)
+                    // so a failure can restore it in place.
+                    let unknown = core.leases.begin_settle(&ids);
                     core.stats.unknown_settles += unknown as u64;
-                    if !buffered.is_empty() {
-                        // An id settled while still buffered must not be
-                        // delivered afterwards.
-                        let set: HashSet<&String> = buffered.iter().collect();
-                        core.buffer.retain(|b| !set.contains(&b.ack_id));
-                    }
                 }
                 self.queue.push(PendingSettle {
                     ids,
                     verb,
                     reply: Some(reply),
                 });
+                #[cfg(test)]
+                {
+                    let backlog = self.queue.len();
+                    let mut core = self.shared.core();
+                    core.settle_backlog_peak = core.settle_backlog_peak.max(backlog);
+                }
             }
-            Command::Wake => {}
-            // Handled by `step`; a second one (cannot normally happen) is dropped.
-            Command::Shutdown { .. } => {}
         }
     }
 
     /// Send everything queued as one batch (grouped by verb, chunked) when no
-    /// batch is in flight.  A nack (`Modack`) caller with an id whose lease
-    /// request is still in flight stays queued until that request resolves,
-    /// so the nack is the last `modifyAckDeadline` the server sees.
+    /// batch is in flight.  A nack (`Modack`) caller with an id that has a
+    /// `modifyAckDeadline` in flight, or that an earlier queued nack also
+    /// names, stays queued until that one resolves: per id, nacks are sent
+    /// one at a time and in submission order, and the server sees each one
+    /// after every earlier positive request.
     fn maybe_start_settles(&mut self) {
         if self.settle.is_some() || self.queue.is_empty() {
             return;
         }
-        let (callers, blocked): (Vec<PendingSettle>, Vec<PendingSettle>) = {
+        let mut callers = Vec::new();
+        let mut blocked = Vec::new();
+        {
             let core = self.shared.core();
-            std::mem::take(&mut self.queue).into_iter().partition(|c| {
-                !(matches!(c.verb, Verb::Modack(_))
-                    && c.ids.iter().any(|id| core.leases.op_in_flight(id)))
-            })
-        };
+            // Modack ids named by an earlier caller of this pass (sent or not).
+            let mut claimed: HashSet<String> = HashSet::new();
+            for c in std::mem::take(&mut self.queue) {
+                if !matches!(c.verb, Verb::Modack(_)) {
+                    callers.push(c);
+                    continue;
+                }
+                let busy = c
+                    .ids
+                    .iter()
+                    .any(|id| core.leases.op_in_flight(id) || claimed.contains(id));
+                claimed.extend(c.ids.iter().cloned());
+                if busy {
+                    blocked.push(c);
+                } else {
+                    callers.push(c);
+                }
+            }
+        }
         self.queue = blocked;
         if callers.is_empty() {
             return;
@@ -560,10 +620,17 @@ impl<T: PullTransport> Driver<T> {
                 }
             }
         }
-        // Nacks of fenced ids are still sent, but reported as failed.
+        // Every nack is a `modifyAckDeadline` in flight for its ids until it
+        // resolves.  Nacks of fenced ids are still sent, but reported as
+        // failed.
         let (fenced, fence_left) = {
             let now = Instant::now();
-            let core = self.shared.core();
+            let mut core = self.shared.core();
+            for (verb, ids) in &groups {
+                if let Verb::Modack(secs) = verb {
+                    core.leases.begin_op(ids, *secs);
+                }
+            }
             let mut fenced = HashSet::new();
             let mut left = Duration::ZERO;
             for (verb, ids) in &groups {
@@ -588,8 +655,9 @@ impl<T: PullTransport> Driver<T> {
         self.settle = Some(Box::pin(async move {
             let mut results = Vec::with_capacity(chunks.len());
             for (verb, chunk) in chunks {
+                let sent_at = Instant::now();
                 let r = run_verb(&*t, verb, &chunk, to).await;
-                results.push((verb, chunk, r));
+                results.push((verb, chunk, sent_at, r));
             }
             SettleDone {
                 callers,
@@ -606,7 +674,7 @@ impl<T: PullTransport> Driver<T> {
         // a fenced id is never reported as cleanly applied.
         let mut outcome: HashMap<(Verb, &str), Result<(), String>> = HashMap::new();
         let (mut acked, mut nacked, mut fenced, mut failed) = (0u64, 0u64, 0u64, 0u64);
-        for (verb, chunk, r) in &d.results {
+        for (verb, chunk, _, r) in &d.results {
             if r.is_err() {
                 failed += 1;
             }
@@ -631,26 +699,62 @@ impl<T: PullTransport> Driver<T> {
         }
         self.settled_ok += acked + nacked;
         self.settle_failures += failed;
-        {
+        let fenced_now = {
             let mut core = self.shared.core();
+            // The nacks are no longer in flight; one with an unknown outcome
+            // may still apply: a positive one fences its ids.  A confirmed
+            // ack clears its ids' fences.
+            let mut fenced_now = false;
+            for (verb, chunk, sent_at, r) in &d.results {
+                match (verb, r) {
+                    (Verb::Modack(secs), r) => {
+                        core.leases.end_op(chunk);
+                        if matches!(r, Err(e) if e.ambiguous) {
+                            fenced_now |= core.leases.fence_ambiguous(chunk, *sent_at, *secs);
+                        }
+                    }
+                    (Verb::Ack, Ok(())) => {
+                        for id in chunk {
+                            core.leases.clear_fence(id);
+                        }
+                    }
+                    (Verb::Ack, Err(_)) => {}
+                }
+            }
             // Only now does a settled id stop counting as outstanding.  Each
             // caller's settle of each id resolves exactly one pending settle
             // begun by `begin_settle`: any success removes the lease; once
-            // all failed, a failed ack restores lease management and failed
-            // nacks drop it (it redelivers when its current lease ends).
+            // all failed, the prior state is restored (see
+            // `LeaseTable::settle_failed`).
+            let mut unbuffer: HashSet<&str> = HashSet::new();
             for c in &d.callers {
                 for id in &c.ids {
-                    match outcome.get(&(c.verb, id.as_str())) {
+                    let drop_entry = match outcome.get(&(c.verb, id.as_str())) {
                         Some(Ok(())) => core.leases.settle_ok(id),
                         _ => core.leases.settle_failed(id, c.verb == Verb::Ack),
+                    };
+                    if drop_entry {
+                        unbuffer.insert(id.as_str());
                     }
                 }
+            }
+            if !unbuffer.is_empty() {
+                core.buffer
+                    .retain(|b| !unbuffer.contains(b.ack_id.as_str()));
             }
             core.stats.acked += acked;
             core.stats.nacked += nacked;
             core.stats.fenced_nacks += fenced;
             core.stats.settle_errors += failed;
+            fenced_now
+        };
+        if fenced_now {
+            super::ensure_janitor(&self.shared);
         }
+        // Per-id waiters (direct settles) and a FIFO `poll` behind a
+        // settling buffered entry may proceed.
+        self.shared.ops_done.notify_waiters();
+        self.shared.arrived.notify_waiters();
         if failed > 0 || fenced > 0 {
             tracing::warn!(
                 source = name,
@@ -705,17 +809,18 @@ impl<T: PullTransport> Driver<T> {
 
     fn on_lease(&mut self, d: LeaseDone) {
         let now = Instant::now();
+        let mut fenced = false;
         let extended = {
             let mut core = self.shared.core();
             core.leases.end_op(&d.ids);
             if matches!(&d.result, Err(e) if e.ambiguous) {
                 // It may still apply: fence the ids (positive requests only).
                 let (LeaseKind::Extend(secs) | LeaseKind::Release(secs)) = d.kind;
-                core.leases.fence_ambiguous(&d.ids, d.sent_at, secs);
+                fenced = core.leases.fence_ambiguous(&d.ids, d.sent_at, secs);
             }
             match (d.kind, &d.result) {
                 (LeaseKind::Extend(secs), Ok(())) => {
-                    core.leases.apply_extension(&d.ids, d.sent_at, secs);
+                    core.leases.apply_extension(&d.ids, d.sent_at, now, secs);
                     core.stats.lease_extensions += d.ids.len() as u64;
                     true
                 }
@@ -735,6 +840,10 @@ impl<T: PullTransport> Driver<T> {
                 }
             }
         };
+        if fenced {
+            super::ensure_janitor(&self.shared);
+        }
+        self.shared.ops_done.notify_waiters();
         if extended {
             // A buffered message past its assumed lease may be deliverable
             // again.
@@ -820,9 +929,10 @@ impl<T: PullTransport> Driver<T> {
         }
         self.pull = None;
 
-        // 2. Flush queued settles (including commands already sent), pending
-        //    source releases and in-flight lease requests, so no extension
-        //    can land after the release below.
+        // 2. Flush queued settles (including commands already sent, at most
+        //    the channel's capacity), pending source releases and in-flight
+        //    lease requests, so no extension can land after the release
+        //    below.
         while let Ok(c) = self.rx.try_recv() {
             self.on_command(c);
         }
@@ -835,7 +945,13 @@ impl<T: PullTransport> Driver<T> {
         //    nacked: it keeps its lease.
         let (release, stuck): (Vec<String>, u64) = {
             let mut core = self.shared.core();
-            let buffered: Vec<String> = core.buffer.drain(..).map(|b| b.ack_id).collect();
+            // A buffered entry whose user settle is still pending (only
+            // after the deadline was hit) is left to that settle.
+            let entries: Vec<String> = core.buffer.drain(..).map(|b| b.ack_id).collect();
+            let buffered: Vec<String> = entries
+                .into_iter()
+                .filter(|id| core.leases.is_buffered(id))
+                .collect();
             core.leases.release(&buffered);
             let (busy, free): (Vec<String>, Vec<String>) = buffered
                 .into_iter()
@@ -927,12 +1043,20 @@ impl<T: PullTransport> Driver<T> {
     /// also counted in `releases_unconfirmed`.
     fn teardown(&mut self) -> (u64, u64) {
         self.lease_ops = FuturesUnordered::new();
-        let mut core = self.shared.core();
-        core.buffer.clear();
-        core.leases.abandon_ops(Instant::now());
-        let releasing = core.leases.releasing_count() as u64;
-        core.stats.releases_unconfirmed += releasing;
-        (core.leases.clear() as u64, releasing)
+        let out = {
+            let mut core = self.shared.core();
+            core.buffer.clear();
+            // Includes the nacks of a settle batch still in flight (dropped
+            // by `finish`).
+            core.leases.abandon_ops(Instant::now());
+            let releasing = core.leases.releasing_count() as u64;
+            core.stats.releases_unconfirmed += releasing;
+            (core.leases.clear() as u64, releasing)
+        };
+        // Fences outlive the driver: the janitor prunes them on time.
+        super::ensure_janitor(&self.shared);
+        self.shared.ops_done.notify_waiters();
+        out
     }
 
     /// Mark the source finished.  Dropping queued / in-flight settles drops

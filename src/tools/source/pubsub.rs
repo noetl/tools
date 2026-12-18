@@ -285,6 +285,11 @@ impl PubSubClient {
     /// [`Self::post`] for the persistent source: the same request and the
     /// same redacted error text, plus a [`TransportError`] class derived from
     /// the HTTP status / transport failure (never from server text).
+    ///
+    /// One deadline covers both stages, but they are told apart: running out
+    /// of time while acquiring credentials (nothing was sent) is a
+    /// non-`ambiguous` timeout; only once the request stage started can a
+    /// timeout be `ambiguous`.
     pub(crate) async fn post_classified(
         &self,
         resource: &str,
@@ -293,15 +298,37 @@ impl PubSubClient {
         timeout: Duration,
     ) -> Result<(), TransportError> {
         let deadline = Instant::now() + timeout;
+        let bearer = match tokio::time::timeout_at(deadline.into(), self.bearer()).await {
+            Ok(Ok(b)) => b,
+            // ADC fetch failures (metadata-server hiccups) are transient;
+            // nothing was sent.
+            Ok(Err(e)) => return Err(TransportError::transient(error_text(&e))),
+            Err(_) => {
+                return Err(TransportError::timeout(format!(
+                    "subscription[pubsub] {} timed out acquiring credentials after {} ms; \
+                     nothing was sent",
+                    verb,
+                    timeout.as_millis()
+                ))
+                .with_ambiguous(false))
+            }
+        };
         let res = tokio::time::timeout_at(
             deadline.into(),
-            self.post_inner(resource, verb, body, Some((deadline, timeout)), None),
+            self.post_inner(
+                resource,
+                verb,
+                body,
+                Some((deadline, timeout)),
+                Some(bearer.as_deref()),
+            ),
         )
         .await;
         match res {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(f)) => Err(self.classify(f)),
-            // The outer deadline: the request may be in flight (ambiguous).
+            // The outer deadline in the request stage: the request may be
+            // in flight (ambiguous).
             Err(_) => Err(TransportError::timeout(error_text(&timeout_error(
                 verb, timeout,
             )))),
@@ -311,15 +338,19 @@ impl PubSubClient {
     /// Classify a failed request.  Only the status code and transport flags
     /// are inspected; the message is the already-redacted error text.
     ///
-    /// An HTTP status answer and a failure before sending (credentials,
-    /// connect) are definitive; a timeout or a transport failure after the
-    /// request may have been sent is `ambiguous` (it may still apply).
+    /// A failure before sending (credentials, connect) and an HTTP status
+    /// that definitively rejects the request (400, 401, 403, 404 and the
+    /// other permanent 4xx) are definitive.  A timeout or transport failure
+    /// after the request may have been sent, and a retryable status (5xx,
+    /// 408, 409, 429, 499 — possibly from a proxy, after the server already
+    /// applied the request), are `ambiguous`: it may still apply.
     fn classify(&self, f: PostFailure) -> TransportError {
         let message = error_text(&f.error);
         match f.status {
             Some(code) => {
                 let (class, auth_rejected) = classify_status(code, self.refreshable_auth());
-                let mut e = TransportError::new(class, message);
+                let mut e = TransportError::new(class, message)
+                    .with_ambiguous(f.maybe_sent && class == ErrorClass::Transient);
                 e.auth_rejected = auth_rejected;
                 e
             }
@@ -350,10 +381,12 @@ impl PubSubClient {
     ) -> Result<Vec<Received>, TransportError> {
         let deadline = Instant::now() + timeout;
         let bearer = match tokio::time::timeout_at(deadline.into(), self.bearer()).await {
+            // Nothing was sent: not ambiguous.
             Err(_) => {
                 return Err(TransportError::timeout(
                     "subscription[pubsub] pull timed out acquiring credentials",
-                ))
+                )
+                .with_ambiguous(false))
             }
             // ADC fetch failures (metadata-server hiccups) are transient.
             Ok(Err(e)) => return Err(TransportError::transient(error_text(&e))),
@@ -3480,17 +3513,33 @@ mod tests {
         assert_eq!(e.class, ErrorClass::Timeout, "{e:?}");
         assert!(e.ambiguous, "{e:?}");
 
-        let unavailable = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(503))
-            .mount(&unavailable)
-            .await;
-        let e = rest(token_client(unavailable.uri()))
-            .modify_ack_deadline(&["a1".into()], 60, Duration::from_secs(5))
-            .await
-            .unwrap_err();
-        assert_eq!(e.class, ErrorClass::Transient, "{e:?}");
-        assert!(!e.ambiguous, "an HTTP answer is definitive: {e:?}");
+        // Codex review round 3 P1-1: a retryable status (possibly from a
+        // proxy, after the server applied the request) is ambiguous; a
+        // status that rejects the request is definitive.
+        for (code, class, ambiguous) in [
+            (503, ErrorClass::Transient, true),
+            (500, ErrorClass::Transient, true),
+            (502, ErrorClass::Transient, true),
+            (408, ErrorClass::Transient, true),
+            (429, ErrorClass::Transient, true),
+            (499, ErrorClass::Transient, true),
+            (400, ErrorClass::Permanent, false),
+            (401, ErrorClass::Permanent, false),
+            (403, ErrorClass::Permanent, false),
+            (404, ErrorClass::Permanent, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(code))
+                .mount(&server)
+                .await;
+            let e = rest(token_client(server.uri()))
+                .modify_ack_deadline(&["a1".into()], 60, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert_eq!(e.class, class, "{code}: {e:?}");
+            assert_eq!(e.ambiguous, ambiguous, "{code}: {e:?}");
+        }
 
         let e = rest(token_client(refused_endpoint("")))
             .modify_ack_deadline(&["a1".into()], 60, Duration::from_secs(5))
@@ -3503,6 +3552,57 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!e.ambiguous, "{e:?}");
+    }
+
+    /// A token provider that never answers.
+    struct StalledProvider;
+
+    #[async_trait::async_trait]
+    impl gcp_auth::TokenProvider for StalledProvider {
+        async fn token(
+            &self,
+            _: &[&str],
+        ) -> Result<std::sync::Arc<gcp_auth::Token>, gcp_auth::Error> {
+            std::future::pending().await
+        }
+        async fn project_id(&self) -> Result<std::sync::Arc<str>, gcp_auth::Error> {
+            std::future::pending().await
+        }
+    }
+
+    /// Codex review round 3 P2-6: running out of time while acquiring
+    /// credentials sends nothing, so the timeout is not ambiguous (no
+    /// fence, no unconfirmed nack) — for settles and for the pull.
+    #[tokio::test]
+    async fn credential_timeout_before_sending_is_not_ambiguous() {
+        let server = wiremock::MockServer::start().await;
+        let client = Arc::new(PubSubClient {
+            endpoint: server.uri(),
+            auth: PubSubAuth::Adc(GcpAuth::with_provider(std::sync::Arc::new(StalledProvider))),
+            client: reqwest::Client::new(),
+        });
+        let t = rest(client);
+        let to = Duration::from_millis(200);
+        let e = t
+            .modify_ack_deadline(&["a1".into()], 60, to)
+            .await
+            .unwrap_err();
+        assert_eq!(e.class, ErrorClass::Timeout, "{e:?}");
+        assert!(!e.ambiguous, "nothing was sent: {e:?}");
+        assert!(e.message.contains("acquiring credentials"), "{e:?}");
+        let e = t.acknowledge(&["a1".into()], to).await.unwrap_err();
+        assert!(!e.ambiguous, "{e:?}");
+        let e = t.pull(1, 1024, to).await.unwrap_err();
+        assert_eq!(e.class, ErrorClass::Timeout, "{e:?}");
+        assert!(!e.ambiguous, "{e:?}");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "no request was sent"
+        );
     }
 
     /// The bearer token is sent to a real (non-emulator) endpoint on every

@@ -28,7 +28,8 @@
 #![cfg_attr(not(feature = "pubsub"), allow(dead_code))]
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -51,7 +52,7 @@ pub(crate) mod transport;
 #[cfg(test)]
 mod tests;
 
-use driver::{run_verb, Command, Driver, Verb};
+use driver::{run_verb, Command, Driver, Verb, SETTLE_QUEUE_MAX};
 use lease::{LeaseParams, LeaseTable, MAX_ACK_DEADLINE_SECS};
 use transport::PullTransport;
 
@@ -177,7 +178,9 @@ pub struct PersistentConfig {
     pub pull_timeout: Duration,
     /// Lease sent to `modifyAckDeadline` on receipt and on every extension
     /// (default 60 s, `[10 s, 600 s]`), always capped by what is left of
-    /// `max_lease` (rounded down): no request sets a deadline past it.
+    /// `max_lease` minus `settle_timeout` (rounded down): no request sets a
+    /// deadline past `max_lease`, even if applied as late as its client
+    /// deadline.
     #[serde(with = "duration_ms")]
     pub lease_extension: Duration,
     /// Extend once this fraction of the current lease has elapsed
@@ -187,9 +190,9 @@ pub struct PersistentConfig {
     /// after it the handle stops extending.
     #[serde(with = "duration_ms")]
     pub max_lease: Duration,
-    /// `modifyAckDeadline(min(lease_extension, max_lease))` right after each
-    /// pull (default true).  Until it succeeds the lease is assumed to be
-    /// 10 s.  A message the handle extended (receipt or periodic) and then
+    /// `modifyAckDeadline(min(lease_extension, max_lease - settle_timeout))`
+    /// right after each pull (default true; none when that is 0).  Until it
+    /// succeeds the lease is assumed to be 10 s.  A message the handle extended (receipt or periodic) and then
     /// hands out with `ack: manual` / `none` gets its deadline reset to 10 s
     /// (after any in-flight extension) instead of keeping the longer lease.
     pub receipt_modack: bool,
@@ -351,15 +354,17 @@ pub struct PersistentStats {
     pub received: u64,
     /// Messages handed out by `poll`.
     pub delivered: u64,
-    /// Ids acknowledged successfully (ack / term, including in-drain acks).
+    /// Ids acknowledged successfully (ack / term, including in-drain acks and
+    /// acks after shutdown).
     pub acked: u64,
-    /// Ids nacked successfully through `ack(.., Nack)`.
+    /// Ids nacked successfully through `ack(.., Nack)` (also after shutdown).
     pub nacked: u64,
-    /// Failed `acknowledge` / `modifyAckDeadline` requests for settles and
-    /// source-initiated releases (`max_lease` nacks, `manual` / `none`
-    /// resets).
+    /// Failed `acknowledge` / `modifyAckDeadline` requests for settles (also
+    /// after shutdown) and source-initiated releases (`max_lease` nacks,
+    /// `manual` / `none` resets).
     pub settle_errors: u64,
-    /// Settled ids that were not outstanding on this handle (forwarded anyway).
+    /// Settled ids that were not outstanding on this handle (forwarded
+    /// anyway; after shutdown every settled id).
     pub unknown_settles: u64,
     /// A messageId seen again within the recent-id window (approximate).
     pub redeliveries: u64,
@@ -377,9 +382,10 @@ pub struct PersistentStats {
     /// body over its byte limit).
     pub invalid_responses: u64,
     /// Nacks (`ack(.., Nack)`, also after shutdown) sent for an id whose
-    /// earlier lease extension had an unknown outcome (client timeout) and
-    /// may still apply after the nack: reported to the caller as failed,
-    /// never as cleanly applied.
+    /// earlier positive `modifyAckDeadline` (a lease extension or a delayed
+    /// nack) had an unknown outcome (client timeout, retryable HTTP status)
+    /// and may still apply after the nack: reported to the caller as
+    /// failed, never as cleanly applied.
     pub fenced_nacks: u64,
     /// Source releases (`max_lease` nacks, `manual` / `none` resets) given
     /// up without confirmation: they kept failing (or an ambiguous
@@ -526,6 +532,9 @@ pub(crate) struct Core {
     /// The driver exited.
     pub finished: bool,
     pub recent: RecentIds,
+    /// Largest number of settle callers the driver queued.
+    #[cfg(test)]
+    pub settle_backlog_peak: usize,
 }
 
 impl Core {
@@ -556,10 +565,20 @@ pub(crate) struct Shared {
     core: Mutex<Core>,
     /// Woken when messages arrive, on failure and on shutdown.
     pub arrived: Notify,
-    /// Deadline of the first `shutdown()` call (`Some` once one was made).
-    /// Electing the first caller and sending its command to the driver
+    /// Coalesced driver wake-up (pause / resume, capacity freed, release
+    /// pending): one stored permit, never a queue.
+    pub wake: Notify,
+    /// Shutdown signal (priority: the driver checks `shutdown_req` before
+    /// every event, independently of the settle channel).
+    pub shutdown_signal: Notify,
+    /// A `modifyAckDeadline` in flight for some id ended (per-id waiters).
+    pub ops_done: Notify,
+    /// Mode and deadline of the first `shutdown()` call (`Some` once one
+    /// was made).  Electing the first caller and signalling the driver
     /// happen under this lock, with no `.await`.
-    shutdown_req: Mutex<Option<Instant>>,
+    shutdown_req: Mutex<Option<(ShutdownMode, Instant)>>,
+    /// A janitor task is pruning ambiguity fences.
+    janitor: AtomicBool,
     /// The final report, published by the driver.
     report: watch::Sender<Option<ShutdownReport>>,
 }
@@ -577,11 +596,26 @@ impl Shared {
                 shut_down: false,
                 finished: false,
                 recent: RecentIds::default(),
+                #[cfg(test)]
+                settle_backlog_peak: 0,
             }),
             arrived: Notify::new(),
+            wake: Notify::new(),
+            shutdown_signal: Notify::new(),
+            ops_done: Notify::new(),
             shutdown_req: Mutex::new(None),
+            janitor: AtomicBool::new(false),
             report: watch::channel(None).0,
         }
+    }
+
+    fn shutdown_req(&self) -> MutexGuard<'_, Option<(ShutdownMode, Instant)>> {
+        self.shutdown_req.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The first `shutdown()` call's mode and deadline, once one was made.
+    pub fn shutdown_requested(&self) -> Option<(ShutdownMode, Instant)> {
+        *self.shutdown_req()
     }
 
     pub fn core(&self) -> MutexGuard<'_, Core> {
@@ -601,6 +635,95 @@ impl Shared {
     }
 }
 
+/// Make sure a janitor prunes the ambiguity fences on time, even when the
+/// driver has exited.  At most one runs; it holds only a `Weak` reference
+/// and exits once no fence remains (or the source was dropped), so it never
+/// outlives the fences.  Outside a Tokio runtime fences are still pruned
+/// lazily by the next `modifyAckDeadline`.
+pub(crate) fn ensure_janitor(shared: &Arc<Shared>) {
+    if shared.core().leases.next_fence_end().is_none() {
+        return;
+    }
+    if shared.janitor.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => {
+            rt.spawn(janitor(Arc::downgrade(shared)));
+        }
+        Err(_) => shared.janitor.store(false, Ordering::Release),
+    }
+}
+
+async fn janitor(shared: Weak<Shared>) {
+    loop {
+        let next = {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let mut core = shared.core();
+            core.leases.prune_fences(Instant::now());
+            match core.leases.next_fence_end() {
+                Some(at) => at,
+                None => {
+                    // Cleared under the core lock: a fence recorded after
+                    // this sees `false` and starts a new janitor.
+                    shared.janitor.store(false, Ordering::Release);
+                    return;
+                }
+            }
+        };
+        tokio::time::sleep_until(next).await;
+    }
+}
+
+/// `modifyAckDeadline(secs)` requests begun in the per-id coordinator by a
+/// direct (post-shutdown) settle.  Each chunk is ended when its outcome is
+/// known; whatever is left when the guard drops (the caller was cancelled
+/// or its deadline hit) is ended too, and a chunk already sent is fenced as
+/// ambiguous, so no id stays blocked or unfenced.
+struct OpGuard {
+    shared: Arc<Shared>,
+    secs: u32,
+    /// Sent, outcome unknown yet: `(ids, sent_at)`.
+    sent: Option<(Vec<String>, Instant)>,
+    /// Begun, not yet sent.
+    unsent: Vec<String>,
+}
+
+impl OpGuard {
+    fn send(&mut self, chunk: &[String]) {
+        let set: HashSet<&String> = chunk.iter().collect();
+        self.unsent.retain(|id| !set.contains(id));
+        self.sent = Some((chunk.to_vec(), Instant::now()));
+    }
+
+    /// The sent chunk resolved (`ambiguous`: it may still apply).
+    fn done(&mut self, ambiguous: bool) {
+        if let Some((ids, sent_at)) = self.sent.take() {
+            let fenced = {
+                let mut core = self.shared.core();
+                core.leases.end_op(&ids);
+                ambiguous && core.leases.fence_ambiguous(&ids, sent_at, self.secs)
+            };
+            if fenced {
+                ensure_janitor(&self.shared);
+            }
+            self.shared.ops_done.notify_waiters();
+        }
+    }
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        self.done(true);
+        if !self.unsent.is_empty() {
+            self.shared.core().leases.end_op(&self.unsent);
+            self.shared.ops_done.notify_waiters();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Handle
 // ---------------------------------------------------------------------------
@@ -610,7 +733,8 @@ impl Shared {
 pub(crate) struct PersistentHandle<T: PullTransport> {
     transport: Arc<T>,
     shared: Arc<Shared>,
-    cmd: mpsc::UnboundedSender<Command>,
+    /// Bounded ([`SETTLE_QUEUE_MAX`]): settles feel backpressure.
+    cmd: mpsc::Sender<Command>,
     settle_timeout: Duration,
 }
 
@@ -636,7 +760,7 @@ pub(crate) fn spawn<T: PullTransport>(
     }
     let transport = Arc::new(transport);
     let shared = Arc::new(Shared::new(cfg.lease_params()));
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(SETTLE_QUEUE_MAX);
     let settle_timeout = cfg.settle_timeout;
     let driver = Driver::new(transport.clone(), shared.clone(), cfg, rx);
     rt.spawn(driver.run());
@@ -697,9 +821,9 @@ pub(crate) fn fenced_wait(
 /// cleanly applied (no ids, counts and seconds only).
 pub(crate) fn fenced_error(source: &str, n: usize, left: Duration) -> String {
     format!(
-        "subscription[{}] modifyAckDeadline sent for {} id(s), but an earlier lease extension \
-         of them timed out with an unknown outcome and may still apply after it; redelivery \
-         may be delayed by up to {} s",
+        "subscription[{}] modifyAckDeadline sent for {} id(s), but an earlier positive \
+         modifyAckDeadline of them (a lease extension or a delayed nack) had an unknown outcome \
+         and may still apply after it; redelivery may be delayed by up to {} s",
         source,
         n,
         left.as_secs().max(1)
@@ -722,67 +846,165 @@ impl<T: PullTransport> PersistentHandle<T> {
 
     /// Unary settle straight on the transport (after the driver exited).
     ///
-    /// A nack of an id still under an ambiguity fence (an earlier extension
-    /// of it timed out, possibly at shutdown) is sent anyway, but reported
-    /// as failed: the extension may still apply after it.
+    /// Goes through the same per-id coordinator as the driver: a
+    /// `modifyAckDeadline` waits (within `wait`) until no other one for any
+    /// of its ids is in flight — including a concurrent direct call — and
+    /// records its own as in flight; a positive one with an unknown outcome
+    /// fences its ids.  A nack of an id still under an ambiguity fence is
+    /// sent anyway, but reported as failed: the earlier request may still
+    /// apply after it.  Every chunk is sent; the statistics follow the
+    /// driver's rules (`acked` / `nacked` / `fenced_nacks` per id of a
+    /// successful chunk, `settle_errors` per failed chunk, `unknown_settles`
+    /// per id not outstanding here).
     async fn direct_settle(
         &self,
         ids: &[String],
         verb: Verb,
         wait: Duration,
     ) -> Result<(), String> {
-        let fenced = match verb {
-            Verb::Ack => None,
-            Verb::Modack(_) => {
-                let now = Instant::now();
-                let mut core = self.shared.core();
-                core.leases.prune_fences(now);
-                fenced_wait(&core.leases, ids, now)
-            }
-        };
-        let t = self.transport.clone();
-        let timeout = self.settle_timeout;
         let name = self.name();
-        let work = async move {
-            for chunk in t.chunk_ack_ids(ids) {
-                run_verb(&*t, verb, &chunk, timeout)
-                    .await
-                    .map_err(|e| e.message)?;
-            }
-            Ok(())
-        };
-        tokio::time::timeout(wait, work).await.unwrap_or_else(|_| {
-            Err(format!(
+        let deadline = deadline_after(Instant::now(), wait);
+        let timed_out = || {
+            format!(
                 "subscription[{}] {} timed out after {} ms",
                 name,
                 verb.name(),
                 wait.as_millis()
-            ))
-        })?;
-        match fenced {
-            Some((n, left)) => {
-                self.shared.core().stats.fenced_nacks += n as u64;
-                Err(fenced_error(name, n, left))
+            )
+        };
+        // 1. Per-id order: begin the request once nothing else for its ids
+        //    is in flight.
+        let (mut guard, fenced, fenced_ids) = loop {
+            let notified = self.shared.ops_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut core = self.shared.core();
+                let now = Instant::now();
+                core.leases.prune_fences(now);
+                let ready = match verb {
+                    Verb::Ack => true,
+                    Verb::Modack(_) => !ids.iter().any(|id| core.leases.op_in_flight(id)),
+                };
+                if ready {
+                    let unknown = ids.iter().filter(|id| !core.leases.contains(id)).count();
+                    core.stats.unknown_settles += unknown as u64;
+                    match verb {
+                        Verb::Ack => break (None, None, HashSet::new()),
+                        Verb::Modack(secs) => {
+                            core.leases.begin_op(ids, secs);
+                            let guard = OpGuard {
+                                shared: self.shared.clone(),
+                                secs,
+                                sent: None,
+                                unsent: ids.to_vec(),
+                            };
+                            // One snapshot, taken when the request starts:
+                            // an earlier ambiguous request may still apply
+                            // after it.
+                            let fenced_ids: HashSet<&str> = ids
+                                .iter()
+                                .filter(|id| core.leases.fenced_until(id, now).is_some())
+                                .map(String::as_str)
+                                .collect();
+                            let fenced = fenced_wait(&core.leases, ids, now);
+                            break (Some(guard), fenced, fenced_ids);
+                        }
+                    }
+                }
             }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(format!(
+                    "subscription[{}] {} not sent within {} ms: an earlier \
+                     modifyAckDeadline of the same id(s) is still in flight",
+                    name,
+                    verb.name(),
+                    wait.as_millis()
+                ));
+            }
+        };
+        // 2. Every chunk, in order, within the deadline.
+        let t = self.transport.clone();
+        let mut first_err: Option<String> = None;
+        for chunk in t.chunk_ack_ids(ids) {
+            if let Some(g) = guard.as_mut() {
+                g.send(&chunk);
+            }
+            let r = match tokio::time::timeout_at(
+                deadline,
+                run_verb(&*t, verb, &chunk, self.settle_timeout),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(transport::TransportError::timeout(timed_out())),
+            };
+            if let Some(g) = guard.as_mut() {
+                g.done(matches!(&r, Err(e) if e.ambiguous));
+            }
+            let mut core = self.shared.core();
+            match (&r, verb) {
+                (Ok(()), Verb::Ack) => {
+                    core.stats.acked += chunk.len() as u64;
+                    for id in &chunk {
+                        core.leases.clear_fence(id);
+                    }
+                }
+                (Ok(()), Verb::Modack(_)) => {
+                    let k = chunk
+                        .iter()
+                        .filter(|id| fenced_ids.contains(id.as_str()))
+                        .count() as u64;
+                    core.stats.fenced_nacks += k;
+                    core.stats.nacked += chunk.len() as u64 - k;
+                }
+                (Err(e), _) => {
+                    core.stats.settle_errors += 1;
+                    first_err.get_or_insert_with(|| e.message.clone());
+                }
+            }
+        }
+        drop(guard);
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        match fenced {
+            Some((n, left)) => Err(fenced_error(name, n, left)),
             None => Ok(()),
         }
     }
 
     /// Settle through the driver (opportunistic batching), waiting up to
     /// `wait` for confirmation; falls back to a direct call when the driver
-    /// has exited.
+    /// has exited.  The settle channel is bounded: a caller waits (within
+    /// `wait`) for room, and gets an error that nothing was sent when none
+    /// frees up in time.
     async fn settle(&self, ids: Vec<String>, verb: Verb, wait: Duration) -> Result<(), String> {
+        let start = Instant::now();
+        let deadline = deadline_after(start, wait);
         let (tx, rx) = oneshot::channel();
-        let sent = self.cmd.send(Command::Settle {
+        let cmd = Command::Settle {
             ids: ids.clone(),
             verb,
             reply: tx,
-        });
-        if sent.is_err() {
-            return self.direct_settle(&ids, verb, wait).await;
+        };
+        match tokio::time::timeout_at(deadline, self.cmd.send(cmd)).await {
+            Ok(Ok(())) => {}
+            // The driver exited: call directly.
+            Ok(Err(_)) => {
+                let left = wait.saturating_sub(start.elapsed());
+                return self.direct_settle(&ids, verb, left).await;
+            }
+            Err(_) => {
+                return Err(format!(
+                    "subscription[{}] {} not sent within {} ms: the settle queue is full",
+                    self.name(),
+                    verb.name(),
+                    wait.as_millis()
+                ))
+            }
         }
-        let start = Instant::now();
-        match tokio::time::timeout(wait, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(r)) => r,
             // The driver exited before sending it: call directly.
             Ok(Err(_)) => {
@@ -837,14 +1059,20 @@ impl<T: PullTransport> SourceClient for PersistentHandle<T> {
                 // Strict FIFO: stop at the first buffered message that is not
                 // deliverable right now (its assumed lease ran out while an
                 // extension is in flight; it stays buffered until that
-                // resolves) instead of handing out later ones first.
+                // resolves) instead of handing out later ones first.  An
+                // entry with a user settle pending (acked / nacked while
+                // buffered) is skipped in place: it leaves the buffer once
+                // the settle is confirmed, or is restored there if it fails.
                 let mut taken: Vec<Buffered> = Vec::new();
-                while taken.len() < batch {
-                    match core.buffer.front() {
-                        Some(b) if core.leases.deliverable(&b.ack_id, now) => {
-                            taken.extend(core.buffer.pop_front());
-                        }
-                        _ => break,
+                let mut i = 0;
+                while taken.len() < batch && i < core.buffer.len() {
+                    let id = &core.buffer[i].ack_id;
+                    if core.leases.deliverable(id, now) {
+                        taken.extend(core.buffer.remove(i));
+                    } else if core.leases.is_settling(id) {
+                        i += 1;
+                    } else {
+                        break;
                     }
                 }
                 if !taken.is_empty() {
@@ -875,7 +1103,7 @@ impl<T: PullTransport> SourceClient for PersistentHandle<T> {
                 break taken;
             }
             if wake {
-                let _ = self.cmd.send(Command::Wake);
+                self.shared.wake.notify_one();
                 wake = false;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -884,7 +1112,7 @@ impl<T: PullTransport> SourceClient for PersistentHandle<T> {
         };
         if wake {
             // Capacity was freed or a release is pending: let the driver act.
-            let _ = self.cmd.send(Command::Wake);
+            self.shared.wake.notify_one();
         }
 
         let ack_ids: Vec<String> = taken.iter().map(|b| b.ack_id.clone()).collect();
@@ -985,7 +1213,8 @@ impl<T: PullTransport> PersistentSource for PersistentHandle<T> {
             }
             core.paused = true;
         }
-        let _ = self.cmd.send(Command::Wake);
+        // Coalesced: repeated calls store at most one wake-up.
+        self.shared.wake.notify_one();
     }
 
     async fn resume(&self) {
@@ -996,7 +1225,7 @@ impl<T: PullTransport> PersistentSource for PersistentHandle<T> {
             }
             core.paused = false;
         }
-        let _ = self.cmd.send(Command::Wake);
+        self.shared.wake.notify_one();
     }
 
     async fn shutdown(&self, mode: ShutdownMode, within: Duration) -> ShutdownReport {
@@ -1007,17 +1236,16 @@ impl<T: PullTransport> PersistentSource for PersistentHandle<T> {
         // Election, parameters and submission are one synchronous step: a
         // caller cancelled after this point has already handed its mode and
         // deadline to the driver, which publishes the report itself.
+        // The signal is separate from the settle channel, so it never waits
+        // behind a settle backlog.
         let (first, wait_until) = {
-            let mut req = self
-                .shared
-                .shutdown_req
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut req = self.shared.shutdown_req();
             match *req {
-                Some(first_deadline) => (false, deadline.min(first_deadline)),
+                Some((_, first_deadline)) => (false, deadline.min(first_deadline)),
                 None => {
-                    *req = Some(deadline);
-                    if self.cmd.send(Command::Shutdown { mode, deadline }).is_err() {
+                    *req = Some((mode, deadline));
+                    self.shared.shutdown_signal.notify_one();
+                    if self.cmd.is_closed() {
                         // The driver is already gone (cannot normally happen
                         // while the handle lives); nothing left to do.
                         self.shared.publish_report(ShutdownReport::default());

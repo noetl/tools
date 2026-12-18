@@ -54,9 +54,12 @@ pub(crate) struct TransportError {
     /// JSON); counted as `invalid_responses`.
     pub invalid_response: bool,
     /// The request may have reached the server and may still be applied
-    /// there (client timeout, or a transport failure after the request was
-    /// sent).  `false` for a definitive outcome: an HTTP status answer, or a
-    /// failure before anything was sent (credentials, connect, validation).
+    /// there (client timeout or transport failure after the request stage
+    /// began, or a retryable HTTP status such as 5xx / 408 / 429 that a
+    /// proxy may return after the server applied it).  `false` for a
+    /// definitive outcome: a rejecting HTTP status (400 / 401 / 403 / 404),
+    /// or a failure before anything was sent (credential acquisition,
+    /// including its timeout, connect, validation).
     pub ambiguous: bool,
     /// A successful pull body exceeded its byte limit (also an
     /// `invalid_response`); the driver asks for fewer messages next time.
@@ -83,7 +86,8 @@ impl TransportError {
         Self::new(ErrorClass::Permanent, message)
     }
 
-    /// A client deadline elapsed: the outcome is unknown (`ambiguous`).
+    /// A client deadline elapsed: the outcome is unknown (`ambiguous`)
+    /// unless the caller knows nothing was sent (`with_ambiguous(false)`).
     pub fn timeout(message: impl Into<String>) -> Self {
         Self::new(ErrorClass::Timeout, message).with_ambiguous(true)
     }
