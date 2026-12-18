@@ -463,7 +463,9 @@ pub struct ShutdownReport {
     pub settle_errors: u64,
     /// Source releases (`max_lease` nacks, `manual` / `none` resets) given
     /// up while shutting down, or still unconfirmed when the driver stopped
-    /// (they redeliver when the lease the server holds ends).
+    /// — including one whose message was being settled through `ack()` at
+    /// that point (they redeliver when the lease the server holds ends; the
+    /// latter are also counted in `unsettled_released`).
     pub releases_unconfirmed: u64,
     /// Outstanding messages left to their current lease (not settled, not
     /// nacked; they redeliver when it ends).
@@ -927,18 +929,20 @@ impl<T: PullTransport> PersistentHandle<T> {
         let t = self.transport.clone();
         let mut first_err: Option<String> = None;
         for chunk in t.chunk_ack_ids(ids) {
+            // The time left is handed to the transport as its own (stage-
+            // aware) deadline rather than imposed from outside, so running
+            // out of it before anything was sent (credentials) is not
+            // reported as ambiguous.  Nothing is sent once it is gone.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.shared.core().stats.settle_errors += 1;
+                first_err.get_or_insert_with(timed_out);
+                continue;
+            }
             if let Some(g) = guard.as_mut() {
                 g.send(&chunk);
             }
-            let r = match tokio::time::timeout_at(
-                deadline,
-                run_verb(&*t, verb, &chunk, self.settle_timeout),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(transport::TransportError::timeout(timed_out())),
-            };
+            let r = run_verb(&*t, verb, &chunk, self.settle_timeout.min(left)).await;
             if let Some(g) = guard.as_mut() {
                 g.done(matches!(&r, Err(e) if e.ambiguous));
             }
@@ -1057,22 +1061,21 @@ impl<T: PullTransport> SourceClient for PersistentHandle<T> {
                 let now = Instant::now();
                 wake |= core.expire_due(now);
                 // Strict FIFO: stop at the first buffered message that is not
-                // deliverable right now (its assumed lease ran out while an
-                // extension is in flight; it stays buffered until that
-                // resolves) instead of handing out later ones first.  An
-                // entry with a user settle pending (acked / nacked while
-                // buffered) is skipped in place: it leaves the buffer once
-                // the settle is confirmed, or is restored there if it fails.
+                // deliverable right now instead of handing out later ones
+                // first.  That is one whose assumed lease ran out while an
+                // extension is in flight (it stays buffered until that
+                // resolves), or one with a user settle pending (acked /
+                // nacked while buffered): it leaves the buffer once the
+                // settle is confirmed, or becomes deliverable again in place
+                // if it fails — either way before any later entry is handed
+                // out.  The driver wakes waiting polls when either resolves.
                 let mut taken: Vec<Buffered> = Vec::new();
-                let mut i = 0;
-                while taken.len() < batch && i < core.buffer.len() {
-                    let id = &core.buffer[i].ack_id;
-                    if core.leases.deliverable(id, now) {
-                        taken.extend(core.buffer.remove(i));
-                    } else if core.leases.is_settling(id) {
-                        i += 1;
-                    } else {
-                        break;
+                while taken.len() < batch {
+                    match core.buffer.front() {
+                        Some(b) if core.leases.deliverable(&b.ack_id, now) => {
+                            taken.extend(core.buffer.pop_front());
+                        }
+                        _ => break,
                     }
                 }
                 if !taken.is_empty() {

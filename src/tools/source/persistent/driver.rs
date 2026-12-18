@@ -46,7 +46,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 /// Capacity of the settle channel, and the most settle callers the driver
-/// queues before it stops receiving (backpressure).
+/// queues before it stops receiving (backpressure).  At shutdown the driver
+/// drains the whole channel into its queue, which then holds at most twice
+/// this.
 pub(crate) const SETTLE_QUEUE_MAX: usize = 1024;
 
 use super::backoff::Backoff;
@@ -74,7 +76,24 @@ impl Verb {
     }
 }
 
+/// Slack [`run_verb`]'s backstop allows past the transport's own deadline.
+/// Shorter than [`super::lease::FENCE_MARGIN`], so the ambiguity fence of a
+/// request cut off by the backstop still covers it.
+pub(crate) const VERB_BACKSTOP_GRACE: Duration = Duration::from_secs(1);
+const _: () = assert!(VERB_BACKSTOP_GRACE.as_millis() < super::lease::FENCE_MARGIN.as_millis());
+
 /// One request for one chunk, bounded by `timeout`.
+///
+/// The transport enforces `timeout` itself, as one absolute deadline over
+/// credential acquisition, the request and the response, and it alone knows
+/// whether transmission had begun when that deadline hit: a timeout while
+/// acquiring credentials is non-`ambiguous`, one after the request stage
+/// began is `ambiguous`.  `run_verb` therefore does not race the transport
+/// with a second deadline of the same length (which, starting first, would
+/// win and turn every pre-send timeout into an ambiguous one); it only adds
+/// a backstop [`VERB_BACKSTOP_GRACE`] later for a transport that does not
+/// honour its deadline, and that backstop's timeout is conservatively
+/// `ambiguous` (the stage is unknown).
 pub(crate) async fn run_verb<T: PullTransport>(
     t: &T,
     verb: Verb,
@@ -87,7 +106,7 @@ pub(crate) async fn run_verb<T: PullTransport>(
             Verb::Modack(secs) => t.modify_ack_deadline(ids, secs, timeout).await,
         }
     };
-    match tokio::time::timeout(timeout, call).await {
+    match tokio::time::timeout(timeout.saturating_add(VERB_BACKSTOP_GRACE), call).await {
         Ok(r) => r,
         Err(_) => Err(TransportError::timeout(format!(
             "subscription[{}] {} timed out after {} ms",
@@ -554,8 +573,8 @@ impl<T: PullTransport> Driver<T> {
                     let mut core = self.shared.core();
                     // Tracked ids become `Settling`: still outstanding, no
                     // longer extended, until the backend confirms.  A
-                    // buffered one keeps its buffer entry (`poll` skips it)
-                    // so a failure can restore it in place.
+                    // buffered one keeps its buffer entry (`poll` stops in
+                    // front of it) so a failure can restore it in place.
                     let unknown = core.leases.begin_settle(&ids);
                     core.stats.unknown_settles += unknown as u64;
                 }

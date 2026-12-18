@@ -598,10 +598,12 @@ what arrives, extends leases and forwards acks.
   deliverable (its assumed 10 s lease ran out while its receipt modAck is
   still in flight), `poll` hands out nothing behind it and waits until that
   extension resolves (success: it is delivered first; failure: it is
-  evicted and the next one is delivered).  A buffered message acked or
-  nacked through `ack()` before it was polled keeps its place while that
-  settle is pending and is skipped by `poll`; it leaves the buffer once the
-  settle is confirmed, or is restored in place if it fails (see
+  evicted and the next one is delivered).  The same holds for a buffered
+  message acked or nacked through `ack()` before it was polled: it keeps
+  its place while that settle is pending and `poll` hands out nothing
+  behind it until the settle resolves; it then leaves the buffer once the
+  settle is confirmed (the next one is delivered), or is delivered in its
+  original place, before every later message, if it fails (see
   *Settling*).
 - **`ack` modes on `poll`:**
 
@@ -621,7 +623,9 @@ what arrives, extends leases and forwards acks.
   arrives is sent together next (chunked under the 512 KB limit).  Each
   caller waits up to `settle_timeout + 1 s` and gets the redacted error of
   its own chunk.  The path to the driver is bounded: at most 1024 settle
-  calls wait in its channel and 1024 in its queue; further callers wait
+  calls wait in its channel and, while it runs, 1024 in its queue; at
+  shutdown it moves everything still in the channel into its queue, which
+  then holds at most 2048 (memory stays bounded); further callers wait
   (within their own deadline) for room, and get an error saying nothing was
   sent if none frees up in time.  After shutdown, `ack` calls Pub/Sub
   directly, so a late ack is never refused; those calls go through the
@@ -645,7 +649,14 @@ what arrives, extends leases and forwards acks.
   may still be applied by Pub/Sub later — after a nack.  A status that
   rejects the request (400, 401, 403, 404, other 4xx), a connect failure,
   and running out of time while acquiring credentials (nothing was sent)
-  are definitive.  The ids of an unknown outcome are fenced until the
+  are definitive.  `settle_timeout` is one deadline over credential
+  acquisition and the request, enforced by the transport, which alone knows
+  whether the request stage had begun; the driver does not race it with a
+  second deadline of its own (only a backstop 1 s later, for a transport
+  that ignores its deadline, treated as unknown), so a credential-stage
+  timeout stays definitive end to end and leaves no fence.  A direct `ack`
+  after shutdown hands the transport the shorter of `settle_timeout` and
+  its own remaining time the same way.  The ids of an unknown outcome are fenced until the
   deadline it asked for has conservatively elapsed (`sent + settle_timeout
   + seconds + 5 s`).  A nack of a fenced id is still sent, but is **never
   reported as cleanly applied**: `ack(.., nack)` returns a redacted error
@@ -771,8 +782,10 @@ has `acks_flushed`, `nacked_buffered`, `nack_errors` (including buffered
 messages whose release may be overtaken by an extension with an unknown
 outcome), `settle_errors`, `unsettled_released`, `releases_unconfirmed`
 (`max_lease` nacks and `manual` / `none` resets given up during shutdown or
-still unconfirmed when the driver stopped; they redeliver when the lease
-Pub/Sub holds ends), `timed_out` (`within` elapsed before every step
+still unconfirmed when the driver stopped — including a reset whose message
+was being acked or nacked through `ack()` at that point; they redeliver
+when the lease Pub/Sub holds ends; those still unconfirmed when the driver
+stopped are also counted in `unsettled_released`), `timed_out` (`within` elapsed before every step
 finished) and `repeat`.  Failed source releases are retried during the
 flush until confirmed or `within` elapses.  When `within` runs out, every
 lease request still in flight is abandoned (its ids fenced, see *Unknown
@@ -825,7 +838,8 @@ lines carry only static labels and counts.
 
 ### Ordering keys and exactly-once delivery
 
-- The buffer is FIFO in receive order and `poll` preserves it, so a single
+- The buffer is FIFO in receive order and `poll` preserves it (it never
+  hands out a message ahead of an older buffered one, see `poll` above), so a single
   sequential consumer sees Pub/Sub's per-key order.  There is **no per-key
   serialization of dispatch**: concurrent dispatch, a nack or a lease expiry
   can reorder processing (Pub/Sub then redelivers the key's later messages

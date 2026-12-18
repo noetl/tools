@@ -3605,6 +3605,218 @@ mod tests {
         );
     }
 
+    /// A token provider that answers the first `grants` calls, then stalls
+    /// every call made while `open` is false (and answers once it is true).
+    struct GatedProvider {
+        grants: std::sync::Mutex<usize>,
+        open: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl gcp_auth::TokenProvider for GatedProvider {
+        async fn token(
+            &self,
+            _: &[&str],
+        ) -> Result<std::sync::Arc<gcp_auth::Token>, gcp_auth::Error> {
+            use std::sync::atomic::Ordering;
+            let granted = {
+                let mut g = self.grants.lock().unwrap();
+                let some = *g > 0;
+                *g = g.saturating_sub(1);
+                some
+            };
+            if !granted && !self.open.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            let token: gcp_auth::Token = serde_json::from_value(
+                serde_json::json!({ "access_token": "tok-secret", "expires_in": 3600 }),
+            )
+            .expect("token");
+            Ok(std::sync::Arc::new(token))
+        }
+        async fn project_id(&self) -> Result<std::sync::Arc<str>, gcp_auth::Error> {
+            std::future::pending().await
+        }
+    }
+
+    /// A transport whose settle requests start late (as under scheduling
+    /// delay): its own deadline, measured from when it starts, ends `lag`
+    /// after the one `run_verb` was given.  Before round 4, `run_verb`'s
+    /// equal-length outer deadline then always won and reported the
+    /// credential-stage timeout as ambiguous.
+    struct Lagging(RestLongPull, Duration);
+
+    #[async_trait]
+    impl PullTransport for Lagging {
+        fn source_name(&self) -> &'static str {
+            self.0.source_name()
+        }
+        async fn pull(
+            &self,
+            max: u32,
+            free_bytes: u64,
+            timeout: Duration,
+        ) -> Result<Vec<Received>, TransportError> {
+            self.0.pull(max, free_bytes, timeout).await
+        }
+        async fn acknowledge(
+            &self,
+            ids: &[String],
+            timeout: Duration,
+        ) -> Result<(), TransportError> {
+            tokio::time::sleep(self.1).await;
+            self.0.acknowledge(ids, timeout).await
+        }
+        async fn modify_ack_deadline(
+            &self,
+            ids: &[String],
+            secs: u32,
+            timeout: Duration,
+        ) -> Result<(), TransportError> {
+            tokio::time::sleep(self.1).await;
+            self.0.modify_ack_deadline(ids, secs, timeout).await
+        }
+        fn chunk_ack_ids(&self, ids: &[String]) -> Vec<Vec<String>> {
+            self.0.chunk_ack_ids(ids)
+        }
+    }
+
+    /// Codex review round 4 P2-1: through `run_verb` (the driver's request
+    /// path, which used to race the transport with a second deadline of the
+    /// same length and win), a credential-stage timeout stays non-ambiguous
+    /// for every verb.
+    #[tokio::test]
+    async fn run_verb_keeps_a_credential_timeout_non_ambiguous() {
+        use super::super::persistent::driver::{run_verb, Verb};
+        let server = wiremock::MockServer::start().await;
+        let client = Arc::new(PubSubClient {
+            endpoint: server.uri(),
+            auth: PubSubAuth::Adc(GcpAuth::with_provider(std::sync::Arc::new(StalledProvider))),
+            client: reqwest::Client::new(),
+        });
+        let t = Lagging(rest(client), Duration::from_millis(50));
+        for verb in [Verb::Modack(60), Verb::Modack(0), Verb::Ack] {
+            let started = Instant::now();
+            let e = run_verb(&t, verb, &["a1".into()], Duration::from_millis(300))
+                .await
+                .unwrap_err();
+            assert_eq!(e.class, ErrorClass::Timeout, "{verb:?}: {e:?}");
+            assert!(!e.ambiguous, "{verb:?}: nothing was sent: {e:?}");
+            assert!(e.message.contains("acquiring credentials"), "{e:?}");
+            assert!(started.elapsed() < Duration::from_millis(900), "{verb:?}");
+        }
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    /// Codex review round 4 P2-1, end to end through the driver: a stalled
+    /// metadata server during the receipt extension and during a user
+    /// `nack` with a delay (both positive `modifyAckDeadline`s) times out
+    /// before anything is sent, so neither leaves an ambiguity fence: later
+    /// nacks of both ids are confirmed, not reported as unconfirmed.
+    #[tokio::test]
+    async fn driver_credential_timeouts_create_no_ambiguity_fence() {
+        use crate::tools::source::persistent::{spawn, PersistentConfig};
+        use crate::tools::source::{AckDisposition, AckMode, PollOptions};
+        use std::sync::atomic::Ordering;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sub = "projects/p/subscriptions/sub";
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:pull")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(two_messages()))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:pull")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({}))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/{sub}:modifyAckDeadline")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        // The first pull gets a token; then the metadata server stalls.
+        let provider = std::sync::Arc::new(GatedProvider {
+            grants: std::sync::Mutex::new(1),
+            open: std::sync::atomic::AtomicBool::new(false),
+        });
+        let client = Arc::new(PubSubClient {
+            endpoint: server.uri(),
+            auth: PubSubAuth::Adc(GcpAuth::with_provider(provider.clone())),
+            client: reqwest::Client::new(),
+        });
+        let cfg = PersistentConfig {
+            settle_timeout: Duration::from_secs(1),
+            ..PersistentConfig::default()
+        };
+        let src = spawn(Lagging(rest(client), Duration::from_millis(50)), cfg).unwrap();
+
+        // The receipt extension of a1 / a2 times out acquiring credentials.
+        tokio::time::sleep(Duration::from_millis(1_400)).await;
+        let st = src.stats();
+        assert!(st.lease_extension_errors >= 1, "{st:?}");
+        let out = src
+            .poll(&PollOptions {
+                batch: 10,
+                timeout_ms: 2_000,
+                ack: AckMode::Defer,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.ack_ids, vec!["a1".to_string(), "a2".to_string()]);
+
+        // A user nack with a delay of a2 times out the same way.
+        let e = src
+            .ack(
+                &["a2".into()],
+                AckDisposition::Nack {
+                    delay_ms: Some(30_000),
+                },
+            )
+            .await;
+        assert!(e.is_err(), "{e:?}");
+
+        // Nothing was sent by either: nacks of both are confirmed.
+        provider.open.store(true, Ordering::SeqCst);
+        for id in ["a1", "a2"] {
+            src.ack(&[id.into()], AckDisposition::Nack { delay_ms: None })
+                .await
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let st = src.stats();
+        assert_eq!((st.fenced_nacks, st.nacked), (0, 2), "{st:?}");
+        let modacks: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.url.path().ends_with(":modifyAckDeadline"))
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert!(
+            modacks.iter().all(|b| b["ackDeadlineSeconds"] == 0),
+            "only the two nacks were sent: {modacks:?}"
+        );
+        src.shutdown(
+            crate::tools::source::ShutdownMode::NackBuffered,
+            Duration::from_secs(2),
+        )
+        .await;
+    }
+
     /// The bearer token is sent to a real (non-emulator) endpoint on every
     /// persistent-source request.
     #[tokio::test]

@@ -81,7 +81,7 @@ pub(crate) struct LeaseParams {
 /// (exactly) when every pending settle failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Prior {
-    /// Buffered: its buffer entry stays in place (skipped by `poll`).
+    /// Buffered: its buffer entry stays in place (`poll` stops in front of it).
     Buffered,
     HandedOut,
     /// A pending source release (retry metadata stays on the lease).
@@ -287,7 +287,8 @@ impl LeaseTable {
     }
 
     /// `id` has a user settle pending (a buffered one stays in the buffer
-    /// until it is confirmed; `poll` skips it).
+    /// until it is confirmed; `poll` stops in front of it).
+    #[cfg(test)]
     pub fn is_settling(&self, id: &str) -> bool {
         self.leases
             .get(id)
@@ -727,11 +728,23 @@ impl LeaseTable {
         }
     }
 
-    /// Releases not yet confirmed (pending or in flight).
+    /// Releases not yet confirmed (pending or in flight), including one
+    /// whose id is being settled by the user meanwhile (`Settling` with a
+    /// `Releasing` prior): that release is restored if the settle fails, so
+    /// it is still unconfirmed.
     pub fn releasing_count(&self) -> usize {
         self.leases
             .values()
-            .filter(|l| matches!(l.state, LeaseState::Releasing { .. }))
+            .filter(|l| {
+                matches!(
+                    l.state,
+                    LeaseState::Releasing { .. }
+                        | LeaseState::Settling {
+                            prior: Prior::Releasing { .. },
+                            ..
+                        }
+                )
+            })
             .count()
     }
 

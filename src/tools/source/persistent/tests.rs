@@ -149,6 +149,25 @@ impl Fake {
     }
 }
 
+/// Like a real transport, the fake enforces the `timeout` it is given: a
+/// scripted delay longer than it ends, at the deadline, in an `ambiguous`
+/// timeout (the request was "sent"), without completing the request.
+async fn honour_deadline(
+    delay: Duration,
+    timeout: Duration,
+    verb: &str,
+) -> Result<(), TransportError> {
+    if delay > timeout {
+        tokio::time::sleep(timeout).await;
+        return Err(TransportError::timeout(format!(
+            "subscription[fake] {verb} timed out after {} ms",
+            timeout.as_millis()
+        )));
+    }
+    tokio::time::sleep(delay).await;
+    Ok(())
+}
+
 /// `PullTransport` wrapper so the test keeps an `Arc<Fake>`.
 struct FakeT(Arc<Fake>);
 
@@ -181,11 +200,11 @@ impl PullTransport for FakeT {
         }
     }
 
-    async fn acknowledge(&self, ids: &[String], _t: Duration) -> Result<(), TransportError> {
+    async fn acknowledge(&self, ids: &[String], t: Duration) -> Result<(), TransportError> {
         self.0.record(Call::Ack(ids.to_vec()));
         let delay = *self.0.ack_delay.lock().unwrap();
         if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+            honour_deadline(delay, t, "acknowledge").await?;
         }
         self.0
             .ack_results
@@ -199,12 +218,12 @@ impl PullTransport for FakeT {
         &self,
         ids: &[String],
         secs: u32,
-        _t: Duration,
+        t: Duration,
     ) -> Result<(), TransportError> {
         self.0.record(Call::Modack(ids.to_vec(), secs));
         let delay = self.0.modack_delays.lock().unwrap().pop_front();
         if let Some(d) = delay {
-            tokio::time::sleep(d).await;
+            honour_deadline(d, t, "modifyAckDeadline").await?;
         }
         self.0.record(Call::ModackDone(ids.to_vec(), secs));
         let scripted = self.0.modack_results.lock().unwrap().pop_front();
@@ -2551,9 +2570,55 @@ async fn failed_ack_during_pending_reset_restores_the_reset() {
     }
 }
 
-/// P2-1: an ack of a still-buffered message keeps its buffer entry (skipped
-/// by `poll` while the ack is pending); a failed ack restores it in place,
-/// a successful one removes it.
+/// Codex review round 4 P3-3: a pending reset whose id is being settled by
+/// the user (`Settling { prior: Releasing }`) is still an unconfirmed
+/// release, so a teardown reports it under `releases_unconfirmed` as well as
+/// `unsettled_released`.
+#[tokio::test(start_paused = true)]
+async fn teardown_counts_a_settling_pending_reset_as_unconfirmed() {
+    let fake = Fake::new();
+    *fake.modack_fail_secs.lock().unwrap() = Some(lease::RELEASE_RESET_SECS);
+    *fake.ack_delay.lock().unwrap() = s(5);
+    fake.script(0, Ok(msgs(&["a"])));
+    let (h, shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    h.poll(&opts(1, 0, AckMode::Manual)).await.unwrap();
+    settle_for(10).await;
+    let acker = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["a"]), AckDisposition::Ack).await })
+    };
+    settle_for(100).await;
+    {
+        let core = shared.core();
+        let l = core.leases.get("a").expect("still tracked");
+        assert!(
+            matches!(
+                l.state,
+                lease::LeaseState::Settling {
+                    prior: lease::Prior::Releasing { .. },
+                    ..
+                }
+            ),
+            "{:?}",
+            l.state
+        );
+        assert_eq!(core.leases.releasing_count(), 1);
+    }
+    let r = h.shutdown(ShutdownMode::NackBuffered, Duration::ZERO).await;
+    assert_eq!(
+        (r.releases_unconfirmed, r.unsettled_released),
+        (1, 1),
+        "{r:?}"
+    );
+    assert_eq!(h.stats().releases_unconfirmed, 1);
+    acker.abort();
+}
+
+/// P2-1: an ack of a still-buffered message keeps its buffer entry; a failed
+/// ack restores it in place, a successful one removes it.  Codex review
+/// round 4 P3-2: while that ack is pending, `poll` stops at the entry (strict
+/// FIFO) instead of handing out later ones first.
 #[tokio::test(start_paused = true)]
 async fn failed_ack_of_a_buffered_message_restores_it_in_place() {
     let fake = Fake::new();
@@ -2582,8 +2647,9 @@ async fn failed_ack_of_a_buffered_message_restores_it_in_place() {
     let out = src.poll(&opts(10, 0, AckMode::Defer)).await.unwrap();
     assert_eq!(out.ack_ids, ids(&["a", "b", "c"]), "restored in place");
 
-    // While an ack of a buffered message is pending, `poll` skips it; once
-    // confirmed it is gone.
+    // While an ack of a buffered message is pending, `poll` stops in front
+    // of it (nothing after it is handed out); once confirmed it is gone and
+    // the rest follows.
     let fake = Fake::new();
     *fake.ack_delay.lock().unwrap() = s(1);
     fake.script(0, Ok(msgs(&["a", "b", "c"])));
@@ -2595,13 +2661,42 @@ async fn failed_ack_of_a_buffered_message_restores_it_in_place() {
     };
     settle_for(10).await;
     let out = src.poll(&opts(10, 0, AckMode::Defer)).await.unwrap();
-    assert_eq!(out.ack_ids, ids(&["a", "c"]));
+    assert_eq!(out.ack_ids, ids(&["a"]), "stops at the settling entry");
+    let out = src.poll(&opts(10, 0, AckMode::Defer)).await.unwrap();
+    assert!(out.ack_ids.is_empty(), "{:?}", out.ack_ids);
+    // A waiting poll is woken when the ack resolves.
+    let out = src.poll(&opts(10, 5_000, AckMode::Defer)).await.unwrap();
+    assert_eq!(out.ack_ids, ids(&["c"]));
     assert_eq!(acker.await.unwrap().unwrap().disposed, 1);
     let st = src.stats();
     assert_eq!(
         (st.outstanding_messages, st.buffered_messages, st.acked),
         (2, 0, 1)
     );
+
+    // A failed ack: the entry is delivered in its original position, before
+    // every later one.
+    let fake = Fake::new();
+    *fake.ack_delay.lock().unwrap() = s(1);
+    fake.ack_results
+        .lock()
+        .unwrap()
+        .push_back(Err(TransportError::transient(
+            "subscription[fake] acknowledge HTTP 503 Service Unavailable: UNAVAILABLE",
+        )));
+    fake.script(0, Ok(msgs(&["a", "b", "c"])));
+    let src = start(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    let acker = {
+        let src = src.clone();
+        tokio::spawn(async move { src.ack(&ids(&["b"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    let out = src.poll(&opts(10, 0, AckMode::Defer)).await.unwrap();
+    assert_eq!(out.ack_ids, ids(&["a"]));
+    let out = src.poll(&opts(10, 5_000, AckMode::Defer)).await.unwrap();
+    assert_eq!(out.ack_ids, ids(&["b", "c"]), "FIFO kept");
+    assert!(acker.await.unwrap().is_err());
 }
 
 /// P2-2: settles are bounded: the driver queues at most
@@ -2878,4 +2973,63 @@ async fn direct_settles_after_shutdown_update_stats() {
         ),
         (1, 0)
     );
+}
+
+/// Codex review round 4 P2-1: `run_verb` leaves the deadline to the
+/// transport (whose classification of a timeout wins) and only backstops a
+/// transport that ignores it, `VERB_BACKSTOP_GRACE` later, conservatively
+/// as `ambiguous`.
+#[tokio::test(start_paused = true)]
+async fn run_verb_backstops_a_transport_ignoring_its_deadline() {
+    struct Hanging;
+    #[async_trait]
+    impl PullTransport for Hanging {
+        fn source_name(&self) -> &'static str {
+            "fake"
+        }
+        async fn pull(&self, _: u32, _: u64, _: Duration) -> Result<Vec<Received>, TransportError> {
+            std::future::pending().await
+        }
+        async fn acknowledge(&self, _: &[String], _: Duration) -> Result<(), TransportError> {
+            std::future::pending().await
+        }
+        async fn modify_ack_deadline(
+            &self,
+            _: &[String],
+            _: u32,
+            _: Duration,
+        ) -> Result<(), TransportError> {
+            std::future::pending().await
+        }
+        fn chunk_ack_ids(&self, ids: &[String]) -> Vec<Vec<String>> {
+            vec![ids.to_vec()]
+        }
+    }
+    for verb in [driver::Verb::Ack, driver::Verb::Modack(60)] {
+        let t0 = Instant::now();
+        let e = driver::run_verb(&Hanging, verb, &ids(&["a"]), s(10))
+            .await
+            .unwrap_err();
+        assert_eq!(t0.elapsed(), s(10) + driver::VERB_BACKSTOP_GRACE);
+        assert_eq!(e.class, ErrorClass::Timeout);
+        assert!(e.ambiguous, "stage unknown: {e:?}");
+    }
+
+    // A transport honouring its deadline decides the classification: a
+    // pre-send (non-ambiguous) timeout at the deadline stays non-ambiguous.
+    let fake = Fake::new();
+    fake.delay_modacks(&[10_000]);
+    fake.modack_results
+        .lock()
+        .unwrap()
+        .push_back(Err(TransportError::timeout(
+            "subscription[fake] credentials",
+        )
+        .with_ambiguous(false)));
+    let t0 = Instant::now();
+    let e = driver::run_verb(&FakeT(fake), driver::Verb::Modack(60), &ids(&["a"]), s(10))
+        .await
+        .unwrap_err();
+    assert_eq!(t0.elapsed(), s(10));
+    assert!(!e.ambiguous, "{e:?}");
 }
