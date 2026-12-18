@@ -7,14 +7,22 @@
 //! source-initiated releases are ready to be sent.  The driver performs the
 //! I/O and reports back.
 //!
-//! **Per-id modAck coordinator.**  The table counts every
-//! `modifyAckDeadline` in flight per ack id — lease extensions, source
-//! releases, user nacks (with or without a delay) sent by the driver, and
-//! direct calls made after the driver exited — independently of whether the
-//! id is still tracked.  The table lives in the handle's shared state, so it
+//! **Per-id modAck coordinator.**  The table records every
+//! `modifyAckDeadline` per ack id — lease extensions, source releases, user
+//! nacks (with or without a delay) whether the driver or a direct call
+//! sends them — independently of whether the id is still tracked.  A user
+//! nack takes a *ticket* (a global sequence number) when it is submitted,
+//! before it is queued anywhere, and the driver's own requests take one
+//! when they start; the table lives in the handle's shared state, so it
 //! outlives the driver.  A `modifyAckDeadline` for an id is only sent once
-//! no other one for that id is in flight, so the server sees them in order
-//! and a positive request can never land after — and undo — a later nack.
+//! its ticket is the oldest one left for that id — every earlier one, queued
+//! or in flight, driver or direct, has resolved — so the server sees them in
+//! submission order and a positive request can never land after — and undo
+//! — a later nack.  Each entry records its owner: the driver's lease
+//! requests (and user nacks the driver sent) are abandoned at driver
+//! teardown, a user nack still queued stays with its caller (which then
+//! sends it directly, in its original place), and one whose caller gave up
+//! while the driver still held it is ended by the driver.
 //!
 //! **Ambiguity fences.**  A positive `modifyAckDeadline` whose outcome is
 //! unknown (client timeout, a transport failure after sending, a retryable
@@ -203,12 +211,29 @@ fn release_backoff(attempt: u32) -> Duration {
         .min(RELEASE_RETRY_MAX)
 }
 
-/// Lease requests in flight for one ack id.
+/// Who ends a coordinator entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpOwner {
+    /// A lease request of the driver (extension, release): the driver ends
+    /// it, or abandons it at teardown.
+    Lease,
+    /// A user nack: its caller's ticket ends it (the driver ends the ids it
+    /// sent as their requests resolve).
+    Caller,
+    /// A user nack whose caller gave up while the driver still held it: the
+    /// driver ends it (at the latest when it exits).
+    Orphan,
+}
+
+/// One `modifyAckDeadline` reserved or in flight for an ack id.
 #[derive(Debug, Clone, Copy)]
-struct Inflight {
-    n: u32,
-    /// Largest positive seconds among them (`0`: only nacks).
-    max_secs: u32,
+struct Op {
+    secs: u32,
+    owner: OpOwner,
+    /// When it was sent (`None`: reserved, not sent yet).
+    sent_at: Option<Instant>,
+    /// Sent by the driver (abandoned, and fenced, at teardown).
+    by_driver: bool,
 }
 
 /// What [`LeaseTable::expire`] changed.
@@ -235,9 +260,12 @@ pub(crate) struct LeaseTable {
     params: LeaseParams,
     leases: HashMap<String, Lease>,
     bytes: u64,
-    /// Lease requests (`modifyAckDeadline`) in flight per ack id, whether or
-    /// not the id is still tracked in `leases`.
-    inflight: HashMap<String, Inflight>,
+    /// `modifyAckDeadline` requests reserved or in flight per ack id, by
+    /// ticket (sequence number, submission order), whether or not the id
+    /// is still tracked in `leases`.  Never holds an empty map.
+    ops: HashMap<String, BTreeMap<u64, Op>>,
+    /// Next ticket.
+    next_seq: u64,
     /// Ambiguity fences: until when an earlier positive request for the id
     /// with an unknown outcome may still apply (tracked or not).  At most
     /// `fence_cap` entries.
@@ -257,7 +285,8 @@ impl LeaseTable {
             params,
             leases: HashMap::new(),
             bytes: 0,
-            inflight: HashMap::new(),
+            ops: HashMap::new(),
+            next_seq: 0,
             fences: HashMap::new(),
             fence_next: None,
             fence_cap: FENCE_MAX,
@@ -303,7 +332,7 @@ impl LeaseTable {
 
     #[cfg(test)]
     pub fn inflight_len(&self) -> usize {
-        self.inflight.len()
+        self.ops.len()
     }
 
     #[cfg(test)]
@@ -375,45 +404,181 @@ impl LeaseTable {
 
     // -- per-id request ordering --------------------------------------------
 
-    /// A lease request `modifyAckDeadline(secs)` for `ids` was started.
-    pub fn begin_op(&mut self, ids: &[String], secs: u32) {
+    fn push_op(&mut self, ids: &[String], op: Op) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
         for id in ids {
-            let e = self
-                .inflight
-                .entry(id.clone())
-                .or_insert(Inflight { n: 0, max_secs: 0 });
-            e.n += 1;
-            e.max_secs = e.max_secs.max(secs);
+            self.ops.entry(id.clone()).or_default().insert(seq, op);
         }
+        seq
     }
 
-    /// A lease request for `ids` finished (success, failure or timeout).
+    /// A driver lease request `modifyAckDeadline(secs)` for `ids` was
+    /// started (only for ids with nothing reserved or in flight, so it is
+    /// the only lease request of each id).
+    pub fn begin_op(&mut self, ids: &[String], secs: u32) {
+        self.push_op(
+            ids,
+            Op {
+                secs,
+                owner: OpOwner::Lease,
+                sent_at: None,
+                by_driver: true,
+            },
+        );
+    }
+
+    /// The driver lease request of `ids` finished (success, failure or
+    /// timeout); the caller fences an ambiguous outcome.
     pub fn end_op(&mut self, ids: &[String]) {
         for id in ids {
-            if let Some(e) = self.inflight.get_mut(id) {
-                e.n -= 1;
-                if e.n == 0 {
-                    self.inflight.remove(id);
+            if let Some(m) = self.ops.get_mut(id) {
+                m.retain(|_, op| op.owner != OpOwner::Lease);
+                if m.is_empty() {
+                    self.ops.remove(id);
                 }
             }
         }
     }
 
-    /// A lease request for `id` is in flight.
-    pub fn op_in_flight(&self, id: &str) -> bool {
-        self.inflight.contains_key(id)
+    /// Reserve a ticket for a user `modifyAckDeadline(secs)` of `ids`, at
+    /// submission (before it is queued anywhere).  Its caller's guard ends
+    /// it.
+    pub fn reserve(&mut self, ids: &[String], secs: u32) -> u64 {
+        self.push_op(
+            ids,
+            Op {
+                secs,
+                owner: OpOwner::Caller,
+                sent_at: None,
+                by_driver: false,
+            },
+        )
     }
 
-    /// Every in-flight request was abandoned at `now` (its future dropped,
-    /// outcome unknown): each id with a positive one in flight is fenced as
-    /// if that request had just been sent.  Afterwards nothing is in flight.
+    /// No ticket older than `seq` is left for any of `ids` (ticket `seq` is
+    /// the oldest one, or already gone): it may be sent now.
+    pub fn is_head(&self, ids: &[String], seq: u64) -> bool {
+        ids.iter().all(|id| {
+            self.ops
+                .get(id)
+                .and_then(|m| m.keys().next())
+                .is_none_or(|k| *k >= seq)
+        })
+    }
+
+    /// The ids among `ids` still holding ticket `seq`.
+    pub fn ticket_ids(&self, ids: &[String], seq: u64) -> Vec<String> {
+        ids.iter()
+            .filter(|id| self.ops.get(*id).is_some_and(|m| m.contains_key(&seq)))
+            .cloned()
+            .collect()
+    }
+
+    /// `id`'s ticket `seq` was sent by the driver (in flight).
+    pub fn driver_sent(&self, id: &str, seq: u64) -> bool {
+        self.ops
+            .get(id)
+            .and_then(|m| m.get(&seq))
+            .is_some_and(|op| op.by_driver && op.sent_at.is_some())
+    }
+
+    /// Ticket `seq` of `ids` was sent at `at` (`by_driver`: by the driver).
+    pub fn mark_sent(&mut self, ids: &[String], seq: u64, at: Instant, by_driver: bool) {
+        for id in ids {
+            if let Some(op) = self.ops.get_mut(id).and_then(|m| m.get_mut(&seq)) {
+                op.sent_at = Some(at);
+                op.by_driver = by_driver;
+            }
+        }
+    }
+
+    /// End ticket `seq` of `ids`.  `ambiguous`: a sent request had an
+    /// unknown outcome — a positive one fences its ids from when it was
+    /// sent.  Returns `true` when a fence was recorded.
+    pub fn end_ticket(&mut self, ids: &[String], seq: u64, ambiguous: bool) -> bool {
+        let mut fenced = false;
+        for id in ids {
+            let Some(m) = self.ops.get_mut(id) else {
+                continue;
+            };
+            let op = m.remove(&seq);
+            if m.is_empty() {
+                self.ops.remove(id);
+            }
+            if let Some(Op {
+                secs,
+                sent_at: Some(at),
+                ..
+            }) = op
+            {
+                if ambiguous {
+                    fenced |= self.fence_ambiguous(std::slice::from_ref(id), at, secs);
+                }
+            }
+        }
+        fenced
+    }
+
+    /// The caller of ticket `seq` gave up while the driver held it: the
+    /// driver ends it from now on.
+    pub fn orphan(&mut self, ids: &[String], seq: u64) {
+        for id in ids {
+            if let Some(op) = self.ops.get_mut(id).and_then(|m| m.get_mut(&seq)) {
+                op.owner = OpOwner::Orphan;
+            }
+        }
+    }
+
+    /// The driver exited: end every orphaned ticket (one already sent is
+    /// fenced as ambiguous from when it was sent).  Returns `true` when a
+    /// fence was recorded.
+    pub fn release_orphans(&mut self) -> bool {
+        let mut gone: Vec<(String, u64, Op)> = Vec::new();
+        for (id, m) in &self.ops {
+            for (seq, op) in m {
+                if op.owner == OpOwner::Orphan {
+                    gone.push((id.clone(), *seq, *op));
+                }
+            }
+        }
+        let mut fenced = false;
+        for (id, seq, _) in gone {
+            fenced |= self.end_ticket(std::slice::from_ref(&id), seq, true);
+        }
+        fenced
+    }
+
+    /// A request for `id` is reserved or in flight (anyone's).
+    pub fn op_in_flight(&self, id: &str) -> bool {
+        self.ops.contains_key(id)
+    }
+
+    /// A driver lease request for `id` is in flight.
+    pub fn lease_op_in_flight(&self, id: &str) -> bool {
+        self.ops
+            .get(id)
+            .is_some_and(|m| m.values().any(|op| op.owner == OpOwner::Lease))
+    }
+
+    /// Every request the driver sent was abandoned at `now` (its future
+    /// dropped, outcome unknown): each positive one fences its id as if it
+    /// had just been sent.  Afterwards no driver request is in flight;
+    /// tickets still reserved, and direct callers' requests, are kept (their
+    /// callers end them).
     pub fn abandon_ops(&mut self, now: Instant) {
-        let ops: Vec<(String, u32)> = self
-            .inflight
-            .drain()
-            .map(|(id, e)| (id, e.max_secs))
-            .collect();
-        for (id, secs) in ops {
+        let mut gone: Vec<(String, u32)> = Vec::new();
+        self.ops.retain(|id, m| {
+            m.retain(|_, op| {
+                let drop = op.owner == OpOwner::Lease || (op.by_driver && op.sent_at.is_some());
+                if drop {
+                    gone.push((id.clone(), op.secs));
+                }
+                !drop
+            });
+            !m.is_empty()
+        });
+        for (id, secs) in gone {
             self.fence_ambiguous(std::slice::from_ref(&id), now, secs);
         }
     }
@@ -464,8 +629,16 @@ impl LeaseTable {
     }
 
     /// A confirmed ack: nothing can resurrect the message, drop its fence.
-    pub fn clear_fence(&mut self, id: &str) {
-        self.fences.remove(id);
+    /// The prune hint follows, so the janitor sleeps only for fences that
+    /// remain.  Returns `true` when a fence was dropped.
+    pub fn clear_fence(&mut self, id: &str) -> bool {
+        let Some(until) = self.fences.remove(id) else {
+            return false;
+        };
+        if self.fence_next.is_none_or(|n| n >= until) {
+            self.fence_next = self.fences.values().min().copied();
+        }
+        true
     }
 
     /// Drop the fences that ended by `now` (cheap unless one did).
@@ -651,7 +824,7 @@ impl LeaseTable {
         let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
         for (id, l) in self.leases.iter_mut() {
             if let LeaseState::Releasing { secs, sent: false } = l.state {
-                if !self.inflight.contains_key(id) && l.not_before.is_none_or(|nb| nb <= now) {
+                if !self.ops.contains_key(id) && l.not_before.is_none_or(|nb| nb <= now) {
                     l.state = LeaseState::Releasing { secs, sent: true };
                     groups.entry(secs).or_default().push(id.clone());
                 }
@@ -756,7 +929,7 @@ impl LeaseTable {
             .iter()
             .filter(|(id, l)| {
                 matches!(l.state, LeaseState::Releasing { sent: false, .. })
-                    && !self.inflight.contains_key(*id)
+                    && !self.ops.contains_key(*id)
             })
             .filter_map(|(id, l)| {
                 let end = (l.release_attempts > 0).then(|| self.known_end(id, l));
@@ -782,6 +955,19 @@ impl LeaseTable {
             .min(u64::from(MAX_ACK_DEADLINE_SECS)) as u32
     }
 
+    /// The latest deadline an extension of `ids` sent now may set (the
+    /// earliest `received_at + max_lease - request_timeout` among those
+    /// still tracked).  The driver re-checks its seconds against it right
+    /// before sending, so time spent between scheduling and sending is
+    /// never added past `max_lease`.
+    pub fn ext_limit_of(&self, ids: &[String]) -> Option<Instant> {
+        let p = self.params;
+        ids.iter()
+            .filter_map(|id| self.leases.get(id))
+            .map(|l| l.ext_limit(&p))
+            .min()
+    }
+
     /// Mark ids as having an extension to `secs` in flight (receipt modAck).
     pub fn begin_extension(&mut self, ids: &[String], secs: u32) {
         for id in ids {
@@ -803,7 +989,7 @@ impl LeaseTable {
         let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
         for (id, l) in self.leases.iter_mut() {
             if !l.managed()
-                || self.inflight.contains_key(id)
+                || self.ops.contains_key(id)
                 || now >= l.max_at(&p)
                 || !l.extendable(&p)
                 || now < l.refresh_at(&p)
@@ -878,7 +1064,7 @@ impl LeaseTable {
         for (id, l) in &self.leases {
             if let LeaseState::Releasing { sent: false, .. } = l.state {
                 if l.release_attempts > 0
-                    && !self.inflight.contains_key(id)
+                    && !self.ops.contains_key(id)
                     && now >= self.known_end(id, l)
                 {
                     given_up.push(id.clone());
@@ -889,7 +1075,7 @@ impl LeaseTable {
                 continue;
             }
             let max = now >= l.max_at(&p);
-            let lapsed = !self.inflight.contains_key(id) && now >= l.expires_at;
+            let lapsed = !self.ops.contains_key(id) && now >= l.expires_at;
             if max || lapsed {
                 gone.push((id.clone(), l.state, max));
             }
@@ -935,7 +1121,7 @@ impl LeaseTable {
             .filter(|(_, l)| l.managed())
             .map(|(id, l)| {
                 let max = l.max_at(&p);
-                if self.inflight.contains_key(id) {
+                if self.ops.contains_key(id) {
                     max
                 } else if l.extendable(&p) {
                     max.min(l.refresh_at(&p)).min(l.expires_at)

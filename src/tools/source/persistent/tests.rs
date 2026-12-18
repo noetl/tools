@@ -3231,3 +3231,209 @@ async fn janitor_rearms_for_an_earlier_fence() {
     assert_eq!(shared.core().leases.fence_len(), 0);
     assert!(!shared.janitor.load(Ordering::Acquire));
 }
+
+/// Codex review round 6 P1-1: a delayed nack accepted by the driver (queued
+/// behind an in-flight settle) keeps its place against a later nack-zero of
+/// the same id across the shutdown transition — whether the driver still
+/// sends it (flush in time), or hands it back at teardown and its caller
+/// sends it directly, and whether the later nack goes direct (channel
+/// closed, `NackBuffered`) or is queued too (`Drain`).  The server sees the
+/// `modifyAckDeadline(600)` resolve before the nack-zero is sent, so no
+/// positive request can land after a nack-zero reported as clean success.
+#[tokio::test(start_paused = true)]
+async fn shutdown_keeps_per_id_order_of_a_queued_delayed_nack_and_a_later_nack() {
+    for (mode, within) in [
+        (ShutdownMode::NackBuffered, s(10)),
+        (ShutdownMode::NackBuffered, s(1)),
+        (ShutdownMode::Drain, s(1)),
+    ] {
+        let fake = Fake::with_idle(ms(50));
+        fake.script(0, Ok(msgs(&["a", "b"])));
+        let (h, shared) = start_shared(&fake, PersistentConfig::default());
+        settle_for(1).await;
+        assert_eq!(
+            h.poll(&opts(2, 0, AckMode::Defer))
+                .await
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
+        // A slow ack keeps a settle batch in flight; the delayed nack is
+        // queued behind it.
+        *fake.ack_delay.lock().unwrap() = s(2);
+        let slow_ack = {
+            let h = h.clone();
+            tokio::spawn(async move { h.ack(&ids(&["b"]), AckDisposition::Ack).await })
+        };
+        settle_for(10).await;
+        let delayed = {
+            let h = h.clone();
+            tokio::spawn(async move { h.ack(&ids(&["a"]), nack_secs(600)).await })
+        };
+        settle_for(10).await;
+        let stop = {
+            let h = h.clone();
+            tokio::spawn(async move { h.shutdown(mode, within).await })
+        };
+        settle_for(100).await;
+        if mode == ShutdownMode::NackBuffered {
+            assert!(h.cmd.is_closed(), "{mode:?}: the later nack goes direct");
+        }
+        let later = h.ack(&ids(&["a"]), NACK_NOW).await;
+        let delayed = delayed.await.unwrap();
+        let _ = slow_ack.await.unwrap();
+        let _ = stop.await.unwrap();
+        let ev = fake.modack_events("a");
+        let user: Vec<(bool, u32)> = ev
+            .iter()
+            .filter(|(_, _, secs)| *secs != 60)
+            .map(|(_, d, secs)| (*d, *secs))
+            .collect();
+        assert_eq!(
+            user,
+            vec![(false, 600), (true, 600), (false, 0), (true, 0)],
+            "{mode:?} {within:?}: the delayed nack resolves before the nack-zero is sent: {ev:?}"
+        );
+        // Both were definitive: each caller's success is truthful.
+        assert!(delayed.is_ok(), "{mode:?} {within:?}: {delayed:?}");
+        assert!(later.is_ok(), "{mode:?} {within:?}: {later:?}");
+        assert_eq!(shared.core().leases.inflight_len(), 0, "{mode:?}");
+    }
+}
+
+/// Codex review round 6 P1-1: driver teardown leaves direct callers'
+/// coordinator entries alone — a direct nack in flight when the driver
+/// exits still blocks a later nack of the id until it resolves.
+#[tokio::test(start_paused = true)]
+async fn teardown_does_not_clear_a_direct_callers_ticket() {
+    let fake = Fake::with_idle(ms(50));
+    let (h, shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    // Keep the driver flushing (a slow ack in flight) while the channel is
+    // closed, then let it tear down at the deadline.
+    *fake.ack_delay.lock().unwrap() = s(5);
+    let slow_ack = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["b"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    let stop = {
+        let h = h.clone();
+        tokio::spawn(async move { h.shutdown(ShutdownMode::NackBuffered, s(1)).await })
+    };
+    settle_for(100).await;
+    assert!(h.cmd.is_closed());
+    fake.delay_modacks(&[3_000]);
+    let direct = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["x"]), nack_secs(600)).await })
+    };
+    settle_for(10).await;
+    let r = stop.await.unwrap();
+    assert!(r.timed_out);
+    assert!(shared.core().finished);
+    assert!(
+        shared.core().leases.op_in_flight("x"),
+        "the direct nack is still in flight after teardown"
+    );
+    let t = Instant::now();
+    h.ack(&ids(&["x"]), NACK_NOW).await.unwrap();
+    assert!(t.elapsed() >= ms(1_800), "{:?}", t.elapsed());
+    direct.await.unwrap().unwrap();
+    let _ = slow_ack.await.unwrap();
+    let ev = fake.modack_events("x");
+    let order: Vec<(bool, u32)> = ev.iter().map(|(_, d, secs)| (*d, *secs)).collect();
+    assert_eq!(
+        order,
+        vec![(false, 600), (true, 600), (false, 0), (true, 0)],
+        "{ev:?}"
+    );
+}
+
+/// Codex review round 6 P3-1: an extension's seconds are re-capped right
+/// before it is sent, so time spent between scheduling and sending never
+/// moves its deadline past `max_lease`.
+#[test]
+fn extension_seconds_are_recapped_at_send_time() {
+    use super::lease::LeaseTable;
+    let mut cfg = PersistentConfig::default();
+    cfg.max_lease = s(20);
+    cfg.lease_extension = s(60);
+    cfg.settle_timeout = s(1);
+    let (cfg, _) = cfg.validated();
+    let p = cfg.lease_params();
+    let mut t = LeaseTable::new(p);
+    let t0 = Instant::now();
+    t.insert("a", 1, t0);
+    t.insert("b", 1, t0 + s(5));
+    // max_lease 20 s - (1 s timeout + 1 s backstop) = 18 s after receipt.
+    let limit = t.ext_limit_of(&ids(&["a", "b"])).unwrap();
+    assert_eq!(limit, t0 + s(18));
+    assert_eq!(driver::send_secs(60, Some(limit), t0), 18);
+    // Scheduled at t0 with 18 s, sent 1.5 s later: 16 s, never 18.
+    assert_eq!(driver::send_secs(18, Some(limit), t0 + ms(1_500)), 16);
+    assert_eq!(driver::send_secs(18, Some(limit), t0 + s(18)), 0);
+    assert_eq!(driver::send_secs(18, None, t0 + s(30)), 18);
+}
+
+/// Codex review round 6 P3-2: clearing the last fence (a confirmed ack)
+/// wakes the janitor, which exits at once instead of sleeping until the
+/// former fence end.
+#[tokio::test(start_paused = true)]
+async fn clearing_the_last_fence_stops_the_janitor() {
+    let fake = Fake::with_idle(s(1));
+    let (h, shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    h.shutdown(ShutdownMode::NackBuffered, s(5)).await;
+    let now = Instant::now();
+    shared.core().leases.fence_ambiguous(&ids(&["f"]), now, 600);
+    ensure_janitor(&shared);
+    settle_for(1).await;
+    assert!(shared.janitor.load(Ordering::Acquire));
+    assert!(shared.core().leases.next_fence_end().is_some());
+    h.ack(&ids(&["f"]), AckDisposition::Ack).await.unwrap();
+    assert_eq!(shared.core().leases.fence_len(), 0);
+    assert_eq!(shared.core().leases.next_fence_end(), None, "hint follows");
+    // Real time does not matter: the janitor is woken, not timed out.
+    tokio::task::yield_now().await;
+    settle_for(1).await;
+    assert!(
+        !shared.janitor.load(Ordering::Acquire),
+        "the janitor exited with no fence left"
+    );
+}
+
+/// Codex review round 6 P3-3: direct settles made while a default
+/// (`NackBuffered`) shutdown is still flushing count in its report.
+#[tokio::test(start_paused = true)]
+async fn direct_settles_during_shutdown_count_in_the_report() {
+    let fake = Fake::with_idle(ms(50));
+    fake.script(0, Ok(msgs(&["a"])));
+    let (h, _shared) = start_shared(&fake, PersistentConfig::default());
+    settle_for(1).await;
+    h.poll(&opts(1, 0, AckMode::Defer)).await.unwrap();
+    *fake.ack_delay.lock().unwrap() = s(2);
+    let slow_ack = {
+        let h = h.clone();
+        tokio::spawn(async move { h.ack(&ids(&["a"]), AckDisposition::Ack).await })
+    };
+    settle_for(10).await;
+    let stop = {
+        let h = h.clone();
+        tokio::spawn(async move { h.shutdown(ShutdownMode::NackBuffered, s(10)).await })
+    };
+    settle_for(100).await;
+    assert!(h.cmd.is_closed());
+    h.ack(&ids(&["c"]), NACK_NOW).await.unwrap();
+    *fake.modack_fail_secs.lock().unwrap() = Some(30);
+    assert!(h.ack(&ids(&["d"]), nack_secs(30)).await.is_err());
+    slow_ack.await.unwrap().unwrap();
+    let r = stop.await.unwrap();
+    assert!(!r.timed_out, "{r:?}");
+    assert_eq!(
+        (r.acks_flushed, r.settle_errors),
+        (2, 1),
+        "the driver's ack and the direct nacks: {r:?}"
+    );
+}

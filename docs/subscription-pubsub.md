@@ -644,12 +644,23 @@ what arrives, extends leases and forwards acks.
   extensions, the handle's own releases (`max_lease` nacks, `manual` /
   `none` resets), every `ack(.., nack)` with or without a delay, and direct
   calls after shutdown — is recorded per id in one coordinator that lives
-  as long as the handle.  A `modifyAckDeadline` for an id — even one no
-  longer tracked — is only sent once no other one for that id is in flight
-  (nacks of one id keep their submission order, and concurrent direct nacks
-  after shutdown wait for each other), and no extension is started for an
-  id being settled.  So a positive request can never complete after, and
-  undo, a later nack.
+  as long as the handle.  Each `ack(.., nack)` takes a per-id *ticket* when
+  it is submitted — in the same step as it enters the settle channel, or,
+  once the channel is closed, before its direct call — so a direct call is
+  always ordered after every nack the driver already accepted.  A
+  `modifyAckDeadline` for an id — even one no longer tracked — is only sent
+  once every earlier ticket of that id has resolved, whether it is queued in
+  the driver, in flight or a direct call (nacks of one id keep their
+  submission order across the shutdown transition, and concurrent direct
+  nacks after shutdown wait for each other), and no extension is started
+  for an id with a nack pending or being settled.  When the driver stops,
+  a nack it still holds unsent is handed back to its caller with its ticket
+  and sent directly in its original place; one it had sent is abandoned
+  (fenced, reported as not confirmed).  Driver teardown never ends a direct
+  call's ticket.  So a positive request can never complete after, and
+  undo, a later nack.  Acks need no ticket: an acknowledged message cannot
+  be revived by a later `modifyAckDeadline`, and a nack after an ack has
+  nothing to undo.
 - **Unknown outcomes.**  A positive `modifyAckDeadline` (an extension, a
   reset, or a nack with a delay) that times out client-side, fails on the
   transport after the request stage began, or gets a retryable HTTP status
@@ -684,9 +695,9 @@ what arrives, extends leases and forwards acks.
   - in time: each ends ≤ `settle_timeout` + 1 s + 600 s + 5 s after its
     request was sent and is pruned then — by the driver while it runs, and
     after it exited by a small timer task that runs only while fences
-    remain (it re-arms when a fence ending earlier is added, holds no strong
-    reference to the source and exits with the last fence or when the
-    handle is dropped);
+    remain (it re-arms when a fence ending earlier is added, is woken when
+    an ack clears a fence, holds no strong reference to the source and
+    exits with the last fence or when the handle is dropped);
   - in space: at most 10,000 ids are fenced individually.  A fence beyond
     that is never dropped: it is folded into one *overflow fence* that
     applies to **every** id until it ends, so in that window every nack is
@@ -733,7 +744,9 @@ what arrives, extends leases and forwards acks.
   past `max_lease`, even if Pub/Sub applies it as late as its success is
   still accepted: once the deadline reaches `max_lease - settle_timeout -
   1 s`, no further extension is sent (with `max_lease ≤ settle_timeout +
-  1 s` not even the receipt modAck).  Since Pub/Sub sets the
+  1 s` not even the receipt modAck).  The seconds are re-capped right
+  before each request is sent, so time between scheduling and sending
+  never adds to that.  Since Pub/Sub sets the
   deadline somewhere between sending and answering, a confirmed lease is
   assumed to end at the earliest `sent + seconds` (delivery, refresh,
   lapse) and at the latest `answered + seconds` (how long a failing release
@@ -794,9 +807,12 @@ settles, then releases every buffered message with `modifyAckDeadline 0`.
 
 `within = 0` skips every step.  `within` is clamped to one year, so
 `Duration::MAX` is accepted (no overflow, no panic).  The `ShutdownReport`
-has `acks_flushed`, `nacked_buffered`, `nack_errors` (including buffered
+has `acks_flushed` and `settle_errors` (settles through the driver and
+direct settles — callers after the channel closed, or handed back at
+teardown — confirmed or failed before the report is published; later ones
+appear only in the stats), `nacked_buffered`, `nack_errors` (including buffered
 messages whose release may be overtaken by an extension with an unknown
-outcome), `settle_errors`, `unsettled_released`, `releases_unconfirmed`
+outcome), `unsettled_released`, `releases_unconfirmed`
 (`max_lease` nacks and `manual` / `none` resets given up during shutdown or
 still unconfirmed when the driver stopped — including a reset whose message
 was being acked or nacked through `ack()` at that point; they redeliver
