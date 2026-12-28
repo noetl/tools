@@ -31,6 +31,28 @@
 /// Placeholder written in place of a redacted secret.
 pub const REDACTED: &str = "REDACTED";
 
+/// A credential value held in memory.  `Debug` prints `***`; there is
+/// deliberately no `Display` and no `Serialize`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Secret(String);
+
+impl Secret {
+    pub(crate) fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The value itself, for building a request.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
 /// Render a `reqwest::Error` the way `Display` does, but with the embedded
 /// URL passed through [`redact_url`]. Scheme, host, port and path stay, so
 /// the message is still useful for debugging.

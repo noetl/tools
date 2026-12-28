@@ -21,11 +21,14 @@ pub use noetl_locator as locator;
 pub mod context;
 pub mod error;
 pub mod http_client;
+pub(crate) mod http_endpoint;
 pub mod provenance;
 pub mod redact;
 pub mod registry;
 pub mod result;
 pub mod retry;
+#[cfg(feature = "s3")]
+pub(crate) mod sigv4;
 pub mod spool;
 pub mod subprocess_env;
 pub mod template;

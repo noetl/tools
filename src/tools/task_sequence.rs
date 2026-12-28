@@ -45,12 +45,16 @@ use std::collections::HashMap;
 use crate::context::ExecutionContext;
 use crate::error::ToolError;
 use crate::provenance::ConfigProvenance;
-use crate::registry::{Tool, ToolConfig};
+use crate::registry::{masked_pipeline, Tool, ToolConfig, OBJECT_STORE_KIND};
 use crate::result::{ToolResult, ToolStatus};
 use crate::template::TemplateEngine;
 
-/// Task sequence configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+mod render;
+
+use render::{Carry, LateKind, Pass, SEQUENCE_KIND};
+
+/// Task sequence configuration.  `Debug` masks what [`ToolConfig`]'s does.
+#[derive(Clone, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub struct TaskSequenceConfig {
     /// Pipeline tasks.  Accepts the bare-array wire shape the
@@ -61,9 +65,21 @@ pub struct TaskSequenceConfig {
     pub tasks: Vec<HashMap<String, serde_json::Value>>,
 }
 
+impl std::fmt::Debug for TaskSequenceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tasks = masked_pipeline(&serde_json::json!(self.tasks));
+        f.debug_struct("TaskSequenceConfig")
+            .field("tasks", &tasks)
+            .finish()
+    }
+}
+
 /// Task sequence tool implementation.
 pub struct TaskSequenceTool {
     template_engine: TemplateEngine,
+    /// What an enclosing sequence that dispatches this one hands it besides
+    /// its config.  See [`render`].
+    carry: Option<Carry>,
 }
 
 impl TaskSequenceTool {
@@ -71,6 +87,7 @@ impl TaskSequenceTool {
     pub fn new() -> Self {
         Self {
             template_engine: TemplateEngine::new(),
+            carry: None,
         }
     }
 
@@ -220,81 +237,12 @@ fn take_retry(
         })
 }
 
-/// Opt-in handshake only (noetl/tools#141): render a pipeline entry's config
-/// `value` with `p` as that entry's provenance.  A nested sequence's config is
-/// rendered whole by the outer sequence before the inner one parses it, so
-/// here every key that the entry, or a descendant entry, claims as
-/// credential-injected is kept verbatim and never evaluated; the level that
-/// dispatches the descendant then handles it exactly like a direct entry.
-/// Descendants are matched with [`ConfigProvenance::for_task`]`(index,
-/// label)` at each level, in the pipeline container `parse_tasks` reads (bare
-/// array, else `tool_config`, else `tasks`) of an entry whose literal `kind`
-/// is `task_sequence` (`sequence`).  Everything else renders exactly as the
-/// whole-tree render does.  The caller redacts any error.
-fn render_keeping_claims(
-    engine: &TemplateEngine,
-    value: &serde_json::Value,
-    p: &ConfigProvenance,
-    sequence: bool,
-    ctx: &minijinja::Value,
-) -> Result<serde_json::Value, ToolError> {
-    match value {
-        serde_json::Value::Array(entries) if sequence => {
-            render_entries_keeping_claims(engine, entries, p, ctx)
-        }
-        serde_json::Value::Object(map) => {
-            let pipeline = if sequence { pipeline_key(map) } else { None };
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                let r = match v.as_array() {
-                    _ if p.is_credential_injected(k) => v.clone(),
-                    Some(entries) if Some(k.as_str()) == pipeline => {
-                        render_entries_keeping_claims(engine, entries, p, ctx)?
-                    }
-                    _ => engine.render_value_with(v, ctx)?,
-                };
-                out.insert(k.clone(), r);
-            }
-            Ok(serde_json::Value::Object(out))
-        }
-        other => engine.render_value_with(other, ctx),
-    }
-}
-
-fn render_entries_keeping_claims(
-    engine: &TemplateEngine,
-    entries: &[serde_json::Value],
-    p: &ConfigProvenance,
-    ctx: &minijinja::Value,
-) -> Result<serde_json::Value, ToolError> {
-    let mut out = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        let Some(map) = entry.as_object() else {
-            out.push(engine.render_value_with(entry, ctx)?);
-            continue;
-        };
-        let mut rendered = serde_json::Map::with_capacity(map.len());
-        for (label, spec) in map {
-            let sequence = spec.get("kind").and_then(|k| k.as_str()) == Some("task_sequence");
-            rendered.insert(
-                label.clone(),
-                render_keeping_claims(engine, spec, &p.for_task(index, label), sequence, ctx)?,
-            );
-        }
-        out.push(serde_json::Value::Object(rendered));
-    }
-    Ok(serde_json::Value::Array(out))
-}
-
-/// The key `parse_tasks` reads the pipeline from in an object config.
-fn pipeline_key(map: &serde_json::Map<String, serde_json::Value>) -> Option<&'static str> {
-    if map.contains_key("tool_config") {
-        Some("tool_config")
-    } else if map.contains_key("tasks") {
-        Some("tasks")
-    } else {
-        None
-    }
+/// The handshake's checks on the specs of a pipeline: the credential-claim
+/// preflight (per `for_task(index, label)`), and the strict raw key / origin
+/// check of every entry that is literally a Pub/Sub publish (recursively).
+fn check_pipeline(config: &serde_json::Value, p: &ConfigProvenance) -> Result<(), ToolError> {
+    crate::provenance::check_task_sequence_claims(config, p)?;
+    super::subscription::precheck_sequence_publish_keys(config, p)
 }
 
 impl Default for TaskSequenceTool {
@@ -334,7 +282,7 @@ impl Tool for TaskSequenceTool {
 
 impl TaskSequenceTool {
     /// The pipeline body.  `provenance` is `None` on the legacy
-    /// [`Tool::execute`] path, which dispatches sub-tasks exactly as before.
+    /// [`Tool::execute`] path.
     async fn run(
         &self,
         config: &ToolConfig,
@@ -346,12 +294,10 @@ impl TaskSequenceTool {
         // sub-spec (per `for_task(index, label)`) before anything is lifted
         // out of it (`retry`, `auth`) or dispatched.  Fixed generic errors.
         if let Some(p) = provenance {
-            crate::provenance::check_task_sequence_claims(&config.config, p)?;
-            // ... and the strict raw key / origin check of every entry that
-            // is literally a Pub/Sub publish (recursively), before any
-            // template in the pipeline is rendered.
-            super::subscription::precheck_sequence_publish_keys(&config.config, p)?;
+            check_pipeline(&config.config, p)?;
         }
+        let decided = Carry::new();
+        let carry = self.carry.as_ref();
         let start = std::time::Instant::now();
 
         let tasks = self.parse_tasks(config)?;
@@ -361,7 +307,7 @@ impl TaskSequenceTool {
         // standalone, at the cost of one registry build per execute.
         // Acceptable in practice (~µs); a OnceLock-backed singleton
         // is a follow-up if real-world usage shows hot pipelines.
-        let registry = crate::tools::create_default_registry();
+        let mut registry = crate::tools::create_default_registry();
 
         let mut labeled_results: HashMap<String, serde_json::Value> = HashMap::new();
         let mut last_stdout = String::new();
@@ -458,10 +404,63 @@ impl TaskSequenceTool {
             // Clone label + spec: a sub-task may be re-executed by a
             // `do: jump` / `do: retry`, so the task list is borrowed,
             // not consumed.
-            let (label, spec) = {
+            let (label, mut spec) = {
                 let (l, s) = task_entry.iter().next().unwrap();
                 (l.clone(), s.clone())
             };
+
+            // `spec` is rendered by every enclosing sequence.  A task that is
+            // `object_store`, now that `input:` and the `set:` of earlier
+            // tasks are known, uses its unrendered form instead.  So does a
+            // nested pipeline with such a task, if only now its `kind` names
+            // a sequence.  Every other task runs from `spec`, whose `kind`
+            // the enclosing sequences resolved.
+            let carried = carry.and_then(|c| c.get(&(idx, label.clone())));
+            let mut children = carry.map(|_| carried.map_or(&decided, |c| &c.children));
+            let raw = match carry {
+                Some(_) => carried.and_then(|c| c.raw.as_ref()),
+                None => Some(&spec).filter(|spec| render::may_be_object_store(spec)),
+            };
+            let late = raw.map_or(LateKind::Other, |raw| {
+                render::late_kind(&self.template_engine, raw, &running_ctx)
+            });
+            let object_store = late == LateKind::ObjectStore;
+            // Nothing about it may be echoed: it might have been one.
+            let unknown_kind = late == LateKind::Unknown;
+            let late_name = match late {
+                LateKind::ObjectStore => Some(OBJECT_STORE_KIND),
+                LateKind::Sequence
+                    if carry.is_some()
+                        && render::literal_kind(&spec) != Some(SEQUENCE_KIND)
+                        && raw.is_some_and(|raw| {
+                            render::leads_to_object_store(&self.template_engine, raw, &running_ctx)
+                        }) =>
+                {
+                    Some(SEQUENCE_KIND)
+                }
+                _ => None,
+            };
+            if let (Some(name), Some(raw)) = (late_name, raw) {
+                let mut named = raw.clone();
+                named["kind"] = name.into();
+                if let Some(p) = provenance {
+                    check_pipeline(&render::alone(idx, &label, &named), p)?;
+                }
+                spec = named;
+                children = None;
+            } else {
+                // The render raised every failure of a task that is not an
+                // `object_store` one, before this pipeline started.  Should
+                // one get here all the same, the task must not run.
+                let failure = carried.and_then(|c| c.error.as_ref()).or_else(|| {
+                    // Not a pipeline: its "entries" are plain data.
+                    (render::literal_kind(&spec) != Some(SEQUENCE_KIND))
+                        .then(|| render::first_failure(children?))?
+                });
+                if let Some(failure) = failure {
+                    return Err(failure.without_detail().into());
+                }
+            }
 
             let spec_obj = spec.as_object().ok_or_else(|| {
                 ToolError::Configuration(format!(
@@ -500,13 +499,15 @@ impl TaskSequenceTool {
             // value can turn into a Pub/Sub publish only once rendered), so
             // every failure becomes the fixed `PUBLISH_TEMPLATE_ERROR`.  The
             // legacy path keeps today's errors.
-            let redact = |r: Result<serde_json::Value, ToolError>| {
-                if provenance.is_some() {
-                    r.map_err(super::subscription::redacted_template_error)
-                } else {
-                    r
-                }
+            // An `object_store` entry never echoes its templates either, nor
+            // does one whose `kind` does not resolve.
+            let redact_error = |e: ToolError| match provenance {
+                _ if object_store => render::object_store_template_error(e),
+                Some(_) => super::subscription::redacted_template_error(e),
+                None if unknown_kind => render::unknown_kind_error(),
+                None => e,
             };
+            let redact = |r: Result<serde_json::Value, ToolError>| r.map_err(redact_error);
 
             let input_val = spec_obj.get("input").or_else(|| spec_obj.get("args"));
             if let Some(input_obj) = input_val.and_then(|v| v.as_object()) {
@@ -544,34 +545,53 @@ impl TaskSequenceTool {
             // descendant entry's provenance claims as credential-injected
             // left verbatim, so the inner sequence (and finally the
             // sub-tool) handles it exactly as it would a direct entry.
-            let mut rendered = match provenance {
-                None => self
-                    .template_engine
-                    .render_value_with(&raw_task_config.config, &task_ctx_value)?,
-                Some(p) => {
-                    let child = p.for_task(idx, &label);
+            let child = provenance.map(|p| p.for_task(idx, &label));
+            let mut rendered = match &child {
+                // `object_store` renders its own config, exactly once; only
+                // `retry`, which is lifted out below, is rendered here.
+                _ if object_store => {
+                    let mut raw = raw_task_config.config;
+                    if let Some(retry) = raw.get_mut("retry") {
+                        *retry = redact(
+                            self.template_engine
+                                .render_value_with(retry, &task_ctx_value),
+                        )?;
+                    }
+                    raw
+                }
+                child if raw_task_config.kind == SEQUENCE_KIND => {
+                    let unclaimed = ConfigProvenance::v1();
+                    let (rendered, carry) =
+                        Pass::new(&self.template_engine, &task_ctx, provenance.is_some())
+                            .sequence(
+                                &raw_task_config.config,
+                                children,
+                                child.as_ref().unwrap_or(&unclaimed),
+                            )?;
+                    registry.register(TaskSequenceTool {
+                        carry: Some(carry),
+                        ..Self::new()
+                    });
+                    rendered
+                }
+                None => redact(
+                    self.template_engine
+                        .render_value_with(&raw_task_config.config, &task_ctx_value),
+                )?,
+                Some(child) => {
                     let prepared = match raw_task_config.kind.as_str() {
                         "subscription" => super::subscription::prepare_publish_config(
                             &self.template_engine,
                             &raw_task_config.config,
                             false,
                             &["retry"],
-                            &child,
+                            child,
                             &task_ctx_value,
                         )?,
                         _ => None,
                     };
                     match prepared {
                         Some(rendered) => rendered,
-                        None if raw_task_config.kind == "task_sequence" => {
-                            redact(render_keeping_claims(
-                                &self.template_engine,
-                                &raw_task_config.config,
-                                &child,
-                                true,
-                                &task_ctx_value,
-                            ))?
-                        }
                         None => redact(
                             self.template_engine
                                 .render_value_with(&raw_task_config.config, &task_ctx_value),
@@ -579,7 +599,11 @@ impl TaskSequenceTool {
                     }
                 }
             };
-            let auth = raw_task_config.auth.or_else(|| take_auth(&mut rendered));
+            // `object_store` reads `auth` from its config.
+            let auth = match object_store {
+                true => None,
+                false => raw_task_config.auth.or_else(|| take_auth(&mut rendered)),
+            };
             let retry = take_retry(&label, &mut rendered)?;
             let task_config = ToolConfig {
                 kind: raw_task_config.kind,
@@ -605,6 +629,16 @@ impl TaskSequenceTool {
             // `ControlAction::Fail` arm.
             let mut transport_error: Option<crate::error::ToolError> = None;
             let dispatched = match provenance {
+                // The enclosing sequences resolved this `kind` with variables
+                // that no longer hold here; it was never an `object_store`
+                // task, so it does not run as one.
+                _ if task_config.kind == OBJECT_STORE_KIND && !object_store => {
+                    Err(ToolError::NotFound(task_config.kind.clone()))
+                }
+                // The registry would echo the template.
+                _ if unknown_kind && TemplateEngine::is_template(&task_config.kind) => {
+                    Err(redact_error(render::unknown_kind_error()))
+                }
                 None => registry.execute_from_config(&task_config, &task_ctx).await,
                 Some(p) => {
                     registry
@@ -1213,6 +1247,18 @@ fn set_nested_var(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sequence_config_debug_masks_object_store_tasks() {
+        let config: TaskSequenceConfig = serde_json::from_value(serde_json::json!({"tasks": [
+            {"a": {"kind": "object_store", "bucket": "b1", "content": "S3NTINEL"}},
+            {"b": "{{ {'kind': 'object_store', 'auth': 'S3NTINEL'} }}"},
+        ]}))
+        .unwrap();
+        let text = format!("{config:?} {config:#?}");
+        assert!(!text.contains("S3NTINEL"), "{text}");
+        assert!(text.contains("b1"), "{text}");
+    }
 
     #[test]
     fn pipeline_task_keeps_its_auth_block() {

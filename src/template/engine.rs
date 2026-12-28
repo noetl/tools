@@ -199,13 +199,72 @@ impl TemplateEngine {
                 Ok(serde_json::Value::Object(result))
             }
             serde_json::Value::Array(arr) => {
-                let result: Result<Vec<_>, _> = arr
-                    .iter()
-                    .map(|v| self.render_value_with(v, ctx))
-                    .collect();
+                let result: Result<Vec<_>, _> =
+                    arr.iter().map(|v| self.render_value_with(v, ctx)).collect();
                 Ok(serde_json::Value::Array(result?))
             }
             _ => Ok(value.clone()),
+        }
+    }
+
+    /// The top-level variables `template` can look up.  Empty if it does not
+    /// compile (it then never renders).
+    pub(crate) fn variable_names(&self, template: &str) -> std::collections::HashSet<String> {
+        self.env
+            .template_from_str(template)
+            .map(|t| t.undeclared_variables(false))
+            .unwrap_or_default()
+    }
+
+    /// Render `template` without ever re-reading its text as JSON.
+    ///
+    /// A string that is exactly one `{{ expr }}` (nothing around it, not even
+    /// whitespace) keeps the type of the expression.  Anything else,
+    /// including `{{ expr | tojson }}`, is text: `007`, `true` and
+    /// `{"x": 1}` stay strings, and surrounding spaces and a trailing newline
+    /// (which MiniJinja drops by default) are kept.
+    pub fn render_text_with(
+        &self,
+        template: &str,
+        ctx: &Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        if !Self::is_template(template) {
+            return Ok(serde_json::json!(template));
+        }
+        if let Some(expr) = lone_expression(template) {
+            if !expr_applies_tojson(expr) {
+                return self.render_typed_expression(expr, ctx);
+            }
+        }
+        if !template.ends_with('\n') {
+            return Ok(serde_json::json!(self.render_with(template, ctx)?));
+        }
+        let mut env = self.env.clone();
+        env.set_keep_trailing_newline(true);
+        let rendered = env.template_from_str(template)?.render(ctx.clone())?;
+        Ok(serde_json::json!(rendered))
+    }
+
+    /// [`render_text_with`](Self::render_text_with) for every string of a
+    /// value tree.  Map keys are not templates.
+    pub fn render_text_tree_with(
+        &self,
+        value: &serde_json::Value,
+        ctx: &Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        match value {
+            serde_json::Value::String(s) => self.render_text_with(s, ctx),
+            serde_json::Value::Object(map) => map
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), self.render_text_tree_with(v, ctx)?)))
+                .collect::<Result<serde_json::Map<_, _>, ToolError>>()
+                .map(serde_json::Value::Object),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|v| self.render_text_tree_with(v, ctx))
+                .collect::<Result<Vec<_>, ToolError>>()
+                .map(serde_json::Value::Array),
+            other => Ok(other.clone()),
         }
     }
 
@@ -286,6 +345,41 @@ fn single_interpolation(template: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// Inner expression when `template` is one `{{ expr }}` and nothing else.
+///
+/// Stricter than [`single_interpolation`]: surrounding whitespace is text,
+/// whitespace-control markers are stripped, and the closing braces must be
+/// the first unnested, unquoted `}}`.  A stray `}}` inside the source would
+/// make MiniJinja's `compile_expression` panic, so such text is left to the
+/// template lexer.
+fn lone_expression(template: &str) -> Option<&str> {
+    let inner = template.strip_prefix("{{")?.strip_suffix("}}")?;
+    let inner = inner.strip_prefix(['-', '+']).unwrap_or(inner);
+    let inner = inner.strip_suffix(['-', '+']).unwrap_or(inner);
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            (None, _) => {}
+        }
+    }
+    (quote.is_none() && depth == 0).then(|| inner.trim())
 }
 
 /// Whether `expr` applies the `tojson` filter (whitespace around `|`
@@ -542,6 +636,56 @@ mod tests {
 
         let result = engine.render("Hello, {{ name }}!", &ctx).unwrap();
         assert_eq!(result, "Hello, World!");
+    }
+
+    #[test]
+    fn render_text_keeps_text_and_lone_expression_types() {
+        let engine = TemplateEngine::new();
+        let vars: HashMap<String, serde_json::Value> = [
+            ("num", serde_json::json!("007")),
+            ("n", serde_json::json!(7)),
+            ("yes", serde_json::json!("true")),
+            ("obj", serde_json::json!({"a": [1, null]})),
+            ("json", serde_json::json!("{\"x\":1}")),
+            ("brace", serde_json::json!("a{{ n }}b")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let ctx = TemplateEngine::build_context(&vars);
+        for (template, want) in [
+            ("plain\n", serde_json::json!("plain\n")),
+            ("{{ num }}", serde_json::json!("007")),
+            ("{{ n }}", serde_json::json!(7)),
+            ("{{- n -}}", serde_json::json!(7)),
+            ("{{ obj }}", serde_json::json!({"a": [1, null]})),
+            ("{{ {'a': {'b': n}} }}", serde_json::json!({"a": {"b": 7}})),
+            ("{{ nope.deeper }}", serde_json::json!("")),
+            ("{{ brace }}", serde_json::json!("a{{ n }}b")),
+            ("{{ obj | tojson }}", serde_json::json!("{\"a\":[1,null]}")),
+            ("00{{ n }}", serde_json::json!("007")),
+            ("{{ yes }}{{ nope }}", serde_json::json!("true")),
+            ("{{ json }}{{ nope }}", serde_json::json!("{\"x\":1}")),
+            (" {{ n }} ", serde_json::json!(" 7 ")),
+            ("{{ n }}\n", serde_json::json!("7\n")),
+            ("{{ n }} }}", serde_json::json!("7 }}")),
+            ("{% raw %}{{ n }}{% endraw %}", serde_json::json!("{{ n }}")),
+            // The noetl CLI's escape of an already rendered `{{ n }}`.
+            ("{{ '{' }}{ n {{ '}' }}}", serde_json::json!("{{ n }}")),
+        ] {
+            assert_eq!(
+                engine.render_text_with(template, &ctx).unwrap(),
+                want,
+                "{template:?}"
+            );
+        }
+        assert!(engine.render_text_with("{{ n | nofilter }}", &ctx).is_err());
+        assert_eq!(
+            engine
+                .render_text_tree_with(&serde_json::json!({"{{ n }}": ["{{ n }}", 1]}), &ctx)
+                .unwrap(),
+            serde_json::json!({"{{ n }}": [7, 1]})
+        );
     }
 
     #[test]

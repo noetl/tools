@@ -22,6 +22,8 @@
 use async_trait::async_trait;
 
 use crate::error::ToolError;
+#[cfg(feature = "s3")]
+use crate::http_endpoint::{canonical_query, percent_encode};
 
 use super::item::SpoolItem;
 
@@ -107,9 +109,9 @@ impl SpoolBackend for LocalDiskBackend {
 
     async fn put(&self, item: &SpoolItem) -> Result<(), ToolError> {
         let path = self.path_for(&item.object_key());
-        tokio::fs::write(&path, item.to_bytes()).await.map_err(|e| {
-            ToolError::Io(format!("spool write '{}' failed: {e}", path.display()))
-        })
+        tokio::fs::write(&path, item.to_bytes())
+            .await
+            .map_err(|e| ToolError::Io(format!("spool write '{}' failed: {e}", path.display())))
     }
 
     async fn list(&self) -> Result<Vec<SpoolMeta>, ToolError> {
@@ -128,12 +130,11 @@ impl SpoolBackend for LocalDiskBackend {
             let Some(key) = name.strip_suffix(".json") else {
                 continue;
             };
-            let size = entry
-                .metadata()
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            metas.push(SpoolMeta { key: key.to_string(), size });
+            let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
+            metas.push(SpoolMeta {
+                key: key.to_string(),
+                size,
+            });
         }
         metas.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(metas)
@@ -141,9 +142,9 @@ impl SpoolBackend for LocalDiskBackend {
 
     async fn get(&self, key: &str) -> Result<SpoolItem, ToolError> {
         let path = self.path_for(key);
-        let bytes = tokio::fs::read(&path).await.map_err(|e| {
-            ToolError::Io(format!("spool read '{}' failed: {e}", path.display()))
-        })?;
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| ToolError::Io(format!("spool read '{}' failed: {e}", path.display())))?;
         SpoolItem::from_bytes(&bytes)
     }
 
@@ -627,46 +628,12 @@ impl S3Backend {
         format!("{}{}", self.prefix, key)
     }
 
-    /// Host authority of the endpoint (what the signed `host` header + the
-    /// `Host` reqwest sends must agree on).
-    fn host(&self) -> String {
-        self.endpoint
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .to_string()
-    }
-
     /// Percent-encode a URI path, preserving `/` (S3 canonical URIs are
     /// single-encoded with slashes kept). Our keys are object-store-safe
     /// (`sanitize_key` restricts to alnum/`-`/`_`/`.`), so in practice this is
-    /// an identity transform — which also sidesteps the reqwest URL
-    /// re-encoding pitfall.
+    /// an identity transform.
     fn uri_encode_path(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        for b in s.bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                    out.push(b as char)
-                }
-                _ => out.push_str(&format!("%{b:02X}")),
-            }
-        }
-        out
-    }
-
-    /// Percent-encode a query component (no `/` exemption — SigV4 requires
-    /// every reserved char encoded).
-    fn uri_encode_query(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        for b in s.bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                    out.push(b as char)
-                }
-                _ => out.push_str(&format!("%{b:02X}")),
-            }
-        }
-        out
+        percent_encode(s, true)
     }
 
     /// Sign one request with AWS SigV4 and send it. `object_path` is the
@@ -682,94 +649,47 @@ impl S3Backend {
         body: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<reqwest::Response, ToolError> {
-        let (amzdate, datestamp) = amz_dates();
-        let host = self.host();
-        let payload_hash = super::item::sha256_hex(&body);
-
-        // Canonical URI (path-style): /{bucket}[/{object_path}].
-        let canonical_path = if object_path.is_empty() {
+        // Path-style: {endpoint}/{bucket}[/{object_path}].
+        let path = if object_path.is_empty() {
             format!("/{}", self.bucket)
         } else {
             format!("/{}/{}", self.bucket, object_path)
         };
-        let canonical_uri = Self::uri_encode_path(&canonical_path);
-
-        // Canonical query string: encode each pair, then sort by encoded key.
-        let mut q: Vec<(String, String)> = query
-            .iter()
-            .map(|(k, v)| (Self::uri_encode_query(k), Self::uri_encode_query(v)))
-            .collect();
-        q.sort();
-        let canonical_query = q
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        // Canonical headers — sign host + the x-amz-* set (sorted, lowercased).
-        let mut signed: Vec<(String, String)> = vec![
-            ("host".to_string(), host.clone()),
-            ("x-amz-content-sha256".to_string(), payload_hash.clone()),
-            ("x-amz-date".to_string(), amzdate.clone()),
-        ];
-        if let Some(tok) = &self.session_token {
-            signed.push(("x-amz-security-token".to_string(), tok.clone()));
+        let invalid =
+            || ToolError::Configuration("spool s3: 'endpoint' is not a valid http(s) URL".into());
+        let mut url = reqwest::Url::parse(&format!(
+            "{}{}",
+            self.endpoint,
+            Self::uri_encode_path(&path)
+        ))
+        .map_err(|_| invalid())?;
+        if url.host_str().is_none_or(str::is_empty) {
+            return Err(invalid());
         }
-        signed.sort();
-        let canonical_headers = signed
-            .iter()
-            .map(|(k, v)| format!("{k}:{v}\n"))
-            .collect::<String>();
-        let signed_headers = signed
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .collect::<Vec<_>>()
-            .join(";");
-
-        let canonical_request = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            method.as_str(),
-            canonical_uri,
-            canonical_query,
-            canonical_headers,
-            signed_headers,
-            payload_hash,
-        );
-
-        let scope = format!("{datestamp}/{}/s3/aws4_request", self.region);
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            amzdate,
-            scope,
-            super::item::sha256_hex(canonical_request.as_bytes()),
-        );
-
-        let key = sigv4_signing_key(&self.secret_key, &datestamp, &self.region, "s3");
-        let signature = hex_lower(&hmac_sha256(&key, string_to_sign.as_bytes()));
-
-        let authorization = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-            self.access_key, scope, signed_headers, signature,
-        );
-
-        // Build the request URL with the already-encoded canonical query (the
-        // `url` crate leaves valid %XX / unreserved / `=` / `&` verbatim, so
-        // the signed query and the wire query stay byte-identical).
-        let mut url = format!("{}{}", self.endpoint, canonical_uri);
-        if !canonical_query.is_empty() {
-            url.push('?');
-            url.push_str(&canonical_query);
+        if !query.is_empty() {
+            let pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            url.set_query(Some(&canonical_query(&pairs)));
         }
 
-        let mut req = self
-            .client
-            .request(method, &url)
-            .header("x-amz-content-sha256", &payload_hash)
-            .header("x-amz-date", &amzdate)
-            .header("Authorization", authorization);
-        if let Some(tok) = &self.session_token {
-            req = req.header("x-amz-security-token", tok);
-        }
+        // The signer reads host, path and query from the URL being sent, so
+        // an endpoint with a default port or a base path signs correctly.
+        let signature = crate::sigv4::sign(
+            &crate::sigv4::SigningRequest {
+                method: method.as_str(),
+                url: &url,
+                headers: &[],
+                payload_sha256: &super::item::sha256_hex(&body),
+            },
+            &crate::sigv4::Credentials {
+                access_key_id: &self.access_key,
+                secret_access_key: &self.secret_key,
+                session_token: self.session_token.as_deref(),
+            },
+            &self.region,
+            chrono::Utc::now(),
+        )?;
+
+        let mut req = self.client.request(method, url).headers(signature);
         if let Some(ct) = content_type {
             req = req.header("Content-Type", ct);
         }
@@ -837,7 +757,10 @@ impl SpoolBackend for S3Backend {
             }
             let xml = resp.text().await.map_err(|e| {
                 let e = crate::redact::reqwest_error(&e);
-                ToolError::ExecutionFailed(format!("spool s3 list '{}' read failed: {e}", self.bucket))
+                ToolError::ExecutionFailed(format!(
+                    "spool s3 list '{}' read failed: {e}",
+                    self.bucket
+                ))
             })?;
             let (objects, next) = parse_list_v2(&xml);
             for (key, size) in objects {
@@ -937,46 +860,6 @@ fn xml_tag(haystack: &str, tag: &str) -> Option<String> {
     Some(haystack[start..end].to_string())
 }
 
-/// HMAC-SHA256 of `data` under `key`.
-#[cfg(feature = "s3")]
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts a key of any length");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
-}
-
-/// Derive the AWS SigV4 signing key (the four-step HMAC chain).
-#[cfg(feature = "s3")]
-fn sigv4_signing_key(secret: &str, datestamp: &str, region: &str, service: &str) -> Vec<u8> {
-    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), datestamp.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    hmac_sha256(&k_service, b"aws4_request")
-}
-
-/// Lower-case hex of `bytes`.
-#[cfg(feature = "s3")]
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
-
-/// Current UTC as the SigV4 `(x-amz-date, datestamp)` pair.
-#[cfg(feature = "s3")]
-fn amz_dates() -> (String, String) {
-    let now = chrono::Utc::now();
-    (
-        now.format("%Y%m%dT%H%M%SZ").to_string(),
-        now.format("%Y%m%d").to_string(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,7 +874,17 @@ mod tests {
             metadata: serde_json::Value::Null,
             ack_id: None,
         };
-        SpoolItem::new("subscriptions/t", "nats", msg, None, seq, None, "default", "circuit_open", seq)
+        SpoolItem::new(
+            "subscriptions/t",
+            "nats",
+            msg,
+            None,
+            seq,
+            None,
+            "default",
+            "circuit_open",
+            seq,
+        )
     }
 
     #[tokio::test]
@@ -1002,9 +895,18 @@ mod tests {
 
         assert!(backend.is_empty().await.unwrap());
 
-        backend.put(&item(2, "b", serde_json::json!({"v": 2}))).await.unwrap();
-        backend.put(&item(1, "a", serde_json::json!({"v": 1}))).await.unwrap();
-        backend.put(&item(3, "c", serde_json::json!({"v": 3}))).await.unwrap();
+        backend
+            .put(&item(2, "b", serde_json::json!({"v": 2})))
+            .await
+            .unwrap();
+        backend
+            .put(&item(1, "a", serde_json::json!({"v": 1})))
+            .await
+            .unwrap();
+        backend
+            .put(&item(3, "c", serde_json::json!({"v": 3})))
+            .await
+            .unwrap();
 
         let metas = backend.list().await.unwrap();
         assert_eq!(metas.len(), 3);
@@ -1038,8 +940,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let backend = LocalDiskBackend::open(&tmp).await.unwrap();
         // same recv_seq + id → same object key → overwrite, not duplicate
-        backend.put(&item(7, "same", serde_json::json!(1))).await.unwrap();
-        backend.put(&item(7, "same", serde_json::json!(2))).await.unwrap();
+        backend
+            .put(&item(7, "same", serde_json::json!(1)))
+            .await
+            .unwrap();
+        backend
+            .put(&item(7, "same", serde_json::json!(2)))
+            .await
+            .unwrap();
         assert_eq!(backend.len().await.unwrap(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1049,8 +957,14 @@ mod tests {
     #[cfg(feature = "gcs")]
     #[test]
     fn gcs_prefix_is_normalized_to_trailing_slash() {
-        assert_eq!(GcsBackend::norm_prefix("subscriptions/orders"), "subscriptions/orders/");
-        assert_eq!(GcsBackend::norm_prefix("subscriptions/orders/"), "subscriptions/orders/");
+        assert_eq!(
+            GcsBackend::norm_prefix("subscriptions/orders"),
+            "subscriptions/orders/"
+        );
+        assert_eq!(
+            GcsBackend::norm_prefix("subscriptions/orders/"),
+            "subscriptions/orders/"
+        );
         assert_eq!(GcsBackend::norm_prefix(""), "");
     }
 
@@ -1058,7 +972,10 @@ mod tests {
     #[test]
     fn gcs_name_for_joins_prefix_and_key() {
         let b = GcsBackend::with_endpoint("bkt", "sub/spool", "http://x", false);
-        assert_eq!(b.name_for("00000000000000000001-abc"), "sub/spool/00000000000000000001-abc");
+        assert_eq!(
+            b.name_for("00000000000000000001-abc"),
+            "sub/spool/00000000000000000001-abc"
+        );
     }
 
     #[cfg(feature = "gcs")]
@@ -1085,11 +1002,23 @@ mod tests {
         let prefix = format!("noetl-spool-test/{}", std::process::id());
         let backend = GcsBackend::open(&bucket, &prefix).await.unwrap();
 
-        assert!(backend.is_empty().await.unwrap(), "test prefix must start empty");
+        assert!(
+            backend.is_empty().await.unwrap(),
+            "test prefix must start empty"
+        );
 
-        backend.put(&item(2, "b", serde_json::json!({"v": 2}))).await.unwrap();
-        backend.put(&item(1, "a", serde_json::json!({"v": 1}))).await.unwrap();
-        backend.put(&item(3, "c", serde_json::json!({"v": 3}))).await.unwrap();
+        backend
+            .put(&item(2, "b", serde_json::json!({"v": 2})))
+            .await
+            .unwrap();
+        backend
+            .put(&item(1, "a", serde_json::json!({"v": 1})))
+            .await
+            .unwrap();
+        backend
+            .put(&item(3, "c", serde_json::json!({"v": 3})))
+            .await
+            .unwrap();
 
         let metas = backend.list().await.unwrap();
         assert_eq!(metas.len(), 3, "all three items listed");
@@ -1118,33 +1047,21 @@ mod tests {
 
     #[cfg(feature = "s3")]
     #[test]
-    fn s3_sigv4_signing_key_matches_aws_reference_vector() {
-        // The documented AWS SigV4 signing-key derivation example
-        // (secret/date/region/service → signing key). Locks the HMAC chain.
-        let key = sigv4_signing_key(
-            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-            "20120215",
-            "us-east-1",
-            "iam",
-        );
-        assert_eq!(
-            hex_lower(&key),
-            "f4780e2d9f65fa895f9c67b32ce1baf0b0d8a43505a000a1a9e090d414db404d"
-        );
-    }
-
-    #[cfg(feature = "s3")]
-    #[test]
     fn s3_prefix_normalized_and_name_joined() {
         let b = S3Backend::new(
-            "bkt", "sub/spool", "http://minio:9000", "us-east-1", "ak", "sk", None,
+            "bkt",
+            "sub/spool",
+            "http://minio:9000",
+            "us-east-1",
+            "ak",
+            "sk",
+            None,
         );
         assert_eq!(b.prefix, "sub/spool/");
         assert_eq!(
             b.name_for("00000000000000000001-abc"),
             "sub/spool/00000000000000000001-abc"
         );
-        assert_eq!(b.host(), "minio:9000");
         assert_eq!(S3Backend::norm_prefix(""), "");
     }
 
@@ -1153,9 +1070,62 @@ mod tests {
     fn s3_uri_encoders() {
         // path keeps '/', query encodes it; both encode reserved chars.
         assert_eq!(S3Backend::uri_encode_path("a/b-c.d_e~f"), "a/b-c.d_e~f");
-        assert_eq!(S3Backend::uri_encode_query("a/b=c"), "a%2Fb%3Dc");
+        assert_eq!(percent_encode("a/b=c", false), "a%2Fb%3Dc");
         // a base64 continuation token round-trips through query encoding
-        assert_eq!(S3Backend::uri_encode_query("aGVsbG8+/w=="), "aGVsbG8%2B%2Fw%3D%3D");
+        assert_eq!(
+            percent_encode("aGVsbG8+/w==", false),
+            "aGVsbG8%2B%2Fw%3D%3D"
+        );
+    }
+
+    /// An endpoint with a base path used to put that path into the signed
+    /// `host`, so no such request could verify.
+    #[cfg(feature = "s3")]
+    #[tokio::test]
+    async fn s3_signs_the_real_host_behind_a_base_path() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/gw/bkt"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<ListBucketResult></ListBucketResult>"),
+            )
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/gw", server.uri());
+        let b = S3Backend::new("bkt", "p", &endpoint, "us-east-1", "ak", "sk", None);
+        assert!(b.list().await.unwrap().is_empty());
+
+        let sent = &server.received_requests().await.unwrap()[0];
+        let host = sent.headers["host"].to_str().unwrap();
+        assert_eq!(format!("http://{host}"), server.uri());
+        // Re-sign what arrived, at the time it claims.
+        let at = chrono::NaiveDateTime::parse_from_str(
+            sent.headers["x-amz-date"].to_str().unwrap(),
+            "%Y%m%dT%H%M%SZ",
+        )
+        .unwrap()
+        .and_utc();
+        let expected = crate::sigv4::sign(
+            &crate::sigv4::SigningRequest {
+                method: "GET",
+                url: &reqwest::Url::parse(&format!("http://{host}/gw/bkt?list-type=2&prefix=p%2F"))
+                    .unwrap(),
+                headers: &[],
+                payload_sha256: crate::sigv4::EMPTY_SHA256,
+            },
+            &crate::sigv4::Credentials {
+                access_key_id: "ak",
+                secret_access_key: "sk",
+                session_token: None,
+            },
+            "us-east-1",
+            at,
+        )
+        .unwrap();
+        assert_eq!(sent.headers["authorization"], expected["authorization"]);
     }
 
     #[cfg(feature = "s3")]
@@ -1172,12 +1142,16 @@ mod tests {
 </ListBucketResult>"#;
         let (objs, next) = parse_list_v2(xml);
         assert_eq!(objs.len(), 2);
-        assert_eq!(objs[0], ("sub/spool/00000000000000000001-a".to_string(), 120));
+        assert_eq!(
+            objs[0],
+            ("sub/spool/00000000000000000001-a".to_string(), 120)
+        );
         assert_eq!(objs[1].1, 240);
         assert_eq!(next.as_deref(), Some("1ueGcxLPRx1Tr/XYExampleToken"));
 
         // last page (no token)
-        let (objs2, next2) = parse_list_v2("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>");
+        let (objs2, next2) =
+            parse_list_v2("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>");
         assert!(objs2.is_empty());
         assert!(next2.is_none());
     }
@@ -1195,18 +1169,31 @@ mod tests {
             eprintln!("skipping: NOETL_S3_TEST_BUCKET unset");
             return;
         };
-        let endpoint = std::env::var("NOETL_S3_ENDPOINT").unwrap_or_else(|_| "https://s3.us-east-1.amazonaws.com".to_string());
+        let endpoint = std::env::var("NOETL_S3_ENDPOINT")
+            .unwrap_or_else(|_| "https://s3.us-east-1.amazonaws.com".to_string());
         let region = std::env::var("NOETL_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
         let access = std::env::var("NOETL_S3_ACCESS_KEY").expect("NOETL_S3_ACCESS_KEY");
         let secret = std::env::var("NOETL_S3_SECRET_KEY").expect("NOETL_S3_SECRET_KEY");
         let prefix = format!("noetl-spool-test/{}", std::process::id());
         let backend = S3Backend::new(&bucket, &prefix, &endpoint, &region, &access, &secret, None);
 
-        assert!(backend.is_empty().await.unwrap(), "test prefix must start empty");
+        assert!(
+            backend.is_empty().await.unwrap(),
+            "test prefix must start empty"
+        );
 
-        backend.put(&item(2, "b", serde_json::json!({"v": 2}))).await.unwrap();
-        backend.put(&item(1, "a", serde_json::json!({"v": 1}))).await.unwrap();
-        backend.put(&item(3, "c", serde_json::json!({"v": 3}))).await.unwrap();
+        backend
+            .put(&item(2, "b", serde_json::json!({"v": 2})))
+            .await
+            .unwrap();
+        backend
+            .put(&item(1, "a", serde_json::json!({"v": 1})))
+            .await
+            .unwrap();
+        backend
+            .put(&item(3, "c", serde_json::json!({"v": 3})))
+            .await
+            .unwrap();
 
         let metas = backend.list().await.unwrap();
         assert_eq!(metas.len(), 3, "all three items listed");

@@ -176,6 +176,12 @@ impl ToolResult {
         }
     }
 
+    /// Create an error result that also carries structured data, for example
+    /// the `status_code` a tool-level `retry:` block matches on.
+    pub fn error_with_data(message: impl Into<String>, data: serde_json::Value) -> Self {
+        Self::error(message).with_data(data)
+    }
+
     /// Create a timeout result.
     pub fn timeout(duration_seconds: u64) -> Self {
         Self {
@@ -371,6 +377,15 @@ mod tests {
         assert!(!result.is_success());
         assert!(result.data.is_none());
         assert_eq!(result.error, Some("something went wrong".to_string()));
+    }
+
+    #[test]
+    fn error_with_data_carries_both() {
+        let result =
+            ToolResult::error_with_data("HTTP 503", serde_json::json!({"status_code": 503}));
+        assert!(result.status.is_error());
+        assert_eq!(result.error.as_deref(), Some("HTTP 503"));
+        assert_eq!(result.data.unwrap()["status_code"], 503);
     }
 
     #[test]
