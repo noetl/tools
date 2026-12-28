@@ -16,6 +16,8 @@
 //! - `subscription` - Bounded-drain message subscription poll (NATS /
 //!   Pub/Sub / Kafka) behind the [`source`] source-client abstraction
 //!   (noetl/ai-meta#90 Phase 1)
+//! - `object_store` - Buckets and objects on Google Cloud Storage and
+//!   S3-compatible stores
 //! - `agent` - Native Claude tool-use loop (Anthropic Messages API), driven
 //!   turn-by-turn through [`AgentSession`] so the host runs the agent's tools
 
@@ -41,6 +43,7 @@ mod http;
 mod mcp;
 mod nats;
 mod noop;
+pub mod object_store;
 mod playbook;
 mod postgres;
 mod postgres_tls;
@@ -77,6 +80,7 @@ pub use self::mcp::{
 };
 pub use self::nats::NatsTool;
 pub use self::noop::NoopTool;
+pub use self::object_store::ObjectStoreTool;
 pub use self::playbook::PlaybookTool;
 pub use self::postgres::PostgresTool;
 /// Provider ownership / drift / orphan projection (Fork 1) — the pure fold over
@@ -114,6 +118,7 @@ pub fn create_default_registry() -> ToolRegistry {
     registry.register(PlaybookTool::new());
     registry.register(ProviderTool::new());
     registry.register(NoopTool::new());
+    registry.register(ObjectStoreTool::new());
     registry.register(TaskSequenceTool::new());
     registry.register(ResultFetchTool::new());
     registry.register(ArtifactTool::new());

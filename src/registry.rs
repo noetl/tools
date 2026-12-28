@@ -11,7 +11,14 @@ use crate::provenance::ConfigProvenance;
 use crate::result::ToolResult;
 
 /// Configuration for tool execution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` masks the values of an `object_store` config that can carry
+/// credentials or payload (see [`OBJECT_STORE_MASKED_KEYS`]), also when the
+/// config is an entry of a `task_sequence`, and for a templated `kind`, which
+/// may turn out to be that.  A template can also produce such a task whole, so
+/// for every kind a string that could spell one out prints as `***` (see
+/// [`may_spell_task`]).  Everything else prints as derived.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ToolConfig {
     /// Tool kind/type (e.g., "shell", "http", "rhai").
     pub kind: String,
@@ -34,6 +41,135 @@ pub struct ToolConfig {
 }
 
 pub use crate::retry::{BackoffStrategy, RetryConfig};
+
+/// The kind whose `auth:` stays in [`ToolConfig::config`] and which renders
+/// its own config, exactly once.
+pub(crate) const OBJECT_STORE_KIND: &str = "object_store";
+
+/// `object_store` config keys whose value [`ToolConfig`]'s `Debug` hides:
+/// `auth` and `content`, and the step bindings that can hold the same data.
+const OBJECT_STORE_MASKED_KEYS: [&str; 4] = ["auth", "content", "args", "input"];
+
+impl std::fmt::Debug for ToolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let owns_auth = may_be_object_store(&self.kind);
+        let mut out = f.debug_struct("ToolConfig");
+        let config = match &self.config {
+            // A bare task list, or a template for one.
+            list @ (serde_json::Value::Array(_) | serde_json::Value::String(_)) => {
+                masked_pipeline(list)
+            }
+            config => masked_config(config, owns_auth),
+        };
+        out.field("kind", &masked_text(&self.kind))
+            .field("config", &config)
+            .field("timeout", &self.timeout)
+            .field("retry", &self.retry);
+        match &self.auth {
+            Some(_) if owns_auth => out.field("auth", &"***"),
+            auth => out.field("auth", auth),
+        };
+        out.finish()
+    }
+}
+
+fn may_be_object_store(kind: &str) -> bool {
+    kind == OBJECT_STORE_KIND || crate::template::TemplateEngine::is_template(kind)
+}
+
+/// Whether `text` is one `{{ reference }}`, possibly with plain filters: it
+/// names data but holds none.
+fn is_reference(text: &str) -> bool {
+    text.trim()
+        .strip_prefix("{{")
+        .and_then(|t| t.strip_suffix("}}"))
+        .is_some_and(is_reference_expression)
+}
+
+fn is_reference_expression(expr: &str) -> bool {
+    expr.chars()
+        .all(|c| c.is_alphanumeric() || "_.| ".contains(c))
+}
+
+/// Whether `text` could spell out a task or a task list: as a template with a
+/// literal in it, or as JSON text.  Either needs a brace besides those of
+/// `{{ reference }}`s.  What is in such a string cannot be told without
+/// rendering it, so it is hidden whole.
+fn may_spell_task(text: &str) -> bool {
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("{{") {
+        match after.split_once("}}") {
+            Some((expr, tail)) if !before.contains(['{', '}']) && is_reference_expression(expr) => {
+                rest = tail;
+            }
+            _ => return true,
+        }
+    }
+    rest.contains(['{', '}'])
+}
+
+fn masked_text(text: &str) -> &str {
+    if may_spell_task(text) {
+        "***"
+    } else {
+        text
+    }
+}
+
+/// [`masked_config`] for the task list of a `task_sequence`.  Where the list,
+/// an entry or a task is expected, any template but a lone reference is hidden:
+/// even the braces of the task could come from variables.
+pub(crate) fn masked_pipeline(list: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    fn or_template(value: &Value, masked: impl Fn(&Value) -> Value) -> Value {
+        match value {
+            Value::String(s) if s.contains('{') && !is_reference(s) => "***".into(),
+            value => masked(value),
+        }
+    }
+    let task = |task: &Value| or_template(task, |t| masked_config(t, false));
+    let entry = |entry: &Value| {
+        or_template(entry, |e| match e {
+            Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), task(v))).collect(),
+            other => masked_config(other, false),
+        })
+    };
+    or_template(list, |l| match l {
+        Value::Array(entries) => entries.iter().map(entry).collect(),
+        other => masked_config(other, false),
+    })
+}
+
+/// `value` with the masked keys of every `object_store` map replaced, and
+/// every string that [`may_spell_task`].
+/// `object_store` says whether `value` itself is such a config (its `kind`
+/// may already have been lifted out).
+fn masked_config(value: &serde_json::Value, object_store: bool) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let object_store = object_store
+                || map
+                    .get("kind")
+                    .and_then(|k| k.as_str())
+                    .is_some_and(may_be_object_store);
+            map.iter()
+                .map(|(k, v)| {
+                    let v = if object_store && OBJECT_STORE_MASKED_KEYS.contains(&k.as_str()) {
+                        serde_json::json!("***")
+                    } else if ["tasks", "tool_config"].contains(&k.as_str()) {
+                        masked_pipeline(v)
+                    } else {
+                        masked_config(v, false)
+                    };
+                    (k.clone(), v)
+                })
+                .collect()
+        }
+        serde_json::Value::Array(items) => items.iter().map(|v| masked_config(v, false)).collect(),
+        serde_json::Value::String(s) => masked_text(s).into(),
+        other => other.clone(),
+    }
+}
 
 /// Authentication configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -691,6 +827,7 @@ mod tests {
             "playbook",
             "provider",
             "task_sequence",
+            "object_store",
             // an unknown kind is treated as side-effecting (safe default).
             "some_future_kind",
         ] {
@@ -718,6 +855,157 @@ mod tests {
         assert_eq!(registry.is_side_effecting("pure_mock"), Some(false));
         // An unregistered name yields None (caller falls back to the free fn).
         assert_eq!(registry.is_side_effecting("nope"), None);
+    }
+
+    #[test]
+    fn tool_config_debug_masks_object_store_secrets_only() {
+        let entry = serde_json::json!({
+            "kind": "object_store", "bucket": "b1", "auth": {"token": "S3NTINEL"},
+            "content": "S3NTINEL", "input": {"t": "S3NTINEL"}
+        });
+        let mut templated = entry.clone();
+        templated["kind"] = "{{ store_kind }}".into();
+        for config in [
+            templated.clone(),
+            serde_json::json!({"kind": "task_sequence", "tasks": [
+                {"inner": {"kind": "{{ seq }}", "tasks": [{"up": templated}]}},
+            ]}),
+            serde_json::json!({"kind": "object_store", "bucket": "b1", "auth": "S3NTINEL",
+                               "content": {"x": "S3NTINEL"}}),
+            serde_json::json!({"kind": "task_sequence", "tasks": [
+                {"up": entry.clone()},
+                {"inner": {"kind": "task_sequence", "tasks": [{"up": entry}]}},
+            ]}),
+        ] {
+            // `auth` maps do not deserialise into `ToolConfig` (phase 3).
+            let mut raw = config;
+            let kind = raw["kind"].as_str().unwrap().to_string();
+            raw.as_object_mut().unwrap().remove("kind");
+            let config = ToolConfig {
+                kind,
+                config: raw,
+                timeout: Some(5),
+                retry: None,
+                auth: None,
+            };
+            let text = format!("{config:?} {config:#?}");
+            assert!(!text.contains("S3NTINEL"), "{text}");
+            assert!(text.contains("b1") && text.contains("***"), "{text}");
+        }
+
+        // Other kinds are unchanged.
+        let http: ToolConfig =
+            serde_json::from_value(serde_json::json!({"kind": "http", "content": "shown"}))
+                .unwrap();
+        assert_eq!(
+            format!("{http:?}"),
+            format!(
+                "ToolConfig {{ kind: \"http\", config: {:?}, timeout: None, retry: None, auth: None }}",
+                http.config
+            )
+        );
+    }
+
+    /// No `Debug` form of a `task_sequence` with this task list shows the
+    /// sentinel: in each config shape, nested, and under a templated kind.
+    #[test]
+    fn tool_config_debug_masks_tasks_spelled_out_in_templates() {
+        use serde_json::{json, Value};
+        const TASK: &str = "{'kind': 'object_store', 'bucket': 'b', 'content': 'S3NTINEL', \
+                            'auth': {'token': 'S3NTINEL'}}";
+        let task_json = json!({"kind": "{{ k }}", "auth": "S3NTINEL", "content": "S3NTINEL"});
+        let mut lists = vec![
+            // The list.
+            json!(format!("{{{{ [{{'put': {TASK}}}] }}}}")),
+            json!(format!(
+                "[{{\"put\": {task_json}}}, {{{{ more | tojson }}}}]"
+            )),
+            json!(json!([{"put": task_json}]).to_string()),
+            json!("[{{ open }}\"put\": {{ open }}\"auth\": \"S3NTINEL\"{{ close }}{{ close }}]"),
+            // An entry.
+            json!([format!("{{{{ {{'put': {TASK}}} }}}}")]),
+            json!(["{{ open }}\"put\": {{ open }}\"auth\": \"S3NTINEL\"{{ close }}{{ close }}"]),
+        ];
+        // A task, or data that a later `{{ reference }}` makes one.
+        for text in [
+            format!("{{{{ {TASK} }}}}"),
+            format!("{{{{ {} }}}}", TASK.replace("'object_store'", "store_kind")),
+            format!("{{{{ {} }}}}", TASK.replace("'object_store'", "'{{ k }}'")),
+            format!("  {{{{ {TASK} | tojson }}}}\n"),
+            format!("{{% if x %}}{task_json}{{% endif %}}"),
+            format!("{{% raw %}}{{{{ {TASK} }}}}{{% endraw %}}"),
+            format!("{{{{ x }}}}{{{{ {TASK} }}}}"),
+            "{{ dict(kind='object_store', auth='S3NTINEL') }}".to_string(),
+            "{{ ready | default('S3NTINEL') }}".to_string(),
+            "{# S3NTINEL #}{{ ready }}".to_string(),
+            "{{ 'S3NTINEL".to_string(),
+            task_json.to_string(),
+        ] {
+            lists.push(json!([{"put": text}]));
+            for key in ["set", "input", "args", "result"] {
+                let mut noop = json!({"kind": "noop"});
+                noop[key] = json!({"ready": text, "deep": [{"er": text}]});
+                lists.push(json!([{"s": noop}, {"put": "{{ ready }}"}]));
+            }
+            lists.push(json!([{"put": {"kind": text, "bucket": "b"}}]));
+        }
+
+        let show = |kind: &str, config: Value| {
+            let config = ToolConfig {
+                kind: kind.into(),
+                config,
+                timeout: None,
+                retry: None,
+                auth: None,
+            };
+            format!("{config:?} {config:#?}")
+        };
+        for list in lists {
+            let mut nested = list;
+            for depth in 0..4 {
+                for kind in [
+                    "task_sequence",
+                    "{{ seq }}",
+                    "{% if 1 %}task_sequence{% endif %}",
+                ] {
+                    for config in [
+                        nested.clone(),
+                        json!({"tasks": nested}),
+                        json!({"tool_config": nested, "args": {}, "render_context": {}}),
+                    ] {
+                        let text = show(kind, config);
+                        assert!(!text.contains("S3NTINEL"), "{depth} {nested}: {text}");
+                        assert!(text.contains("***"), "{text}");
+                    }
+                }
+                let kind = ["task_sequence", "{{ seq }}"][depth % 2];
+                let key = ["tasks", "tool_config"][depth / 2];
+                nested = json!([{"inner": {"kind": kind, key: nested}}]);
+            }
+        }
+        // The kind itself, and a tool that is no sequence.
+        let task = format!("{{{{ {TASK} }}}}");
+        assert!(!show(&task, json!({})).contains("S3NTINEL"));
+        assert!(!show("http", json!({"render_context": {"t": task}})).contains("S3NTINEL"));
+    }
+
+    #[test]
+    fn tool_config_debug_still_shows_references_and_plain_text() {
+        let config = serde_json::json!({
+            "url": "https://h/{{ workload.id }}/x?y={{ n | int }}", "query": "SELECT 1",
+            "whole": "{{ ready }}", "text": "[1, 2]",
+            "tasks": ["{{ entry }}", {"t": "{{ ready.task | tojson }}"}, "plain",
+                      {"u": {"kind": "{{ k }}", "message": "a {{ x }}"}}],
+        });
+        let shown = ToolConfig {
+            kind: "{{ kind }}".into(),
+            config: config.clone(),
+            timeout: None,
+            retry: None,
+            auth: None,
+        };
+        let want = format!("ToolConfig {{ kind: \"{{{{ kind }}}}\", config: {config:?}, ");
+        assert!(format!("{shown:?}").starts_with(&want), "{shown:?}");
     }
 
     #[test]

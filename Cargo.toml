@@ -33,6 +33,8 @@ kafka = ["dep:kafka"]
 # source uses), so it adds no new dependency — only the backend module.  On
 # by default so the shipped worker can spool to a GCS bucket out-of-cluster
 # (Cloud Run / Workload Identity); opt out for a minimal NATS-only build.
+#
+# Also compiles the GCS provider of the `object_store` tool.
 gcs = []
 # S3 (and S3-compatible: MinIO, Cloudflare R2, Backblaze B2) store-and-forward
 # spool backend (noetl/ai-meta#94).  Hand-rolled AWS SigV4 over the existing
@@ -41,7 +43,10 @@ gcs = []
 # region / endpoint) resolve from the NoETL keychain by alias per
 # `data-access-boundary.md`.  On by default so the shipped worker can spool to
 # an S3 bucket; opt out for a minimal NATS-only build.
-s3 = ["dep:hmac"]
+#
+# Also compiles the S3 provider of the `object_store` tool, which shares the
+# signer and parses XML with `quick-xml`.
+s3 = ["dep:hmac", "dep:quick-xml"]
 # DuckDB integration — the `duckdb` / `ducklake` tool kinds and the DuckDB↔
 # Postgres `transfer` directions.  OFF by default because `duckdb`'s `bundled`
 # feature compiles the full DuckDB C++ amalgamation (`libduckdb-sys`), a
@@ -119,6 +124,9 @@ pem = "3"
 # (noetl/ai-meta#94).  Feature-gated behind `s3` so a NATS-only build pulls
 # neither.  `sha2` (already a dependency) supplies the hash half.
 hmac = { version = "0.12", optional = true }
+# S3 XML responses for the `object_store` tool (feature `s3`).  Pure Rust, no
+# default features; the noetl CLI already locks the same version.
+quick-xml = { version = "0.37", default-features = false, optional = true }
 
 # Not pinned any more.  It used to be `time = "=0.3.47"`, because async-nats 0.38.0
 # carried a blanket `impl<Kind> From<Kind> for Error<Kind>` that collided with an impl
@@ -141,8 +149,15 @@ kafka = { version = "0.10", default-features = false, features = ["gzip"], optio
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# HTTP client
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# HTTP client.  `stream` lets the `object_store` tool upload a file as a
+# streamed request body with a known length.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+
+# Tower's two traits, for the `object_store` tool's connector layer: it sees
+# when a connection is ready, which decides whether a timed-out write may have
+# been sent.  Both are already in the graph through reqwest.
+tower-layer = "0.3"
+tower-service = "0.3"
 
 # Template engine
 minijinja = { version = "2.5", features = ["loader"] }

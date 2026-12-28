@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use crate::auth::GcpAuth;
 use crate::error::ToolError;
+use crate::http_endpoint::{check_endpoint, is_google_api_host, normalize_endpoint};
 use crate::redact;
 
 use super::persistent::transport::{ErrorClass, PullTransport, Received, TransportError};
@@ -129,8 +130,11 @@ impl PubSubClient {
 
         let (endpoint, is_emulator, host) = match emulator_host {
             Some(host) if !host.trim().is_empty() => {
-                let base = normalize_endpoint(host.trim())?;
-                let (host, is_emu) = check_endpoint(&base)?;
+                let base = normalize_endpoint(host.trim()).map_err(|_| bad_endpoint())?;
+                let url = check_endpoint(&base).map_err(|_| bad_endpoint())?;
+                // A plaintext endpoint is an emulator.
+                let is_emu = url.scheme() == "http";
+                let host = url.host_str().unwrap_or_default().to_string();
                 (base.trim_end_matches('/').to_string(), is_emu, host)
             }
             _ => (
@@ -1033,12 +1037,6 @@ fn select_auth(
     }
 }
 
-/// `pubsub.googleapis.com` or any `*.googleapis.com` host.
-fn is_google_api_host(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "googleapis.com" || host.ends_with(".googleapis.com")
-}
-
 /// Appended to a `publish` failure whose outcome is unknown.
 const PUBLISH_AMBIGUOUS_HINT: &str = " (the messages may still have been published)";
 
@@ -1054,76 +1052,6 @@ fn bad_endpoint() -> ToolError {
          userinfo, query or fragment"
             .into(),
     )
-}
-
-/// Give an endpoint an explicit scheme.  A value with `://` must use
-/// `http` or `https` (any case; normalized to lower case); a scheme-less
-/// `host[:port]` is an emulator and gets `http://`.  Any other scheme is
-/// rejected (never re-read as a host named after the scheme).
-///
-/// Anything starting with an RFC 3986 scheme prefix
-/// (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`) counts as a scheme, even
-/// a malformed one such as `https:/host` or `ftp:host`, and must be exactly
-/// `http://` or `https://`.  The exception is `host:port` (the prefix is
-/// followed only by digits, then the end or `/`), which stays scheme-less,
-/// unless the prefix is `http` / `https` (`https:443` is rejected).
-fn normalize_endpoint(raw: &str) -> Result<String, ToolError> {
-    let Some((scheme, rest)) = scheme_prefix(raw) else {
-        return Ok(format!("http://{}", raw));
-    };
-    let scheme = scheme.to_ascii_lowercase();
-    if (scheme != "http" && scheme != "https") || !rest.starts_with("//") {
-        return Err(bad_endpoint());
-    }
-    Ok(format!("{}:{}", scheme, rest))
-}
-
-/// Split `raw` into `(scheme, rest-after-colon)` if it starts with an RFC
-/// 3986 scheme prefix that is not a `host:port`.
-fn scheme_prefix(raw: &str) -> Option<(&str, &str)> {
-    let colon = raw.find(':')?;
-    let (scheme, rest) = (&raw[..colon], &raw[colon + 1..]);
-    let mut chars = scheme.chars();
-    if !chars.next()?.is_ascii_alphabetic()
-        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return None;
-    }
-    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-        return Some((scheme, rest)); // `https:443` is a (malformed) scheme
-    }
-    let port_end = rest.find('/').unwrap_or(rest.len());
-    let port = &rest[..port_end];
-    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-        return None; // `host:port[/path]`
-    }
-    Some((scheme, rest))
-}
-
-/// Reject an endpoint that is not a plain `http(s)://host[:port][/path]`:
-/// userinfo (which reqwest would turn into a Basic `Authorization` header),
-/// a query or a fragment.  The value itself is never echoed.  Returns the
-/// host and whether it is a plaintext (`http`, emulator) endpoint.
-fn check_endpoint(base: &str) -> Result<(String, bool), ToolError> {
-    let bad = bad_endpoint;
-    if base.contains(['@', '?', '#']) || base.chars().any(|c| c.is_whitespace()) {
-        return Err(bad());
-    }
-    let url = reqwest::Url::parse(base).map_err(|_| bad())?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.host_str().is_none_or(str::is_empty)
-    {
-        return Err(bad());
-    }
-    let is_emulator = match url.scheme() {
-        "http" => true,
-        "https" => false,
-        _ => return Err(bad()),
-    };
-    Ok((url.host_str().unwrap_or_default().to_string(), is_emulator))
 }
 
 /// Canonical `google.rpc.Code` names — the only `status` values ever reported.
