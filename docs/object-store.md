@@ -233,11 +233,21 @@ In the last case the change may have happened.  Check with `object_head` or
 `cargo test` uses mock servers inside the test process.  An opt-in suite,
 `tests/object_store_conformance.rs`, runs all eight operations, keys such as
 `a b` and `a+b`, and (gcs) generation and gzip headers against a real emulator.
-It accepts only loopback endpoints, ignores proxy variables, follows no
-redirect, and removes what it creates.  Run it on a
-development machine, not in CI.
+It ignores proxy variables, follows no redirect, and removes the buckets it
+creates, also when a test fails.  Run it on a development machine, not in CI.
+Listings of all keys ask for two per page: a page with fewer passes, one with
+more fails, so a complete list of more than two keys has taken several pages.
+The one exception is a local GCS emulator that also ignores `maxResults` in a
+request the suite sends without the tool.  storage-testbench does: it has no
+pages, so a run against it says nothing about paging.
 
-The images it was last run with, on 2026-12-27; all four passed:
+Unless the real cloud is opted into ([below](#real-cloud-runs)), it accepts only
+loopback endpoints.  The offline tests of that opt-in and of the cleanup are in
+the same test binary and are part of every `cargo test`.
+
+### Emulators
+
+The images it was last run with, on 2026-12-29; all four passed:
 
 | Server | Image |
 |---|---|
@@ -273,6 +283,126 @@ cargo test --test object_store_conformance -- --ignored s3_
 ```
 
 A missing variable fails the test; it does not skip it.
+
+### Real-cloud runs
+
+> **Every run against real GCS or S3 needs the owner's approval first.**  It
+> creates and deletes buckets in a real account and costs a little money.  This
+> applies to people, bots and coding agents alike.  It never runs in CI: the
+> suite refuses cloud mode when `CI`, `GITHUB_ACTIONS` or a similar variable is
+> set, even to an empty value.
+
+`NOETL_CONFORMANCE_REAL_CLOUD` opts in, by provider: `gcs`, `s3` or `gcs,s3`,
+written exactly so.  Any other value is an error, also `s3,gcs` or `gcs, s3`.  A provider that is not named still means its
+emulator.  Naming one while its emulator endpoint is set is an error too.
+
+| Variable | |
+|---|---|
+| `NOETL_CONFORMANCE_CLOUD_GCS_PROJECT` | project that gets the buckets |
+| `NOETL_CONFORMANCE_CLOUD_GCS_LOCATION` | bucket location, such as `us-central1` |
+| `NOETL_CONFORMANCE_CLOUD_GCS_TOKEN` | short-lived OAuth access token, without `Bearer` |
+| `NOETL_CONFORMANCE_CLOUD_S3_REGION` | region, such as `eu-west-1`; not `us-east-1` |
+| `NOETL_CONFORMANCE_CLOUD_S3_ACCESS_KEY`, `NOETL_CONFORMANCE_CLOUD_S3_SECRET_KEY` | S3 keys |
+| `NOETL_CONFORMANCE_CLOUD_S3_SESSION_TOKEN` | only with temporary keys, which are preferable |
+
+All but the session token are required.  Nothing ambient replaces a missing
+one: not Application Default Credentials, `GOOGLE_CLOUD_PROJECT`, the gcloud
+configuration, `STORAGE_EMULATOR_HOST`, `AWS_*` variables or an AWS profile.
+
+**`us-east-1` is refused.**  The suite takes a bucket for its own only if it
+certainly created it.  In every other region S3 answers 409 when an account creates a bucket
+that it already has.  In `us-east-1` it answers 200 and resets the bucket's
+ACLs, so if another process of the account created the bucket at the same
+moment, the suite would take it for its own.  Use `us-east-2`, for example.
+
+`read -rs` keeps a pasted credential out of the shell history and off the
+screen.  Use a subshell, as here, so that nothing stays set afterwards:
+
+```sh
+# GCS.  A token of the account to act as, for example from
+#   gcloud auth print-access-token --impersonate-service-account=ACCOUNT
+(
+  export NOETL_CONFORMANCE_REAL_CLOUD=gcs
+  export NOETL_CONFORMANCE_CLOUD_GCS_PROJECT=PROJECT
+  export NOETL_CONFORMANCE_CLOUD_GCS_LOCATION=us-central1
+  echo 'token:'; read -rs NOETL_CONFORMANCE_CLOUD_GCS_TOKEN
+  export NOETL_CONFORMANCE_CLOUD_GCS_TOKEN
+  cargo test --locked --test object_store_conformance -- --ignored --nocapture --test-threads=1 gcs_
+)
+
+# S3
+(
+  export NOETL_CONFORMANCE_REAL_CLOUD=s3
+  export NOETL_CONFORMANCE_CLOUD_S3_REGION=eu-west-1
+  echo 'access key id:'; read -rs NOETL_CONFORMANCE_CLOUD_S3_ACCESS_KEY
+  echo 'secret key:'; read -rs NOETL_CONFORMANCE_CLOUD_S3_SECRET_KEY
+  echo 'session token (empty for none):'; read -rs NOETL_CONFORMANCE_CLOUD_S3_SESSION_TOKEN
+  export NOETL_CONFORMANCE_CLOUD_S3_ACCESS_KEY NOETL_CONFORMANCE_CLOUD_S3_SECRET_KEY
+  export NOETL_CONFORMANCE_CLOUD_S3_SESSION_TOKEN
+  cargo test --locked --test object_store_conformance -- --ignored --nocapture --test-threads=1 s3_
+)
+```
+
+The account needs these permissions.  Without the right to list, both providers
+answer 403 instead of 404 for a missing object, and tests fail:
+
+* **gcs**, on the project: `storage.buckets.create`, `.list` and `.delete`, and
+  `storage.objects.create`, `.get`, `.list` and `.delete`.
+* **s3**: `s3:ListAllMyBuckets`; and on `arn:aws:s3:::noetl-conf-*` and its
+  objects `s3:CreateBucket`, `s3:ListBucket`, `s3:DeleteBucket`, `s3:PutObject`,
+  `s3:GetObject` and `s3:DeleteObject`.
+
+An organization policy that demands bucket settings the tool cannot send, such
+as uniform bucket-level access, makes `bucket_create` fail.
+
+**Where credentials go.**  Before each operation the suite asks the tool's own
+`plan` where the request would go, and sends it only to
+`storage.googleapis.com` or to `s3.<region>.amazonaws.com` (or the bucket's name
+under it), over HTTPS.  Credentials are removed from failure messages.  Of a
+reply that is not as expected a message has only the HTTP status, or the kind
+and size of the wrong value (`a string of 16 bytes`).  A cleanup failure shows
+only the operation and the HTTP status, not the provider's error code.
+
+**Cleanup.**  Each test uses one new bucket, `noetl-conf-<random UUID>`.  The
+suite changes and deletes it only if it was missing just before and the server
+then said that this run created it.  The cleanup deletes every object it lists
+there, whoever stored it, and then the bucket.
+
+From then on the suite knows the bucket by its name alone.  It cannot notice
+that the bucket was deleted and created again between two of its requests, and
+would then change and delete the replacement.  Runs rest on the assumption that
+this does not happen: that two random UUIDs are equal is negligible, and to
+reuse the name, which the run prints, another actor would have to delete the
+original, claim exactly that name between two requests, and give the suite's
+account permission to modify the replacement.  So run it in a project or
+account where nobody else touches `noetl-conf-*` buckets.
+
+The suite stops when an answer suggests a replacement.  Once a delete was
+confirmed, or got no clear answer, or any request got a 404 or no clear answer
+(a timeout or a broken connection, which could hide a 404, or a server error to
+a change), it only looks, and never sends another change.  This includes a 404
+that could be about the object only.  Where a test asks for a missing key on
+purpose, it goes on only after it has read back a marker object,
+`noetl-conf-marker`, that this run stored with random content.
+What is left fails the test and is reported as
+
+* `LEFTOVER`: the bucket is this run's and could not be removed.
+* `LEFTOVER?`: its creation or deletion got no clear answer, or a request got an
+  unexpected 404 or failed in a way that could hide one, so that it may have
+  been replaced. Check whose it is before you delete it. An unclear deletion is
+  not reported if the bucket is then seen to be missing.
+
+A run that is killed (Ctrl-C) cleans up nothing: its `creating gs://...` or
+`creating s3://...` lines, shown by `--nocapture`, name the buckets to check.
+GCS may keep deleted objects for its soft-delete period, 7 days by default.
+
+**Differences from emulators.**  Cloud mode repeats a request that was answered
+with 429, up to five times, because GCS limits how fast a project may create and
+delete buckets and how fast one object may be replaced.  This includes the raw
+upload of the gzip test.  Cloud mode also waits up to a minute for a new bucket
+to be usable and for a deleted one to be seen as missing.  A new bucket that is
+reported missing is not waited for: the test fails with `LEFTOVER?`, even if the
+provider was only slow to show the bucket.  What must hold in the end is the same.
 
 ## For runners that embed the crate
 

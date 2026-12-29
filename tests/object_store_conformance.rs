@@ -1,22 +1,45 @@
-//! Opt-in conformance runs of `kind: object_store` against local emulators.
+//! Opt-in conformance runs of `kind: object_store`, against local emulators or,
+//! with a second opt-in, against real GCS and S3.
 //!
 //! Every conformance test is `#[ignore]`d and needs a server given by environment
 //! variables; `docs/object-store.md` ("Conformance runs") has the commands.
-//! Only loopback endpoints are accepted, and no client here uses a proxy or
-//! follows a redirect, so a run can never touch a real cloud.  A pass says that the tool works with that emulator, not that real
-//! GCS or S3 is supported.
+//! No client here uses a proxy or follows a redirect.
+//!
+//! **Emulators** (the default).  Only loopback endpoints are accepted, so a run
+//! can never touch a real cloud.  A pass says that the tool works with that
+//! emulator, not that real GCS or S3 is supported.
 //!
 //! | Variable | |
 //! |---|---|
 //! | `NOETL_CONFORMANCE_GCS_ENDPOINT` | fake-gcs-server or storage-testbench |
 //! | `NOETL_CONFORMANCE_S3_ENDPOINT` | MinIO or RustFS |
 //! | `NOETL_CONFORMANCE_S3_ACCESS_KEY`, `NOETL_CONFORMANCE_S3_SECRET_KEY` | its credentials |
+//!
+//! **Real cloud.**  Needs the owner's approval for each run, and is refused in
+//! CI.  Nothing ambient is used: no ADC, profile, `AWS_*` or `GOOGLE_*` variable.
+//!
+//! | Variable | |
+//! |---|---|
+//! | `NOETL_CONFORMANCE_REAL_CLOUD` | the opt-in: `gcs`, `s3` or `gcs,s3` |
+//! | `NOETL_CONFORMANCE_CLOUD_GCS_PROJECT`, `_LOCATION`, `_TOKEN` | all required for gcs |
+//! | `NOETL_CONFORMANCE_CLOUD_S3_REGION`, `_ACCESS_KEY`, `_SECRET_KEY` | all required for s3 |
+//! | `NOETL_CONFORMANCE_CLOUD_S3_SESSION_TOKEN` | for temporary S3 keys |
+//!
+//! `target` decides where a run goes, `server` runs operations and cleans up,
+//! and `offline` tests both without any server but in-process mocks.
 
 #![cfg(any(feature = "gcs", feature = "s3"))]
 
-use noetl_tools::tools::object_store::{ObjectStoreClient, ObjectStoreTool};
-use noetl_tools::{ExecutionContext, Tool, ToolConfig, ToolError, ToolResult};
-use serde_json::{json, Value};
+#[path = "object_store_conformance/offline.rs"]
+mod offline;
+#[path = "object_store_conformance/server.rs"]
+mod server;
+#[path = "object_store_conformance/target.rs"]
+mod target;
+
+use serde_json::json;
+use server::{conform, raw_client, Server, MARKER};
+use target::{S3Keys, Secret, Target};
 
 /// Keys that a wrong encoding would change or merge.
 const KEYS: [&str; 10] = [
@@ -32,152 +55,32 @@ const KEYS: [&str; 10] = [
     "~!*'();:@$,[]",
 ];
 
-fn variable(name: &str) -> String {
-    std::env::var(name)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| panic!("set {name}; see docs/object-store.md, \"Conformance runs\""))
-}
-
-fn endpoint(name: &str) -> String {
-    let endpoint = variable(name);
-    let url = reqwest::Url::parse(&endpoint).expect("the endpoint is a URL");
-    let host = url.host_str().unwrap_or_default();
-    assert!(
-        matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
-        "{name} must be a loopback endpoint: this suite is only for local emulators"
-    );
-    endpoint.trim_end_matches('/').to_string()
-}
-
-/// Nothing may leave this machine: no proxy, whatever the environment says,
-/// and no redirect.
-fn local_only(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    builder
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-}
-
-fn local_tool() -> ObjectStoreTool {
-    ObjectStoreTool::with_client(ObjectStoreClient::new(local_only).unwrap()).with_env(|_| None)
-}
-
-/// For requests the tool cannot make.
-fn raw_client() -> reqwest::Client {
-    local_only(reqwest::Client::builder()).build().unwrap()
-}
-
-/// One server and a bucket name of its own.
-struct Server {
-    /// The fields every step has.
-    base: Value,
-    bucket: String,
-}
-
-impl Server {
-    fn new(base: Value) -> Self {
-        let bucket = format!("noetl-conf-{}", uuid::Uuid::new_v4().simple());
-        Self { base, bucket }
-    }
-
-    #[cfg(feature = "gcs")]
-    fn gcs() -> Self {
-        let endpoint = endpoint("NOETL_CONFORMANCE_GCS_ENDPOINT");
-        Self::new(json!({"provider": "gcs", "endpoint": endpoint}))
-    }
-
-    #[cfg(feature = "s3")]
-    fn s3() -> Self {
-        let endpoint = endpoint("NOETL_CONFORMANCE_S3_ENDPOINT");
-        Self::new(json!({"provider": "s3", "endpoint": endpoint, "auth": {
-            "access_key_id": variable("NOETL_CONFORMANCE_S3_ACCESS_KEY"),
-            "secret_access_key": variable("NOETL_CONFORMANCE_S3_SECRET_KEY"),
-        }}))
-    }
-
-    async fn run(&self, operation: &str, extra: Value) -> Result<ToolResult, ToolError> {
-        let mut config = self.base.clone();
-        config["operation"] = json!(operation);
-        if operation != "bucket_list" {
-            config["bucket"] = json!(self.bucket);
-        }
-        for (k, v) in extra.as_object().unwrap() {
-            config[k] = v.clone();
-        }
-        let config = ToolConfig {
-            kind: "object_store".into(),
-            config,
-            timeout: Some(30),
-            retry: None,
-            auth: None,
-        };
-        local_tool()
-            .execute(&config, &ExecutionContext::default())
-            .await
-    }
-
-    async fn ok(&self, operation: &str, extra: Value) -> Value {
-        let result = self.run(operation, extra.clone()).await;
-        let result = result.unwrap_or_else(|e| panic!("{operation} {extra}: {e}"));
-        assert!(result.is_success(), "{operation} {extra}: {result:?}");
-        result.data.unwrap()
-    }
-
-    /// Data of an error result.
-    async fn failed(&self, operation: &str, extra: Value) -> Value {
-        let result = self.run(operation, extra.clone()).await;
-        let result = result.unwrap_or_else(|e| panic!("{operation} {extra}: {e}"));
-        assert!(result.status.is_error(), "{operation} {extra}: {result:?}");
-        result.data.unwrap()
-    }
-
-    /// Every key of the bucket, two per page.
-    async fn list_all(&self) -> Vec<String> {
-        let mut keys = Vec::new();
-        let mut token = Value::Null;
-        for _ in 0..50 {
-            let page = json!({"max_results": 2, "page_token": token});
-            let page = self.ok("object_list", page).await;
-            let objects = page["objects"].as_array().unwrap();
-            keys.extend(objects.iter().map(|o| o["key"].as_str().unwrap().into()));
-            token = page["next_page_token"].clone();
-            assert_eq!(page["truncated"], !token.is_null());
-            if token.is_null() {
-                return keys;
-            }
-        }
-        panic!("the listing does not end: {keys:?}");
-    }
-}
-
 /// All eight operations, in an order that leaves the server as it was.
 async fn eight_operations(server: &Server) {
     // bucket_create, bucket_list
-    let created = server.ok("bucket_create", json!({})).await;
-    assert_eq!(created["created"], true);
-    let prefix = json!({"prefix": server.bucket});
-    let buckets = server.ok("bucket_list", prefix).await;
-    let names: Vec<&str> = buckets["buckets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|b| b["name"].as_str().unwrap())
-        .collect();
-    assert!(names.contains(&server.bucket.as_str()), "{names:?}");
+    server.create_bucket().await;
+    server.put_marker().await;
+    server
+        .eventually("the new bucket is not listed", async || {
+            let prefix = json!({"prefix": server.bucket});
+            let names = server.pages("bucket_list", "buckets", "name", prefix).await;
+            names.contains(&server.bucket)
+        })
+        .await;
 
     // object_put, object_get, object_head
     let content = json!({"rows": [1, "007", null]});
     let put = json!({"key": "in/a.json", "content": content, "metadata": {"source": "noetl"}});
-    let put = server.ok("object_put", put).await;
-    assert_eq!(put["size"], 23);
+    server.ok("object_put", put).await.is("/size", 23);
     let get = json!({"key": "in/a.json", "include_metadata": true});
     let got = server.ok("object_get", get).await;
-    assert_eq!(got["content"], content);
-    assert_eq!(got["content_type"], "application/json");
-    assert_eq!(got["metadata"]["source"], "noetl");
+    got.is("/content", content)
+        .is("/content_type", "application/json")
+        .is("/metadata/source", "noetl");
     let head = server.ok("object_head", json!({"key": "in/a.json"})).await;
-    assert_eq!((&head["exists"], &head["size"]), (&json!(true), &json!(23)));
-    assert_eq!(head["metadata"]["source"], "noetl");
+    head.is("/exists", true)
+        .is("/size", 23)
+        .is("/metadata/source", "noetl");
 
     // Files, larger than any one buffer.
     let dir = tempfile::tempdir().unwrap();
@@ -185,53 +88,51 @@ async fn eight_operations(server: &Server) {
     let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i * 31 % 251) as u8).collect();
     std::fs::write(&source, &bytes).unwrap();
     let file = json!({"key": "in/big.bin", "file_path": source});
-    assert_eq!(server.ok("object_put", file).await["size"], bytes.len());
+    let put = server.ok("object_put", file).await;
+    put.is("/size", bytes.len());
     let file = json!({"key": "in/big.bin", "file_path": copy});
     server.ok("object_get", file).await;
     assert!(std::fs::read(&copy).unwrap() == bytes, "same bytes");
     let empty = json!({"key": "empty", "content": ""});
     server.ok("object_put", empty).await;
     let empty = server.ok("object_get", json!({"key": "empty"})).await;
-    assert_eq!((&empty["size"], &empty["content"]), (&json!(0), &json!("")));
+    empty.is("/size", 0).is("/content", "");
 
     // object_list with a prefix and a delimiter
     let list = server.ok("object_list", json!({"delimiter": "/"})).await;
-    assert_eq!(list["prefixes"], json!(["in/"]));
-    assert_eq!(list["objects"][0]["key"], "empty");
+    list.is("/prefixes", json!(["in/"]))
+        .is("/objects/0/key", "empty");
     let list = server.ok("object_list", json!({"prefix": "in/"})).await;
-    assert_eq!(list["count"], 2);
-    assert_eq!(
-        server.list_all().await,
-        ["empty", "in/a.json", "in/big.bin"]
-    );
+    list.is("/count", 2);
+    let keys = ["empty", "in/a.json", "in/big.bin", MARKER];
+    let listed = json!(server.list_all().await);
+    server.same("the list of all keys", &listed, &json!(keys));
 
-    // Missing objects
+    // Missing objects.  Each 404 could also mean that the bucket is gone, so
+    // the marker is checked before anything else is changed.
     let missing = json!({"key": "nope"});
-    assert_eq!(
-        server.ok("object_head", missing.clone()).await["exists"],
-        false
-    );
-    assert_eq!(
-        server.failed("object_get", missing).await["status_code"],
-        404
-    );
+    let head = server.ok("object_head", missing.clone());
+    let head = server.missing(head).await;
+    head.is("/exists", false);
+    let get = server.missing(server.failed("object_get", missing)).await;
+    get.is("/status_code", 404);
     let missing = json!({"key": "nope", "missing_ok": true});
-    assert_eq!(server.ok("object_get", missing).await["exists"], false);
+    let get = server.missing(server.ok("object_get", missing)).await;
+    get.is("/exists", false);
 
     // object_delete, bucket_delete
-    for key in ["empty", "in/a.json", "in/big.bin"] {
+    for key in keys {
         let deleted = server.ok("object_delete", json!({"key": key})).await;
-        assert_eq!(deleted["deleted"], true);
+        deleted.is("/deleted", true);
     }
-    assert_eq!(server.ok("object_list", json!({})).await["count"], 0);
-    assert_eq!(server.ok("bucket_delete", json!({})).await["deleted"], true);
-    let gone = json!({"missing_ok": true});
-    assert_eq!(server.ok("bucket_delete", gone).await["deleted"], false);
+    let list = server.ok("object_list", json!({})).await;
+    list.is("/count", 0);
+    server.delete_bucket().await;
 }
 
 /// Put, list, get and delete keys that need encoding.
 async fn unusual_keys(server: &Server) {
-    server.ok("bucket_create", json!({})).await;
+    server.create_bucket().await;
     for key in KEYS {
         // The payload is the key, so a swapped object is noticed.
         server
@@ -242,10 +143,10 @@ async fn unusual_keys(server: &Server) {
     want.sort();
     let mut listed = server.list_all().await;
     listed.sort();
-    assert_eq!(listed, want);
-    for key in &listed {
+    server.same("the list of all keys", &json!(listed), &json!(want));
+    for key in KEYS {
         let got = server.ok("object_get", json!({"key": key})).await;
-        assert_eq!(got["content"], json!(key));
+        got.is("/content", key);
         server.ok("object_delete", json!({"key": key})).await;
     }
     server.ok("bucket_delete", json!({})).await;
@@ -301,7 +202,7 @@ async fn clients_use_no_proxy_and_follow_no_redirect() {
     assert_eq!(hits().await, (1, 2));
 
     // The clients of this suite do neither.
-    let sent = raw_client()
+    let sent = raw_client(false)
         .post(emulator.uri())
         .body("x")
         .send()
@@ -309,25 +210,32 @@ async fn clients_use_no_proxy_and_follow_no_redirect() {
         .unwrap();
     assert_eq!(sent.status(), 307);
     let mut want = 2;
-    for (provider, enabled, auth) in [
-        ("gcs", cfg!(feature = "gcs"), json!({"mode": "none"})),
+    let endpoint = emulator.uri();
+    let keys = S3Keys {
+        access_key: Secret::new("a"),
+        secret_key: Secret::new("b"),
+        session_token: None,
+    };
+    for (enabled, target) in [
         (
-            "s3",
-            cfg!(feature = "s3"),
-            json!({"access_key_id": "a", "secret_access_key": "b"}),
+            cfg!(feature = "gcs"),
+            Target::GcsEmulator {
+                endpoint: endpoint.clone(),
+            },
         ),
+        (cfg!(feature = "s3"), Target::S3Emulator { endpoint, keys }),
     ] {
         if !enabled {
             continue;
         }
-        let server =
-            Server::new(json!({"provider": provider, "endpoint": emulator.uri(), "auth": auth}));
+        let server = Server::new(target);
+        server.assume_ours();
         for (operation, extra) in [
             ("object_get", json!({"key": "k"})),
             ("object_put", json!({"key": "k", "content": "x"})),
         ] {
             let data = server.failed(operation, extra).await;
-            assert_eq!(data["status_code"], 307, "{provider} {operation}");
+            data.is("/status_code", 307);
             want += 1;
         }
     }
@@ -336,32 +244,36 @@ async fn clients_use_no_proxy_and_follow_no_redirect() {
 
 #[cfg(feature = "gcs")]
 #[tokio::test]
-#[ignore = "needs a local GCS emulator; see docs/object-store.md"]
+#[ignore = "needs a local GCS emulator or the real-cloud opt-in; see docs/object-store.md"]
 async fn gcs_eight_operations() {
-    eight_operations(&Server::gcs()).await;
+    conform(Server::gcs(), eight_operations).await;
 }
 
 #[cfg(feature = "gcs")]
 #[tokio::test]
-#[ignore = "needs a local GCS emulator; see docs/object-store.md"]
+#[ignore = "needs a local GCS emulator or the real-cloud opt-in; see docs/object-store.md"]
 async fn gcs_unusual_keys() {
-    unusual_keys(&Server::gcs()).await;
+    conform(Server::gcs(), unusual_keys).await;
 }
 
 /// What the tool reads from GCS download headers: the generation that pins a
 /// download to its metadata, and the encoding of an object stored as gzip.
 #[cfg(feature = "gcs")]
 #[tokio::test]
-#[ignore = "needs a local GCS emulator; see docs/object-store.md"]
+#[ignore = "needs a local GCS emulator or the real-cloud opt-in; see docs/object-store.md"]
 async fn gcs_metadata_and_gzip_headers() {
+    conform(Server::gcs(), metadata_and_gzip_headers).await;
+}
+
+#[cfg(feature = "gcs")]
+async fn metadata_and_gzip_headers(server: &Server) {
     use base64::Engine;
     /// `gzip -n` of `hello`.
     const GZIP: &[u8] = &[
         0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0x03, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0, 0x86,
         0xa6, 0x10, 0x36, 0x05, 0, 0, 0,
     ];
-    let server = Server::gcs();
-    server.ok("bucket_create", json!({})).await;
+    server.create_bucket().await;
 
     // Each version comes with its own metadata and generation.
     let mut generations = Vec::new();
@@ -370,12 +282,11 @@ async fn gcs_metadata_and_gzip_headers() {
         server.ok("object_put", put).await;
         let get = json!({"key": "k", "include_metadata": true});
         let got = server.ok("object_get", get).await;
-        assert_eq!(got["content"], version);
-        assert_eq!(got["metadata"]["version"], version);
-        let generation = got["generation"].as_str().expect("a generation");
+        got.is("/content", version).is("/metadata/version", version);
+        let generation = got.at("/generation").as_str().expect("a generation");
         generations.push(generation.to_string());
     }
-    assert_ne!(generations[0], generations[1]);
+    assert!(generations[0] != generations[1], "one generation for two");
 
     // The tool cannot store with an encoding, so this upload is raw.
     let mut body = b"--x\r\nContent-Type: application/json\r\n\r\n\
@@ -384,26 +295,17 @@ async fn gcs_metadata_and_gzip_headers() {
         .to_vec();
     body.extend_from_slice(GZIP);
     body.extend_from_slice(b"\r\n--x--\r\n");
-    let endpoint = server.base["endpoint"].as_str().unwrap();
-    let bucket = &server.bucket;
-    let url = format!("{endpoint}/upload/storage/v1/b/{bucket}/o?uploadType=multipart&name=z");
-    let stored = raw_client()
-        .post(url)
-        .header("content-type", "multipart/related; boundary=x")
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    assert!(stored.status().is_success(), "{stored:?}");
+    let stored = server.raw_upload("z", "x", &body).await;
+    assert_eq!(stored, Some(200), "the raw upload");
     for include_metadata in [false, true] {
         let get = json!({"key": "z", "include_metadata": include_metadata});
         let got = server.ok("object_get", get).await;
-        assert_eq!(got["content_encoding"], "gzip");
-        assert_eq!(got["content_format"], "base64");
-        let content = base64::engine::general_purpose::STANDARD
-            .decode(got["content"].as_str().unwrap())
-            .unwrap();
-        assert_eq!(content, GZIP, "the stored bytes");
+        got.is("/content_encoding", "gzip")
+            .is("/content_format", "base64")
+            .is(
+                "/content",
+                base64::engine::general_purpose::STANDARD.encode(GZIP),
+            );
     }
 
     for key in ["k", "z"] {
@@ -414,34 +316,42 @@ async fn gcs_metadata_and_gzip_headers() {
 
 #[cfg(feature = "s3")]
 #[tokio::test]
-#[ignore = "needs a local S3 server; see docs/object-store.md"]
+#[ignore = "needs a local S3 server or the real-cloud opt-in; see docs/object-store.md"]
 async fn s3_eight_operations() {
-    eight_operations(&Server::s3()).await;
+    conform(Server::s3(), eight_operations).await;
 }
 
 /// Includes the `+` question: whether a space is listed as `+` or `%20`, a
 /// real plus must come back as a plus.
 #[cfg(feature = "s3")]
 #[tokio::test]
-#[ignore = "needs a local S3 server; see docs/object-store.md"]
+#[ignore = "needs a local S3 server or the real-cloud opt-in; see docs/object-store.md"]
 async fn s3_unusual_keys() {
-    unusual_keys(&Server::s3()).await;
+    conform(Server::s3(), unusual_keys).await;
 }
 
 /// A missing bucket is not a missing object, and bad keys are refused.
 #[cfg(feature = "s3")]
 #[tokio::test]
-#[ignore = "needs a local S3 server; see docs/object-store.md"]
+#[ignore = "needs a local S3 server or the real-cloud opt-in; see docs/object-store.md"]
 async fn s3_errors() {
-    let mut server = Server::s3();
+    conform(Server::s3(), errors).await;
+}
+
+#[cfg(feature = "s3")]
+async fn errors(server: &Server) {
     let get = json!({"key": "k", "missing_ok": true});
     for (operation, extra) in [("object_get", get), ("object_list", json!({}))] {
         let data = server.failed(operation, extra).await;
-        assert_eq!(data["status_code"], 404);
-        assert_eq!(data["error"]["code"], "NoSuchBucket");
+        data.is("/status_code", 404)
+            .is("/error/code", "NoSuchBucket");
     }
-    server.base["auth"]["secret_access_key"] = json!("wrong-secret-key");
-    let data = server.failed("object_list", json!({})).await;
-    assert_eq!(data["status_code"], 403);
-    assert_eq!(data["error"]["code"], "SignatureDoesNotMatch");
+    // On a bucket that exists and that the right key can list, so only the
+    // key can be the reason: for a missing one a server may say either.
+    server.create_bucket().await;
+    let wrong = server.with_secret_key("wrong-secret-key");
+    let data = wrong.failed("object_list", json!({})).await;
+    data.is("/status_code", 403)
+        .is("/error/code", "SignatureDoesNotMatch");
+    server.ok("bucket_delete", json!({})).await;
 }
