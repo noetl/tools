@@ -1,30 +1,50 @@
-//! `result_fetch` tool — explicit playbook-step fetch for a noetl://
-//! result-store ref.
+//! `result_fetch` tool — materialises a `noetl://` result-store ref.
+//!
+//! This is a registry tool, **not a playbook step kind**: noetl-server
+//! rejects `kind: result_fetch` as an unknown tool kind.  Playbooks
+//! reach this implementation through `kind: artifact`
+//! ([`super::ArtifactTool`]), which delegates here.
 //!
 //! Per [`agents/rules/execution-model.md`][rule] data-touch policy
 //! (when to fetch, retry, fall back) belongs in the playbook layer.
-//! This tool is the surface playbook authors invoke to express
-//! "materialise this cross-step / cross-node result NOW under the
-//! step's policy block."  Without it, playbook authors have to rely
-//! on the broker's implicit reference resolution during command
-//! generation, which gives them no explicit knob.
+//! An `artifact` step lets playbook authors express "materialise this
+//! cross-step / cross-node result NOW under the step's policy block"
+//! instead of relying on the broker's implicit reference resolution
+//! during command generation.
 //!
-//! ## Wire shape
-//!
-//! Playbook step:
+//! ## Playbook usage (distributed execution)
 //!
 //! ```yaml
 //! - step: fetch_prior_rows
 //!   tool:
-//!     kind: result_fetch
-//!     ref: "{{ steps.big_select.result.reference.ref }}"
-//!     prefer: flight     # default: "flight" with HTTP fallback
-//!     flight_endpoint: "grpc://noetl.noetl.svc.cluster.local:8083"
+//!     kind: artifact
+//!     action: get
+//!     input:
+//!       result_ref: "{{ big_select._ref }}"
 //! ```
 //!
-//! The `ref` arg is the `noetl://execution/<eid>/result/<step>/<id>`
-//! URI from a prior step's `result.reference.ref` field — same
-//! convention the Flight server's Ticket bytes use.
+//! `big_select` is a prior step whose result was externalised to the
+//! result store; `_ref` is that result's `noetl://` URI.
+//!
+//! Local CLI execution supports neither `artifact` nor `result_fetch`.
+//!
+//! ## Direct registry usage
+//!
+//! Rust callers that dispatch through the tool registry use the kind
+//! `result_fetch` with a [`ResultFetchConfig`] as
+//! [`ToolConfig::config`].  This is not playbook YAML:
+//!
+//! ```json
+//! {
+//!   "ref": "noetl://execution/<eid>/result/<step>/<id>",
+//!   "prefer": "flight",
+//!   "flight_endpoint": "http://noetl.noetl.svc.cluster.local:8083"
+//! }
+//! ```
+//!
+//! Only `ref` is required.  `flight_endpoint` must use `http://`
+//! (plaintext) or `https://` (TLS); `grpc://` is not valid for tonic.
+//! An `artifact` step accepts the same optional fields beside `action`.
 //!
 //! ## Backend choice
 //!
@@ -36,10 +56,9 @@
 //!   the deployment doesn't expose Flight, or for non-tabular refs
 //!   the caller already knows about.
 //!
-//! Both paths return the same JSON-shaped row data in
-//! `ToolResult.data`; the playbook step's consumers can reference
-//! it as `{{ steps.fetch_prior_rows.data.rows[0].col }}` regardless
-//! of which backend served the fetch.
+//! Both paths return JSON in `ToolResult.data`.  Flight wraps the rows
+//! as `{data: {rows, columns, row_count}, status}`; HTTP returns the
+//! server's response body (the stored result JSON) unchanged.
 //!
 //! ## Boundary discipline
 //!
@@ -75,8 +94,9 @@ use crate::registry::{Tool, ToolConfig};
 use crate::result::ToolResult;
 use crate::template::TemplateEngine;
 
-/// Per-step config for `result_fetch`.  Deserialised from the
-/// playbook step's `tool:` block.
+/// Config for `result_fetch`.  Deserialised from [`ToolConfig::config`],
+/// supplied by a direct registry caller or built by
+/// [`super::ArtifactTool`] from a `kind: artifact` playbook step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResultFetchConfig {
     /// `noetl://execution/<eid>/result/<step>/<id>` URI to materialise.
@@ -91,7 +111,8 @@ pub struct ResultFetchConfig {
     /// Optional override for the Flight gRPC endpoint.  When unset
     /// the tool derives the Flight URL from `ctx.server_url` by
     /// swapping the port to `8083` (matches the K8s manifest +
-    /// kind extraPortMappings the R-2.3 Phase A PR shipped).
+    /// kind extraPortMappings the R-2.3 Phase A PR shipped).  Must be
+    /// an `http://` or `https://` URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flight_endpoint: Option<String>,
 
